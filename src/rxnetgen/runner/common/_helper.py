@@ -4,7 +4,8 @@ These helper functions only run calculation, and check the result.
 They do not check whether the calculation is necessary and output logger.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import dataclasses as dc
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -16,7 +17,21 @@ from ase.io.extxyz import write_xyz as write_extxyz
 
 from rxnetgen.config import Config
 from rxnetgen.network import ReactionNetwork
-from rxnetgen.reaction import Adsorption, Desorption, EventBase, Reaction
+from rxnetgen.network._attempt import (
+    AttemptSpec,
+    KnownEventFingerprint,
+    compute_dimer_mask,
+    compute_event_fingerprint,
+    generate_initial_displacement,
+)
+from rxnetgen.reaction import (
+    Adsorption,
+    Desorption,
+    EventBase,
+    Reaction,
+    compute_event_hash,
+    simplify_rtgp_graphs,
+)
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.system.atoms import Structure
 from rxnetgen.utils import asetools
@@ -284,7 +299,99 @@ def helper_optimization(
             )
 
 
-def helper_dimer(
+@dc.dataclass
+class DimerComputeDetail:
+    """Detailed outcome of :func:`helper_dimer_detailed`."""
+
+    event_or_msg: Reaction | Desorption | str | None
+    graph_label: Any
+    trajectory: list[Atoms]
+    cost_time: float
+    matched_event_hash: str | None = None
+    is_pre_vib_old: bool = False
+    is_early_old: bool = False
+    early_angle_deg: float | None = None
+    audit_candidate_hash: str | None = None
+    already_simplified: bool = False
+    n_force_calls: int = 0
+    ts_disp_flat: np.ndarray | None = None
+    ts_mode_flat: np.ndarray | None = None
+
+
+@dc.dataclass
+class AdsorptionComputeDetail:
+    """Detailed outcome of :func:`helper_adsorption_detailed`."""
+
+    event_or_msg: Adsorption | str | None
+    graph_label: Any
+    trajectory: list[Atoms]
+    cost_time: float
+    matched_event_hash: str | None = None
+    is_pre_vib_old: bool = False
+    already_simplified: bool = False
+
+
+def _matches_known_fingerprint(
+    prov_hash: str,
+    known_events: Mapping[str, KnownEventFingerprint],
+    *,
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+    energy_tol: float = 0.05,
+) -> bool:
+    """Return True if ``prov_hash`` matches ``known_events`` within tol."""
+    fp = known_events.get(prov_hash)
+    if fp is None:
+        return False
+    if fp.dE_elec is None and fp.Ea_elec is None:
+        return True
+    cand = compute_event_fingerprint(prov_hash, r=r, p=p, t=t, g=g)
+    if (
+        fp.dE_elec is not None
+        and cand.dE_elec is not None
+        and abs(cand.dE_elec - fp.dE_elec) > energy_tol
+    ):
+        return False
+    if (
+        fp.Ea_elec is not None
+        and cand.Ea_elec is not None
+        and abs(cand.Ea_elec - fp.Ea_elec) > energy_tol
+    ):
+        return False
+    return True
+
+
+def _provisional_event_hash(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None,
+    g: Gas | None,
+    *,
+    simplified_threshold: float,
+    env_hop: int = 1,
+) -> str | None:
+    """Compute simplified event hash without requiring frequencies on P."""
+    try:
+        if simplified_threshold > 0:
+            r_s, t_s, g_s, p_s = simplify_rtgp_graphs(
+                r=r,
+                p=p,
+                t=t,
+                g=g,
+                env_hop=env_hop,
+                env_radius=simplified_threshold,
+                exclude_energetics=False,
+            )
+        else:
+            r_s, t_s, g_s, p_s = r, t, g, p
+        return compute_event_hash(r=r_s, p=p_s, t=t_s, g=g_s)
+    except Exception:
+        return None
+
+
+def helper_dimer_detailed(
     config: Config,
     graph: Cluster | System | SysGraph,
     *,
@@ -297,106 +404,117 @@ def helper_dimer(
     deep_copy: bool = True,
     gas_lookup: Callable[[str], Gas | None] | None = None,
     allow_network_read: bool = True,
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    attempt_spec: AttemptSpec | None = None,
+    simplify_in_worker: bool = False,
+    record_trajectory: bool = True,
     **kwargs,
-) -> tuple[Reaction | Desorption | str, tuple[Any, list[Atoms]], float, str]:
-    """Dimer search for transition state.
-
-    Parameters:
-        config: The configuration object.
-        graph_label: The label of the graph.
-        allow_fixed_bonds_change: Whether to
-            allow the fixed bonds change after dimer.
-        allow_desorption: Whether to
-            allow the desorption of the gas after dimer search.
-                If 'all', then allow the desorption
-                    of all the gas molecules.
-                If 'input', then allow the desorption of
-                    the gas molecules only in the input file.
-        displacement: The displacement vector for dimer.
-        raise_when_fail: Whether to raise exception when failed.
-        deep_copy: Whether to deep copy the optimized graph.
-
-    Raises:
-        OptimizationFailed: If the dimer failed.
-        CheckVibrationFailed: If the check of vibration failed.
-        HelperException: If the fixed bonds changed after dimer search.
-
-    Returns:
-        the optimized graph,
-        tuple of (graph_id and dimer trajectory),
-        the time cost in seconds,
-        and the result type.
-    """
-    result_type: str = "dimer"
+) -> DimerComputeDetail:
+    """Dimer search with optional IP-SPS pruning and pre-product-vib dedup."""
     start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
     calc: Calculator = get_calculator(config)
 
+    mask = compute_dimer_mask(graph)
+    if displacement is None and attempt_spec is not None:
+        displacement = generate_initial_displacement(graph, attempt_spec)
+
+    thetacutoff = (
+        float(attempt_spec.effective_thetacutoff)
+        if attempt_spec is not None
+        else float(config.exploration.thetacutoff)
+    )
+    audit_no_ip_sps = (
+        bool(attempt_spec.audit_no_ip_sps)
+        if attempt_spec is not None
+        else False
+    )
+    random_seed = attempt_spec.seed if attempt_spec is not None else None
+    n_force_calls = 0
+
+    def _fail(
+        e: Exception,
+        traj: list[Atoms],
+        *,
+        audit_cand: str | None = None,
+    ) -> DimerComputeDetail:
+        if raise_when_fail:
+            raise e
+        return DimerComputeDetail(
+            event_or_msg=str(e),
+            graph_label=graph_label,
+            trajectory=traj,
+            cost_time=perf_counter() - start,
+            audit_candidate_hash=audit_cand,
+            n_force_calls=n_force_calls,
+        )
+
     # -----------------------------------------
     #       call dimer for TS search
     # -----------------------------------------
-    mask: np.ndarray = np.ones(graph.natoms, dtype=bool)
-    if len(graph.idx_fix) != 0:  # patch for the fixed bonds
-        graph_dist = graph.get_hop_distance(graph.idx_fix)
-        mask[graph_dist <= 1] = False
     try:
-        dimer_lst, coveraged = asetools.call_dimer(
+        dimer_res = asetools.call_dimer_extended(
             atoms=graph.to_ase(
                 exclude_bond_attibutes=True,
                 exclude_energetics=True,
             ).copy(),
             calc=calc,
-            # logfile="-",
-            # trajectory="dimer.traj",
             append_trajectory=False,
             parse_mask_from_atoms=True,
             max_steps=int(config.optimizer.steps * 1.5),
             fmax=float(config.event.max_force) * 0.5,
-            # Eecause dimer use projected force as
-            # criterion, so we use smaller force
-            # threshold to ensure check TS good.
             displacement=displacement,
             mask=mask,
+            random_seed=random_seed,
+            record_trajectory=record_trajectory,
+            known_sps=known_sps,
+            thetacutoff=thetacutoff,
+            ip_sps_interval=int(config.exploration.ip_sps_interval),
+            ip_sps_min_disp=float(config.exploration.ip_sps_min_disp),
+            ip_sps_min_neg_steps=int(config.exploration.ip_sps_min_neg_steps),
+            audit_no_ip_sps=audit_no_ip_sps,
             **kwargs,
         )
     except Exception as e:
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, []),
-                perf_counter() - start,
-                result_type,
-            )
-    last_pos: np.ndarray = dimer_lst[-1].get_positions()
-    if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
-        e = ValueError("Optimization failed, positions contain inf/nan.")
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
-            )
-    if not coveraged:
-        e = OptimizationFailed(
-            type="dimer",
-            label=graph_label,
-            max_steps=max(int(config.optimizer.steps * 1.5), len(dimer_lst)),
+        return _fail(e, [])
+
+    dimer_lst = dimer_res.trajectory
+    n_force_calls += dimer_res.n_force_calls
+
+    if dimer_res.early_matched_hash is not None:
+        return DimerComputeDetail(
+            event_or_msg=None,
+            graph_label=graph_label,
+            trajectory=dimer_lst,
+            cost_time=perf_counter() - start,
+            matched_event_hash=dimer_res.early_matched_hash,
+            is_early_old=True,
+            early_angle_deg=dimer_res.early_angle_deg,
+            n_force_calls=n_force_calls,
         )
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
-            )
+
+    last_pos: np.ndarray = dimer_res.final_atoms.get_positions()
+    if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
+        return _fail(
+            ValueError("Optimization failed, positions contain inf/nan."),
+            dimer_lst,
+            audit_cand=dimer_res.audit_candidate_hash,
+        )
+    if not dimer_res.converged:
+        return _fail(
+            OptimizationFailed(
+                type="dimer",
+                label=graph_label,
+                max_steps=max(
+                    int(config.optimizer.steps * 1.5),
+                    dimer_res.n_steps,
+                ),
+            ),
+            dimer_lst,
+            audit_cand=dimer_res.audit_candidate_hash,
+        )
 
     # -----------------------------------------
     #       check the fixed bond change or not
@@ -411,71 +529,75 @@ def helper_dimer(
         break_bonds, make_bonds = graph.bond_difference(ts)
         diff_bonds = np.asarray(break_bonds + make_bonds)
         if np.any(np.isin(diff_bonds, graph.idx_fix)):
-            e = HelperException(
-                msg="fixed bonds modified after dimer",
-                label=f"{graph_label}, TS={k}",
+            return _fail(
+                HelperException(
+                    msg="fixed bonds modified after dimer",
+                    label=f"{graph_label}, TS={k}",
+                ),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
             )
-            if raise_when_fail:
-                raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, dimer_lst),
-                    perf_counter() - start,
-                    result_type,
-                )
 
     # -----------------------------------------
-    #       analyze frequencies & check
+    #       analyze frequencies & check (conservative: always validate TS)
     # -----------------------------------------
     try:
-        ts, vib_modes = __helper_vibration(
-            result_atoms=dimer_lst[-1].copy(),
-            result_label=graph_label,
-            deep_copy=deep_copy,
-            check_minima=False,
-            check_ts=True,
-            config=config,
-            start=start,
-            result=ts,
-        )
-    except Exception as e:
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
+        with asetools._count_calculator_calls(calc) as vib_calls:
+            ts, vib_modes = __helper_vibration(
+                result_atoms=dimer_res.final_atoms.copy(),
+                result_label=graph_label,
+                deep_copy=deep_copy,
+                check_minima=False,
+                check_ts=True,
+                config=config,
+                start=start,
+                result=ts,
             )
+        n_force_calls += vib_calls[0]
+    except Exception as e:
+        return _fail(e, dimer_lst, audit_cand=dimer_res.audit_candidate_hash)
+
+    ts_disp_flat = (ts.positions - graph.positions)[mask].reshape(-1).copy()
+    ts_mode_flat = (
+        np.asarray(vib_modes[0], dtype=float)[mask].reshape(-1).copy()
+    )
 
     # -----------------------------------------
-    #        descend the minimum mode
+    #        descend the minimum mode (normalized physical step)
     # -----------------------------------------
-    vdiff = dimer_lst[-1].positions - graph.positions
-    ldiff = np.linalg.norm(vdiff, axis=1)
-    ldiff[ldiff < 1e-5] = np.inf
-    imin_ldiff = np.argmin(ldiff)
-    lmin_mode = np.linalg.norm(vib_modes[0][imin_ldiff])
-    mode = vib_modes[0] * vdiff[imin_ldiff] / lmin_mode
+    raw_mode = np.asarray(vib_modes[0], dtype=float).copy()
+    if len(graph.idx_fix) > 0:
+        raw_mode[graph.idx_fix] = 0.0
+    mode_norm = float(np.linalg.norm(raw_mode))
+    if mode_norm < 1e-12:
+        return _fail(
+            HelperException(
+                msg="zero imaginary mode norm for downhill kick",
+                label=graph_label,
+            ),
+            dimer_lst,
+            audit_cand=dimer_res.audit_candidate_hash,
+        )
+    kick_step = float(config.exploration.downhill_kick_step)
+    mode = (raw_mode / mode_norm) * kick_step
+
     product_result: SysGraph | None = None
     product_atoms: Atoms | None = None
     opt_lst: list[Atoms] = []
     for sign in (1, -1):
-        atoms = dimer_lst[-1].copy()
+        atoms = dimer_res.final_atoms.copy()
         atoms.info.pop("hashes", None)
         atoms.positions += sign * mode
         try:
-            opt_lst, coveraged = asetools.call_optimization(
-                atoms=atoms,
-                calc=calc,
-                method=str(config.optimizer.method).upper(),
-                max_steps=int(config.optimizer.steps),
-                fmax=float(config.optimizer.fmax),
-                # trajectory=f"opt_{sign}.traj",
-                # logfile="-",
-            )
+            with asetools._count_calculator_calls(calc) as opt_calls:
+                opt_lst, coveraged = asetools.call_optimization(
+                    atoms=atoms,
+                    calc=calc,
+                    method=str(config.optimizer.method).upper(),
+                    max_steps=int(config.optimizer.steps),
+                    fmax=float(config.optimizer.fmax),
+                )
+            n_force_calls += opt_calls[0]
         except Exception:
             coveraged = False
         if coveraged:
@@ -488,20 +610,16 @@ def helper_dimer(
                 product_atoms = opt_lst[-1]
                 break
     if product_result is None or product_atoms is None:
-        e = OptimizationFailed(
-            type="product",
-            label=graph_label,
-            max_steps=max(int(config.optimizer.steps), len(opt_lst)),
+        return _fail(
+            OptimizationFailed(
+                type="product",
+                label=graph_label,
+                max_steps=max(int(config.optimizer.steps), len(opt_lst)),
+            ),
+            dimer_lst,
+            audit_cand=dimer_res.audit_candidate_hash,
         )
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
-            )
+
     conn_comp = product_result.connected_components
     assert len(conn_comp) >= 1, "Impossible !!!!"
     gas = None
@@ -511,53 +629,33 @@ def helper_dimer(
     # ------------------------------------------------------------
     if len(conn_comp) >= 3:
         msg = f"The `product` is not connected ({len(conn_comp)} blocks)."
-        e = HelperException(msg, label=graph_label)
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
-            )
+        return _fail(
+            HelperException(msg, label=graph_label),
+            dimer_lst,
+            audit_cand=dimer_res.audit_candidate_hash,
+        )
     elif len(conn_comp) == 2:
         if not allow_desorption:
             msg = "but desorption event is not allowed."
             msg = f"The `product` is not connected ({msg})."
-            e = HelperException(msg, label=graph_label)
-            if raise_when_fail:
-                raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, dimer_lst),
-                    perf_counter() - start,
-                    result_type,
-                )
-        else:
-            gas_z = product_result.numbers[conn_comp[1]]
-            gas_r = product_result.positions[conn_comp[1]]
-            gas_structure = Structure(numbers=gas_z, positions=gas_r)
-            if allow_metal_element_in_gas or gas_structure.is_nonmetal:
-                pass  # go to next next block, ...
-            else:
-                k = gas_structure.symbols.get_chemical_formula("metal")
-                msg = f"The second block of {k} has metal atoms."
-                e = HelperException(msg, label=graph_label)
-                if raise_when_fail:
-                    raise e
-                else:
-                    return (
-                        str(e),
-                        (graph_label, dimer_lst),
-                        perf_counter() - start,
-                        result_type,
-                    )
+            return _fail(
+                HelperException(msg, label=graph_label),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
+            )
+        gas_z = product_result.numbers[conn_comp[1]]
+        gas_r = product_result.positions[conn_comp[1]]
+        gas_structure = Structure(numbers=gas_z, positions=gas_r)
+        if not (allow_metal_element_in_gas or gas_structure.is_nonmetal):
+            k_gas = gas_structure.symbols.get_chemical_formula("metal")
+            msg = f"The second block of {k_gas} has metal atoms."
+            return _fail(
+                HelperException(msg, label=graph_label),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
+            )
 
-        # -----------------------------------------------------------
-        # split gas object from disconnected product, and optimize it
-        # -----------------------------------------------------------
+        # Split gas object from disconnected product, and optimize it
         gas_atoms = Atoms(numbers=gas_z, positions=gas_r)  # type: ignore
         gas_init = Gas.from_ase(gas_atoms, parse_bonds=config.bonds)  # type: ignore
         gas_key, _gas_complete = gas_init.get_key_for_metadata(), False
@@ -577,10 +675,10 @@ def helper_dimer(
                 elif str(allow_desorption).lower() == "input":
                     raise NotImplementedError("Not implemented yet.")
             except Exception:
-                pass  # go to next block, ...
+                pass
         if not _gas_complete:
             try:
-                gas, _, cost_time = helper_optimization(
+                gas, _, _ = helper_optimization(
                     config=config,
                     graph=gas_init,
                     allow_hash_change=False,
@@ -593,25 +691,17 @@ def helper_dimer(
             except Exception as e:
                 msg = f"The gas({gas_init.smiles}) is not optimized. "
                 msg += f"Fail reason: {str(e)}"
-                e = HelperException(msg, label=graph_label)
-                if raise_when_fail:
-                    raise e
-                else:
-                    return (
-                        str(e),
-                        (graph_label, dimer_lst),
-                        perf_counter() - start,
-                        result_type,
-                    )
+                return _fail(
+                    HelperException(msg, label=graph_label),
+                    dimer_lst,
+                    audit_cand=dimer_res.audit_candidate_hash,
+                )
         assert isinstance(gas, Gas), "Impossible !!!!"
         assert _gas_complete, "Impossible !!!!"
 
-        # ------------------------------------------------------------
-        # split biggest block from disconnected product as new product
-        # ------------------------------------------------------------
         assert isinstance(product_result, Cluster), "Impossible !!!!"
         try:
-            product, _, cost_time = helper_optimization(
+            product, _, _ = helper_optimization(
                 config=config,
                 graph=Cluster.select(product_result, conn_comp[0]),
                 allow_hash_change=True,
@@ -624,16 +714,11 @@ def helper_dimer(
         except Exception as e:
             key = product_result.get_key_for_metadata(use_positions_uuid=True)
             msg = f"The product({key}) is not optimized. Fail reason: {str(e)}"
-            e = HelperException(msg, label=graph_label)
-            if raise_when_fail:
-                raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, dimer_lst),
-                    perf_counter() - start,
-                    result_type,
-                )
+            return _fail(
+                HelperException(msg, label=graph_label),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
+            )
         product_atoms = product.to_ase()
         product_result = product
 
@@ -644,72 +729,161 @@ def helper_dimer(
         key_r = graph.get_key_for_metadata(use_positions_uuid=True)
         key_p = product_result.get_key_for_metadata(use_positions_uuid=True)
         if key_r == key_p:
-            e = HelperException(
-                msg="product uuid is same as reactant",
-                label=graph_label,
+            return _fail(
+                HelperException(
+                    msg="product uuid is same as reactant",
+                    label=graph_label,
+                ),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
             )
-            if raise_when_fail:
-                raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, dimer_lst),
-                    perf_counter() - start,
-                    result_type,
-                )
     if not allow_fixed_bonds_change:
         break_bonds, make_bonds = graph.bond_difference(product_result)
         diff_bonds = np.asarray(break_bonds + make_bonds)
         if np.any(np.isin(diff_bonds, product_result.idx_fix)):
             kp = product_result.get_key_for_metadata()
-            e = HelperException(
-                msg="fixed bonds modified for product",
-                label=f"{graph_label}, P={kp}",
+            return _fail(
+                HelperException(
+                    msg="fixed bonds modified for product",
+                    label=f"{graph_label}, P={kp}",
+                ),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
             )
-            if raise_when_fail:
-                raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, dimer_lst),
-                    perf_counter() - start,
-                    result_type,
+
+    # -----------------------------------------
+    #  conservative pre-product-vib dedup check
+    # -----------------------------------------
+    if (
+        bool(config.exploration.skip_product_vib_on_known)
+        and known_events is not None
+    ):
+        # Populate electronic energy on P from cached optimization result.
+        if product_result.energy is None and product_atoms.calc is not None:
+            try:
+                f_p = product_atoms.get_forces(apply_constraint=True)
+                product_result = product_result.update_energetics(
+                    energy=product_atoms.get_potential_energy(),
+                    fmax=float(np.linalg.norm(f_p, axis=1).max()),
+                    frequencies=None,
+                    deep=deep_copy,
                 )
+            except Exception:
+                pass
+        prov_hash = _provisional_event_hash(
+            r=graph,
+            p=product_result,
+            t=None if gas is not None else ts,
+            g=gas,
+            simplified_threshold=float(config.event.simplified_threshold),
+        )
+        if prov_hash is not None and _matches_known_fingerprint(
+            prov_hash,
+            known_events,
+            r=graph,
+            p=product_result,
+            t=None if gas is not None else ts,
+            g=gas,
+            energy_tol=float(config.exploration.pre_vib_energy_tol),
+        ):
+            return DimerComputeDetail(
+                event_or_msg=None,
+                graph_label=graph_label,
+                trajectory=dimer_lst,
+                cost_time=perf_counter() - start,
+                matched_event_hash=prov_hash,
+                is_pre_vib_old=True,
+                early_angle_deg=dimer_res.early_angle_deg,
+                audit_candidate_hash=dimer_res.audit_candidate_hash,
+                n_force_calls=n_force_calls,
+                ts_disp_flat=ts_disp_flat,
+                ts_mode_flat=ts_mode_flat,
+            )
 
     # -----------------------------------------
     # call vibration for product
     # -----------------------------------------
     try:
-        product_result, _ = __helper_vibration(
-            result_atoms=product_atoms,
-            result_label=graph_label,
-            result=product_result,
-            deep_copy=deep_copy,
-            check_minima=True,
-            check_ts=False,
-            config=config,
-            start=start,
-        )
+        with asetools._count_calculator_calls(calc) as p_vib_calls:
+            product_result, _ = __helper_vibration(
+                result_atoms=product_atoms,
+                result_label=graph_label,
+                result=product_result,
+                deep_copy=deep_copy,
+                check_minima=True,
+                check_ts=False,
+                config=config,
+                start=start,
+            )
+        n_force_calls += p_vib_calls[0]
+        rxn: Reaction | Desorption
         if gas is None:
             rxn = Reaction(R=graph, P=product_result, T=ts)
         else:
             rxn = Desorption(R=graph, P=product_result, G=gas)
-        return (
-            rxn,
-            (graph_label, dimer_lst),
-            perf_counter() - start,
-            result_type,
+        already_simplified = False
+        if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+            rxn = rxn.simplify(
+                env_radius=float(config.event.simplified_threshold),
+            )
+            already_simplified = True
+        return DimerComputeDetail(
+            event_or_msg=rxn,
+            graph_label=graph_label,
+            trajectory=dimer_lst,
+            cost_time=perf_counter() - start,
+            early_angle_deg=dimer_res.early_angle_deg,
+            audit_candidate_hash=dimer_res.audit_candidate_hash,
+            already_simplified=already_simplified,
+            n_force_calls=n_force_calls,
+            ts_disp_flat=ts_disp_flat,
+            ts_mode_flat=ts_mode_flat,
         )
     except Exception as e:
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, dimer_lst),
-                perf_counter() - start,
-                result_type,
-            )
+        return _fail(e, dimer_lst, audit_cand=dimer_res.audit_candidate_hash)
+
+
+def helper_dimer(
+    config: Config,
+    graph: Cluster | System | SysGraph,
+    *,
+    graph_label: Any | None = None,
+    allow_fixed_bonds_change: bool = False,
+    allow_desorption: bool | Literal["all", "input"] = "all",
+    allow_metal_element_in_gas: bool = False,
+    displacement: np.ndarray | None = None,
+    raise_when_fail: bool = False,
+    deep_copy: bool = True,
+    gas_lookup: Callable[[str], Gas | None] | None = None,
+    allow_network_read: bool = True,
+    **kwargs,
+) -> tuple[Reaction | Desorption | str, tuple[Any, list[Atoms]], float, str]:
+    """Dimer search for transition state (backward-compatible 4-tuple API)."""
+    detail = helper_dimer_detailed(
+        config=config,
+        graph=graph,
+        graph_label=graph_label,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        allow_desorption=allow_desorption,
+        allow_metal_element_in_gas=allow_metal_element_in_gas,
+        displacement=displacement,
+        raise_when_fail=raise_when_fail,
+        deep_copy=deep_copy,
+        gas_lookup=gas_lookup,
+        allow_network_read=allow_network_read,
+        **kwargs,
+    )
+    val: Reaction | Desorption | str
+    if detail.event_or_msg is not None:
+        val = detail.event_or_msg
+    else:
+        val = f"pre-matched:{detail.matched_event_hash}"
+    return (
+        val,
+        (detail.graph_label, detail.trajectory),
+        detail.cost_time,
+        "dimer",
+    )
 
 
 def helper_neb(
@@ -903,7 +1077,7 @@ def helper_neb(
     )
 
 
-def helper_adsorption(
+def helper_adsorption_detailed(
     gas: Gas,
     config: Config,
     graph: Cluster | System | SysGraph,
@@ -914,23 +1088,16 @@ def helper_adsorption(
     graph_label: Any | None = None,
     raise_when_fail: bool = False,
     deep_copy: bool = True,
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    simplify_in_worker: bool = False,
     **kwargs,
-) -> tuple[Adsorption | str, tuple[Any, list[Atoms]], float, str]:
-    """Helper function for adsorption process.
-
-    Returns:
-        1. the adsorption object
-        2. the graph label
-        3. the cost time
-        4. the result type
-    """
+) -> AdsorptionComputeDetail:
+    """Adsorption search with optional pre-product-vib dedup & simplify."""
+    start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
         graph_label += f"_{gas.get_key_for_metadata()}"
 
-    # -----------------------------------------
-    #       call adsorption initial positions
-    # -----------------------------------------
     assert graph.ncore > 0, "graph must have core"
     if initial_atoms is None:
         adsorption_helper = Helper(
@@ -957,10 +1124,12 @@ def helper_adsorption(
         **kwargs,
     )
 
-    # -----------------------------------------
-    #       call optimization for adsorption
-    # -----------------------------------------
-    product_result, (_, lst), cost_time = helper_optimization(
+    use_pre_vib_dedup = (
+        bool(config.exploration.skip_product_vib_on_known)
+        and known_events is not None
+    )
+
+    product_result, (_, lst), _ = helper_optimization(
         config=config,
         graph=init_graph,
         **(
@@ -970,7 +1139,7 @@ def helper_adsorption(
                 allow_hash_change=True,
                 raise_when_fail=False,
                 deep_copy=deep_copy,
-                run_vibration=True,
+                run_vibration=not use_pre_vib_dedup,
             )
         ),
     )
@@ -978,12 +1147,13 @@ def helper_adsorption(
         e = HelperException(msg=product_result, label=graph_label)
         if raise_when_fail:
             raise e
-        else:
-            return str(e), (graph_label, lst), cost_time, "adsorption"
+        return AdsorptionComputeDetail(
+            event_or_msg=str(e),
+            graph_label=graph_label,
+            trajectory=lst,
+            cost_time=perf_counter() - start,
+        )
 
-    # ------------------------------------------------------------
-    #       check the fixed bond change or not for product
-    # ------------------------------------------------------------
     if not allow_fixed_atoms_adsorption:
         break_bonds, make_bonds = graph.bond_difference(product_result)
         diff_bonds = np.asarray(break_bonds + make_bonds)
@@ -995,16 +1165,122 @@ def helper_adsorption(
             )
             if raise_when_fail:
                 raise e
-            else:
-                return (
-                    str(e),
-                    (graph_label, lst),
-                    cost_time,
-                    "adsorption",
-                )
+            return AdsorptionComputeDetail(
+                event_or_msg=str(e),
+                graph_label=graph_label,
+                trajectory=lst,
+                cost_time=perf_counter() - start,
+            )
 
-    rxn = Adsorption(R=graph, P=product_result, G=gas)
-    return rxn, (graph_label, lst), cost_time, "adsorption"
+    if use_pre_vib_dedup and known_events is not None:
+        prov_hash = _provisional_event_hash(
+            r=graph,
+            p=product_result,
+            t=None,
+            g=gas,
+            simplified_threshold=float(config.event.simplified_threshold),
+        )
+        if prov_hash is not None and _matches_known_fingerprint(
+            prov_hash,
+            known_events,
+            r=graph,
+            p=product_result,
+            t=None,
+            g=gas,
+            energy_tol=float(config.exploration.pre_vib_energy_tol),
+        ):
+            return AdsorptionComputeDetail(
+                event_or_msg=None,
+                graph_label=graph_label,
+                trajectory=lst,
+                cost_time=perf_counter() - start,
+                matched_event_hash=prov_hash,
+                is_pre_vib_old=True,
+            )
+        try:
+            product_result, _ = __helper_vibration(
+                result_atoms=lst[-1].copy(),
+                result_label=graph_label,
+                result=product_result,
+                deep_copy=deep_copy,
+                check_minima=True,
+                check_ts=False,
+                config=config,
+                start=start,
+            )
+        except Exception as e:
+            if raise_when_fail:
+                raise e
+            return AdsorptionComputeDetail(
+                event_or_msg=str(e),
+                graph_label=graph_label,
+                trajectory=lst,
+                cost_time=perf_counter() - start,
+            )
+
+    try:
+        rxn = Adsorption(R=graph, P=product_result, G=gas)
+        already_simplified = False
+        if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+            rxn = rxn.simplify(
+                env_radius=float(config.event.simplified_threshold),
+            )
+            already_simplified = True
+    except Exception as e:
+        if raise_when_fail:
+            raise e
+        return AdsorptionComputeDetail(
+            event_or_msg=str(e),
+            graph_label=graph_label,
+            trajectory=lst,
+            cost_time=perf_counter() - start,
+        )
+    return AdsorptionComputeDetail(
+        event_or_msg=rxn,
+        graph_label=graph_label,
+        trajectory=lst,
+        cost_time=perf_counter() - start,
+        already_simplified=already_simplified,
+    )
+
+
+def helper_adsorption(
+    gas: Gas,
+    config: Config,
+    graph: Cluster | System | SysGraph,
+    *,
+    irun: int | None = None,
+    initial_atoms: Atoms | None = None,
+    allow_fixed_atoms_adsorption: bool = False,
+    graph_label: Any | None = None,
+    raise_when_fail: bool = False,
+    deep_copy: bool = True,
+    **kwargs,
+) -> tuple[Adsorption | str, tuple[Any, list[Atoms]], float, str]:
+    """Helper function for adsorption process."""
+    detail = helper_adsorption_detailed(
+        gas=gas,
+        config=config,
+        graph=graph,
+        irun=irun,
+        initial_atoms=initial_atoms,
+        allow_fixed_atoms_adsorption=allow_fixed_atoms_adsorption,
+        graph_label=graph_label,
+        raise_when_fail=raise_when_fail,
+        deep_copy=deep_copy,
+        **kwargs,
+    )
+    val: Adsorption | str
+    if detail.event_or_msg is not None:
+        val = detail.event_or_msg
+    else:
+        val = f"pre-matched:{detail.matched_event_hash}"
+    return (
+        val,
+        (detail.graph_label, detail.trajectory),
+        detail.cost_time,
+        "adsorption",
+    )
 
 
 def _geometry_settings(config: Config) -> tuple[float, bool, int]:

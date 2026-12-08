@@ -87,20 +87,32 @@ class ReactionNetworkGenerator(ExplorationBase):
                 msg = f"Istep={self.__istep}: Explore "
                 msg += f"{len(un_explred_systems)} systems."
                 self.logger.info(self._reformat_message(msg))
-            for sys_key, system in un_explred_systems.items():
+            if hasattr(self, "explore_systems"):
                 start = perf_counter()
-                expl_success, _ = self.explore(system)
+                res_map = self.explore_systems(un_explred_systems)  # type: ignore[attr-defined]
                 end = perf_counter()
-                if expl_success:
-                    msg = f"Istep={self.__istep}: Exploration finished by "
-                    msg += f"{end - start:.2f} s for system={sys_key}"
-                    self.logger.info(self._reformat_message(msg))
-                    msg = "-" * self._log_length
-                    self.logger.info(self._reformat_message(msg))
-                else:
-                    msg = f"Istep={self.__istep}: Exploration failed by "
-                    msg += f"{end - start:.2f} s for system={sys_key}"
-                    self.logger.warning(self._reformat_message(msg))
+                n_ok = sum(1 for ok, _ in res_map.values() if ok)
+                msg = (
+                    f"Istep={self.__istep}: Pipelined exploration finished for "
+                    f"{n_ok}/{len(un_explred_systems)} systems in "
+                    f"{end - start:.2f} s."
+                )
+                self.logger.info(self._reformat_message(msg))
+            else:
+                for sys_key, system in un_explred_systems.items():
+                    start = perf_counter()
+                    expl_success, _ = self.explore(system)
+                    end = perf_counter()
+                    if expl_success:
+                        msg = f"Istep={self.__istep}: Exploration finished by "
+                        msg += f"{end - start:.2f} s for system={sys_key}"
+                        self.logger.info(self._reformat_message(msg))
+                        msg = "-" * self._log_length
+                        self.logger.info(self._reformat_message(msg))
+                    else:
+                        msg = f"Istep={self.__istep}: Exploration failed by "
+                        msg += f"{end - start:.2f} s for system={sys_key}"
+                        self.logger.warning(self._reformat_message(msg))
             system_dct = self.__match_and_apply(system_dct)
         self.logger.info("-" * self._log_length)
         msg = f"Istep={self.__istep}: Simulation finished."

@@ -45,11 +45,30 @@ class ExplConfig:
     surface_only_explore_single_core: bool = True
     allow_multiple_adsorption: bool = False
     allow_explore_bulk: bool = False
-    thetacutoff: float = -1  # 0-180, -1 means no cutoff
+    # < 0 disables IP-SPS; > 0 enables batch-frozen Known-SP IP-SPS (degrees)
+    thetacutoff: float = -1
     step_distance: float = 0.4  # the step distance for adsorption
     min_distance: float = 1.0  # the minimum distance for adsorption
     max_distance: float = 3.0  # the maximum distance for adsorption
     nfibonacci: int = 10  # the number of fibonacci points for adsorption
+    # Stopping, deterministic seeding, pre-vib dedup, IP-SPS & persistence
+    stopping_rule: str = "legacy"  # legacy, batch_plateau, fixed_budget
+    batch_size: int = 16
+    plateau_batches: int = 2
+    rng_seed: int | None = 42
+    seed_strategy: str = "gauss_seeded"
+    downhill_kick_step: float = 0.15  # Angstrom along normalized TS mode
+    skip_product_vib_on_known: bool = True
+    pre_vib_energy_tol: float = 0.05  # eV electronic energy tolerance
+    ip_sps_interval: int = 10
+    ip_sps_min_disp: float = 0.2  # Angstrom min ||dR|| before IP-SPS check
+    ip_sps_min_neg_steps: int = 2
+    ip_sps_audit_stride: int = 16
+    ip_sps_auto_halve: bool = False
+    persist_interval_seconds: float = 30.0
+    persist_every_n_new: int = 10
+    discard_late_results: bool = True
+    record_trajectories: bool = False
 
 
 @dataclass
@@ -94,6 +113,9 @@ class Config:
     parallel_ncpus_for_tasks: int = (
         1  # the number of cpus for tasks, only effect for `parallel=ray` # noqa: E501
     )
+    parallel_ngpus_for_tasks: float = 0.0  # fractional GPU per Ray worker
+    ray_worker_mode: str = "actor_pool"  # actor_pool, stateless_tasks
+    ray_match_chunk_size: int = 64  # reactions per batched match/apply task
     parallel: str = "serial"  # serial, multiprocessing, ray
     loglevel: str = "info"  # Literal["debug", "info", "warning", "error"]
     logfile: str = "log.txt"

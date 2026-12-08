@@ -1,8 +1,9 @@
+import json
 import pickle
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Literal, Self, override
+from typing import Any, Literal, Self, override
 
 import numpy as np
 from ase import Atoms
@@ -22,12 +23,23 @@ from rxnetgen.network._recorder import (
     RecorderInfo,
 )
 from rxnetgen.network._scheduler import Scheduler
+from rxnetgen.network._stopping import (
+    CoverageStats,
+    StoppingRule,
+    compute_coverage_stats,
+)
 from rxnetgen.reaction import (
     Adsorption,
     Desorption,
     EventBase,
     EventInfo,
     Reaction,
+)
+from rxnetgen.network._attempt import (
+    AttemptAuditRecord,
+    AttemptKind,
+    KnownEventFingerprint,
+    compute_event_fingerprint,
 )
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.system.database import DatabaseABC, get_db
@@ -64,6 +76,10 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__path = path = Path(path)
         self.__remote_mode = remote_mode
         self.__path_exploration_recorder = path / "exploration.csv"
+        self.__path_attempts = path / "attempts.jsonl"
+        self.__path_journal = path / "journal.jsonl"
+        self.__path_fingerprints = path / "fingerprints.json"
+        self.__event_fingerprints: dict[str, KnownEventFingerprint] = {}
         if restart:
             assert format in (
                 "sqlite",
@@ -87,6 +103,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             # check equality between the basic metadata and the config
             if config is not None:
                 self.__metadata.basic.check_consistency(config)
+            self._load_fingerprints()
         else:
             assert not self.__path.exists(), (
                 f"The path `{self.__path}` does exist."
@@ -132,6 +149,8 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         assert isinstance(self.__db_minima, DatabaseABC)
         assert isinstance(self.__db_cluster, DatabaseABC)
         assert isinstance(self.__db_system, DatabaseABC)
+        if restart and not remote_mode:
+            self._replay_journal()
 
     @classmethod
     def from_config(
@@ -383,32 +402,353 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             )
         return self.__db_ts
 
+    def _load_fingerprints(self) -> None:
+        """Load cached electronic energy fingerprints if present."""
+        if not self.__path_fingerprints.exists():
+            return
+        try:
+            raw = json.loads(self.__path_fingerprints.read_text())
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        for key, item in raw.items():
+            if not isinstance(item, dict):
+                continue
+            self.__event_fingerprints[str(key)] = KnownEventFingerprint(
+                event_hash=str(key),
+                dE_elec=item.get("dE_elec"),
+                Ea_elec=item.get("Ea_elec"),
+            )
+
+    def _save_fingerprints(self) -> None:
+        if not self.__event_fingerprints:
+            return
+        payload = {
+            k: {"dE_elec": v.dE_elec, "Ea_elec": v.Ea_elec}
+            for k, v in self.__event_fingerprints.items()
+        }
+        atomic_write_text(
+            self.__path_fingerprints,
+            json.dumps(payload),
+        )
+
+    def _get_recorder_bucket(
+        self,
+        kind: AttemptKind,
+        key: str,
+    ) -> OldNewRecorder4Confidence:
+        if kind == "adsorption":
+            return self.__recorder.adsorption_stats.setdefault(
+                key,
+                OldNewRecorder4Confidence(),
+            )
+        if kind == "bulk":
+            return self.__recorder.bulk_stats.setdefault(
+                key,
+                OldNewRecorder4Confidence(),
+            )
+        return self.__recorder.cluster.setdefault(
+            key,
+            OldNewRecorder4Confidence(),
+        )
+
+    def _append_journal(self, entry: dict[str, Any]) -> None:
+        if self.__remote_mode is True:
+            return
+        with self.__path_journal.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _replay_journal(self) -> None:
+        """Replay uncompacted journal entries after an unclean shutdown."""
+        if not self.__path_journal.exists():
+            return
+        replayed = 0
+        with self.__path_journal.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    # Truncated trailing line from a crash mid-write.
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                op = entry.get("op")
+                if op == "write_event_info":
+                    info_dct = entry.get("info")
+                    if isinstance(info_dct, dict):
+                        rxn_key = info_dct.get("key_rxn")
+                        if rxn_key and not self.__metadata.has(str(rxn_key)):
+                            info = EventInfo(**info_dct)
+                            self.__metadata.table.count.append(
+                                int(entry.get("count", 1))
+                            )
+                            for k, v in info.to_dict().items():
+                                getattr(self.__metadata.table, k).append(v)
+                            fp = entry.get("fingerprint")
+                            if isinstance(fp, dict):
+                                self.__event_fingerprints[str(rxn_key)] = (
+                                    KnownEventFingerprint(
+                                        event_hash=str(rxn_key),
+                                        dE_elec=fp.get("dE_elec"),
+                                        Ea_elec=fp.get("Ea_elec"),
+                                    )
+                                )
+                            replayed += 1
+                elif op == "rxn_count_add_one":
+                    h = entry.get("event_hash")
+                    if h and self.__metadata.has(str(h)):
+                        self.__metadata.rxn_count_add_one(str(h))
+                        replayed += 1
+                elif op == "record_hit":
+                    kind: AttemptKind = entry.get("kind", "dimer")
+                    key = str(entry.get("key", ""))
+                    h = str(entry.get("event_hash", ""))
+                    if key and h:
+                        rec = self._get_recorder_bucket(kind, key)
+                        rec.record_hit(
+                            h,
+                            early=bool(entry.get("early", False)),
+                            pre_vib=bool(entry.get("pre_vib", False)),
+                        )
+                        replayed += 1
+                elif op == "record_fail":
+                    kind = entry.get("kind", "dimer")
+                    key = str(entry.get("key", ""))
+                    if key:
+                        self._get_recorder_bucket(kind, key).found_fail()
+                        replayed += 1
+                elif op == "record_skip":
+                    ck = str(entry.get("cluster_key", ""))
+                    if ck:
+                        self._get_recorder_bucket("dimer", ck).found_skip()
+                        replayed += 1
+                elif op == "advance_dir_id":
+                    ck = str(entry.get("cluster_key", ""))
+                    nxt = int(entry.get("next_dir_id", 0))
+                    if ck:
+                        rec = self._get_recorder_bucket("dimer", ck)
+                        rec.next_dir_id = max(rec.next_dir_id, nxt)
+                        replayed += 1
+                elif op == "batch_summary":
+                    ck = str(entry.get("cluster_key", ""))
+                    if ck:
+                        rec = self._get_recorder_bucket("dimer", ck)
+                        if "new_in_batch" in entry:
+                            rec.record_batch_summary(int(entry["new_in_batch"]))
+                            rec.last_batch_new_total = int(rec.new)
+                        else:
+                            rec.close_batch()
+                        replayed += 1
+                elif op == "ip_sps_audit":
+                    ck = str(entry.get("cluster_key", ""))
+                    if ck:
+                        rec = self._get_recorder_bucket("dimer", ck)
+                        rec.record_ip_sps_audit(
+                            is_false_positive=bool(
+                                entry.get("is_false_positive", False)
+                            )
+                        )
+                        replayed += 1
+                elif op == "add_adsorption":
+                    lbl = str(entry.get("label", ""))
+                    if lbl:
+                        self.__recorder.adsorption.add(lbl)
+                        replayed += 1
+                elif op == "add_bulk":
+                    lbl = str(entry.get("label", ""))
+                    if lbl:
+                        self.__recorder.bulk.add(lbl)
+                        replayed += 1
+        if replayed > 0:
+            self.persistence()
+        elif self.__path_journal.exists():
+            self.__path_journal.unlink()
+
+    def record_audit(self, audit: AttemptAuditRecord) -> None:
+        """Append one structured audit line to ``attempts.jsonl``."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        with self.__path_attempts.open("a", encoding="utf-8") as f:
+            f.write(audit.to_json_line() + "\n")
+
+    def get_known_event_fingerprints(
+        self,
+    ) -> dict[str, KnownEventFingerprint]:
+        """Return a snapshot of known event hashes and cached electronic E."""
+        out: dict[str, KnownEventFingerprint] = {}
+        for key in self.__metadata.table.key_rxn:
+            fp = self.__event_fingerprints.get(key)
+            if fp is None:
+                fp = KnownEventFingerprint(event_hash=key)
+            out[key] = fp
+        return out
+
+    def coverage_stats(self, cluster_key: str) -> CoverageStats:
+        """Return Good-Turing / Chao1 diagnostics for one surface cluster."""
+        rec = self.__recorder.cluster.get(cluster_key)
+        if rec is None:
+            return compute_coverage_stats({}, n_fail=0)
+        return compute_coverage_stats(rec.hits, n_fail=rec.fail)
+
+    def advance_cluster_dir_id(
+        self,
+        cluster_key: str,
+        next_dir_id: int,
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Advance the committed contiguous ``dir_id`` cursor for a cluster."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        rec = self._get_recorder_bucket("dimer", cluster_key)
+        rec.next_dir_id = max(rec.next_dir_id, int(next_dir_id))
+        if not persist:
+            self._append_journal(
+                {
+                    "op": "advance_dir_id",
+                    "cluster_key": cluster_key,
+                    "next_dir_id": rec.next_dir_id,
+                }
+            )
+        else:
+            self.persistence()
+
+    def close_cluster_batch(
+        self,
+        cluster_key: str,
+        *,
+        persist: bool = False,
+    ) -> int:
+        """Close one full batch on ``cluster_key`` and return new count."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        rec = self._get_recorder_bucket("dimer", cluster_key)
+        new_in_batch = rec.close_batch()
+        if not persist:
+            self._append_journal(
+                {
+                    "op": "batch_summary",
+                    "cluster_key": cluster_key,
+                    "new_in_batch": int(new_in_batch),
+                }
+            )
+        else:
+            self.persistence()
+        return new_in_batch
+
+    def record_cluster_batch_summary(
+        self,
+        cluster_key: str,
+        new_in_batch: int,
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Record one completed batch's cluster-new event count."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        rec = self._get_recorder_bucket("dimer", cluster_key)
+        rec.record_batch_summary(new_in_batch)
+        if not persist:
+            self._append_journal(
+                {
+                    "op": "batch_summary",
+                    "cluster_key": cluster_key,
+                    "new_in_batch": int(new_in_batch),
+                }
+            )
+        else:
+            self.persistence()
+
+    def record_ip_sps_audit(
+        self,
+        cluster_key: str,
+        *,
+        is_false_positive: bool,
+        persist: bool = False,
+    ) -> bool:
+        """Record one IP-SPS audit check; return whether IP-SPS is disabled."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        rec = self._get_recorder_bucket("dimer", cluster_key)
+        disabled = rec.record_ip_sps_audit(is_false_positive=is_false_positive)
+        if not persist:
+            self._append_journal(
+                {
+                    "op": "ip_sps_audit",
+                    "cluster_key": cluster_key,
+                    "is_false_positive": bool(is_false_positive),
+                }
+            )
+        else:
+            self.persistence()
+        return disabled
+
+    def mark_adsorption_done(
+        self,
+        graph_label: str,
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Record a ``(cluster, gas)`` adsorption pair as explored."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        self.__recorder.adsorption.add(graph_label)
+        if not persist:
+            self._append_journal({"op": "add_adsorption", "label": graph_label})
+        else:
+            self.persistence()
+
+    def mark_bulk_done(
+        self,
+        graph_label: str,
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Record one bulk NEB candidate ``cluster@key`` as explored."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        self.__recorder.bulk.add(graph_label)
+        if not persist:
+            self._append_journal({"op": "add_bulk", "label": graph_label})
+        else:
+            self.persistence()
+
     def exploration_can_be_finished(
         self,
         confidence: float,
         *args,
         cluster_key: str,
         gas_key: str | None = None,
+        stopping_rule: StoppingRule | None = None,
         **kwargs,
     ) -> bool:
-        """Check whether the exploration (dimer) can be finished."""
+        """Check whether the exploration (dimer or adsorption) can finish."""
         if gas_key is not None:
             graph_label = f"{cluster_key}_{gas_key}"
             return graph_label in self.__recorder.adsorption
-        else:
-            if cluster_key not in self.__recorder.cluster:
-                self.__recorder.cluster[cluster_key] = (
-                    OldNewRecorder4Confidence()
-                )
-            oldnew = self.__recorder.cluster[cluster_key]
-            return oldnew.exploration_can_be_finished(
-                confidence=confidence,
-                min_found=self.__metadata.table.get_minconut_for(
-                    cluster_key=cluster_key,
-                    gas_key=gas_key,
-                    **kwargs,
-                ),
+        oldnew = self.__recorder.cluster.setdefault(
+            cluster_key,
+            OldNewRecorder4Confidence(),
+        )
+        min_found = (
+            oldnew.min_hit_count()
+            if oldnew.hits
+            else self.__metadata.table.get_minconut_for(
+                cluster_key=cluster_key,
+                gas_key=None,
+                **kwargs,
             )
+        )
+        if stopping_rule is not None:
+            return stopping_rule.should_stop(oldnew, min_found=min_found)
+        return oldnew.exploration_can_be_finished(
+            confidence=confidence,
+            min_found=min_found,
+        )
 
     def exploration_can_be_skipped(
         self,
@@ -448,13 +788,16 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         return self.__equivalence
 
     def persistence(self) -> None:
-        """Persist the reaction network to local storage."""
+        """Persist the reaction network to local storage and compact journal."""
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
         self.__recorder.write_json(self.__path / "recorder.json")
         self.__scheduler.write_npz(self.__path / "scheduler.npz")
         self.__metadata.persistence(self.__path)
         self.persistence_equivalence()
+        self._save_fingerprints()
+        if self.__path_journal.exists():
+            self.__path_journal.unlink()
 
     def persistence_equivalence(self) -> None:
         """Persist only the per-LE tolerance registry."""
@@ -531,21 +874,28 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
 
     def found(
         self,
-        event: EventBase | str,
+        event: EventBase | str | None,
         for_gas: str | None,
         for_cluster: str,
         *,
         for_system: str | None = None,
         persist: bool = True,
         env_hop: int = 1,  # TODO: make this into whole configuration
+        kind: AttemptKind | None = None,
+        already_simplified: bool = False,
+        matched_event_hash: str | None = None,
+        is_early: bool = False,
+        is_pre_vib: bool = False,
+        ts_disp_flat: np.ndarray | None = None,
+        ts_mode_flat: np.ndarray | None = None,
+        audit: AttemptAuditRecord | None = None,
         **kwargs,
     ) -> Literal["new", "old", "fail"] | str:
-        """Record the event as found.
+        """Record an exploration outcome into the network and isolated recorder.
 
-        If the event is a string, record it as a fail.
-        If the event is an EventBase, record it as a new/old event.
-        This function will write the event to the database if new event
-        is found. Otherwise, it will update the event information.
+        Surface dimer, adsorption, and bulk NEB outcomes are tracked in
+        separate recorder buckets so concurrent tasks never cross-contaminate
+        early-stopping statistics.
         """
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
@@ -553,16 +903,60 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             for_system = ""
         if for_gas is None:
             for_gas = ""
-        old_new = self.__recorder.cluster.setdefault(
-            for_cluster,
-            OldNewRecorder4Confidence(),
+
+        eff_kind: AttemptKind
+        if kind is not None:
+            eff_kind = kind
+        elif for_gas:
+            eff_kind = "adsorption"
+        else:
+            eff_kind = "dimer"
+
+        rec_key = (
+            f"{for_cluster}_{for_gas}"
+            if eff_kind == "adsorption"
+            else for_cluster
         )
-        if isinstance(event, str):
+        old_new = self._get_recorder_bucket(eff_kind, rec_key)
+        event_hash = ""
+
+        if matched_event_hash is not None:
+            event_hash = str(matched_event_hash)
+            if self.__metadata.has(event_hash):
+                self.__metadata.rxn_count_add_one(event_hash)
+                if not persist:
+                    self._append_journal(
+                        {"op": "rxn_count_add_one", "event_hash": event_hash}
+                    )
+            cluster_status = old_new.record_hit(
+                event_hash,
+                early=is_early,
+                pre_vib=is_pre_vib,
+            )
+            if not persist:
+                self._append_journal(
+                    {
+                        "op": "record_hit",
+                        "kind": eff_kind,
+                        "key": rec_key,
+                        "event_hash": event_hash,
+                        "early": is_early,
+                        "pre_vib": is_pre_vib,
+                    }
+                )
+            else:
+                self.persistence()
+            result = f"{cluster_status} {event_hash}"
+        elif event is None or isinstance(event, str):
             old_new.found_fail()
+            if not persist:
+                self._append_journal(
+                    {"op": "record_fail", "kind": eff_kind, "key": rec_key}
+                )
             result = "fail"
         elif isinstance(event, EventBase):
             simplified_threshold = self.__metadata.basic.simplified_threshold
-            if simplified_threshold > 0:
+            if not already_simplified and simplified_threshold > 0:
                 try:
                     event = event.simplify(
                         env_radius=simplified_threshold,
@@ -584,25 +978,73 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                     if event.T is not None:
                         event.T.write_npz(fname.with_suffix(".T.npz"))
                     raise ValueError(msg)
-            if self.write_event(
+            event_hash = event.hash
+            written_global = self.write_event(
                 event,
                 for_cluster,
                 for_system,
-                persist=persist,
+                persist=False,
                 **kwargs,
+            )
+            if (
+                eff_kind == "dimer"
+                and ts_disp_flat is not None
+                and isinstance(event, Reaction)
             ):
-                old_new.found_new()
-                result = f"new {event}"
+                self.__scheduler.add_known_sp(
+                    for_cluster,
+                    event_hash,
+                    ts_disp_flat,
+                    ts_mode_flat,
+                )
+            cluster_status = old_new.record_hit(event_hash)
+            if persist:
+                if written_global:
+                    self.persistence()
             else:
-                old_new.found_old()
-                result = f"old {event}"
+                if written_global:
+                    fp = self.__event_fingerprints.get(event_hash)
+                    self._append_journal(
+                        {
+                            "op": "write_event_info",
+                            "info": self.__metadata.read(event_hash).to_dict(),
+                            "count": 1,
+                            "fingerprint": (
+                                {
+                                    "dE_elec": fp.dE_elec,
+                                    "Ea_elec": fp.Ea_elec,
+                                }
+                                if fp is not None
+                                else None
+                            ),
+                        }
+                    )
+                else:
+                    self._append_journal(
+                        {"op": "rxn_count_add_one", "event_hash": event_hash}
+                    )
+                self._append_journal(
+                    {
+                        "op": "record_hit",
+                        "kind": eff_kind,
+                        "key": rec_key,
+                        "event_hash": event_hash,
+                        "early": False,
+                        "pre_vib": False,
+                    }
+                )
+            result = f"{cluster_status} {event}"
         else:
             raise ValueError(f"Unknown event type: {type(event)}")
 
-        min_found = self.__metadata.table.get_minconut_for(
-            cluster_key=for_cluster,
-            system_key=for_system,
-            gas_key=None,
+        min_found = (
+            old_new.min_hit_count()
+            if old_new.hits
+            else self.__metadata.table.get_minconut_for(
+                cluster_key=for_cluster,
+                system_key=for_system,
+                gas_key=for_gas or None,
+            )
         )
 
         info = RecorderInfo.from_oldnew(
@@ -614,6 +1056,10 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         )
         with self.__path_exploration_recorder.open("a") as f:
             f.write(info.to_csv_line() + "\n")
+        if audit is not None:
+            if not audit.event_hash and event_hash:
+                audit.event_hash = event_hash
+            self.record_audit(audit)
         return result
 
     def write_event(
@@ -652,6 +1098,15 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                     self.write_sysgraph(event.G, "gas")
                 if event.T is not None:
                     self.write_sysgraph(event.T, "ts")
+                self.__event_fingerprints[event.hash] = (
+                    compute_event_fingerprint(
+                        event_hash=event.hash,
+                        r=event.R,
+                        p=event.P,
+                        t=event.T,
+                        g=event.G,
+                    )
+                )
                 if persist:
                     self.persistence()
                 return True

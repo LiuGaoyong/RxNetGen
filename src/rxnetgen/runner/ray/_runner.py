@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import ray
@@ -29,6 +30,7 @@ from graphatoms.utils.bytestool import atomic_write_text
 
 from ._actor import RayNetworkActorHandle, create_network_actor
 from ._tasks import actor_call, submit_task, task_optimization
+from ._worker_pool import ComputePoolProtocol, create_compute_pool
 
 __all__ = ["RayRunnerBase"]
 
@@ -46,7 +48,9 @@ class RayRunnerBase:
         self.logger = create_logger(config, self.path)
 
         self._init_ray()
+        self._config_ref = ray.put(config)
         self._actor: RayNetworkActorHandle = create_network_actor(config)
+        self._worker_pool: ComputePoolProtocol | None = None
         self._init_gases()
         self._init_gas_numbers()
         self._init_run_state()
@@ -71,6 +75,55 @@ class RayRunnerBase:
     @property
     def actor(self) -> RayNetworkActorHandle:
         return self._actor
+
+    @property
+    def worker_pool(self) -> ComputePoolProtocol:
+        """Return the persistent compute worker pool (created lazily)."""
+        pool = getattr(self, "_worker_pool", None)
+        if pool is None:
+            cfg_ref = getattr(self, "_config_ref", None)
+            pool = create_compute_pool(self.config, config_ref=cfg_ref)
+            self._worker_pool = pool
+        return pool
+
+    def _run_optimization(
+        self,
+        *,
+        graph: Any,
+        graph_label: str,
+        allow_hash_change: bool,
+        allow_not_connected: bool,
+        run_vibration: bool,
+        deep_copy: bool = True,
+    ) -> Any:
+        """Run one optimization on the worker pool without resource deadlock."""
+        if (
+            getattr(self, "_worker_pool", None) is not None
+            or getattr(self.config, "parallel_ncpus_for_tasks", None)
+            is not None
+        ):
+            return self.worker_pool.run_one(
+                "run_optimization",
+                graph,
+                graph_label,
+                allow_hash_change=allow_hash_change,
+                allow_not_connected=allow_not_connected,
+                run_vibration=run_vibration,
+                deep_copy=deep_copy,
+            )
+        return ray.get(
+            submit_task(
+                task_optimization,
+                actor=self._actor,
+                config=self.config,
+                graph=graph,
+                graph_label=graph_label,
+                allow_hash_change=allow_hash_change,
+                allow_not_connected=allow_not_connected,
+                run_vibration=run_vibration,
+                deep_copy=deep_copy,
+            )
+        )
 
     def _gas_box_volume(self) -> float:
         length = self.config.gas_pressure_cache_box_length
@@ -99,18 +152,13 @@ class RayRunnerBase:
                 atoms = actor_call(self._actor, "read_atoms", gas_k, "gas")
                 gas = Gas.from_ase(atoms)
             else:
-                result = ray.get(
-                    submit_task(
-                        task_optimization,
-                        actor=self._actor,
-                        config=self.config,
-                        graph=gas,
-                        graph_label=gas_k,
-                        allow_hash_change=False,
-                        allow_not_connected=False,
-                        run_vibration=True,
-                        deep_copy=True,
-                    )
+                result = self._run_optimization(
+                    graph=gas,
+                    graph_label=gas_k,
+                    allow_hash_change=False,
+                    allow_not_connected=False,
+                    run_vibration=True,
+                    deep_copy=True,
                 )
                 if result.result is None:  # type: ignore
                     msg = f"Failed to optimize gas({gas_name})."
@@ -210,18 +258,13 @@ class RayRunnerBase:
             system = System.from_ase(atoms)
             self.logger.info(f"Load system({sys_k}) from database.")
         elif bool(self.config.exploration.optimization_for_system):
-            result = ray.get(
-                submit_task(
-                    task_optimization,
-                    actor=self._actor,
-                    config=self.config,
-                    graph=system,
-                    graph_label=sys_k,
-                    allow_hash_change=True,
-                    allow_not_connected=False,
-                    run_vibration=False,
-                    deep_copy=True,
-                )
+            result = self._run_optimization(
+                graph=system,
+                graph_label=sys_k,
+                allow_hash_change=True,
+                allow_not_connected=False,
+                run_vibration=False,
+                deep_copy=True,
             )
             if result.result is None:  # type: ignore
                 self.logger.warning(result.message)  # type: ignore
@@ -275,11 +318,17 @@ class RayRunnerBase:
     #                           lifecycle
     # ------------------------------------------------------------------
     def close(self) -> None:
-        """Persist the network and stop the actor."""
+        """Drain compute workers, persist the network, and stop the actor."""
+        pool = getattr(self, "_worker_pool", None)
         try:
-            actor_call(self._actor, "persistence")
+            if pool is not None:
+                pool.close()
+                self._worker_pool = None
         finally:
-            ray.kill(self._actor, no_restart=True)  # type: ignore
+            try:
+                actor_call(self._actor, "persistence")
+            finally:
+                ray.kill(self._actor, no_restart=True)  # type: ignore
 
     def run(self) -> None:
         raise NotImplementedError

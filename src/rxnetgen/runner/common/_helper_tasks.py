@@ -4,7 +4,7 @@ These helper functions only run calculation, and check the result.
 They also check whether the calculation is necessary and output logger.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import dataclasses as dc
 from io import StringIO
 from typing import Any, Literal, Protocol
@@ -14,6 +14,7 @@ from ase import Atoms
 
 from rxnetgen.config import Config
 from rxnetgen.network import ReactionNetwork
+from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.runner.common import _helper as funcs
 from rxnetgen.runner.common._helper import get_calculator
 from rxnetgen.runner.common._base import (
@@ -102,6 +103,7 @@ class HelperResult:
 @dc.dataclass
 class HelperOptimizationResult(HelperResult):
     result: Cluster | Gas | System | None
+    graph_label: str = ""
 
 
 def helper_optimization(
@@ -222,6 +224,20 @@ class HelperDimerResult(HelperResult):
     is_failed: bool = False
     for_cluster: str = ""
     for_system: str = ""
+    matched_event_hash: str | None = None
+    is_pre_vib_old: bool = False
+    is_early_old: bool = False
+    early_angle_deg: float | None = None
+    audit_candidate_hash: str | None = None
+    already_simplified: bool = False
+    dir_id: int | None = None
+    batch_id: int | None = None
+    seed: int | None = None
+    strategy: str = ""
+    audit_no_ip_sps: bool = False
+    n_force_calls: int = 0
+    ts_disp_flat: np.ndarray | None = None
+    ts_mode_flat: np.ndarray | None = None
 
 
 def helper_dimer(
@@ -386,6 +402,7 @@ class HelperNebResult(HelperResult):
     for_cluster: str = ""
     for_system: str = ""
     is_failed: bool = False
+    already_simplified: bool = False
 
 
 def helper_neb(
@@ -448,6 +465,11 @@ class HelperAdsorptionResult(HelperResult):
     for_cluster: str = ""
     for_gas: str = ""
     for_system: str = ""
+    is_failed: bool = False
+    matched_event_hash: str | None = None
+    is_pre_vib_old: bool = False
+    already_simplified: bool = False
+    irun: int = 0
 
 
 def helper_adsorption(
@@ -611,6 +633,7 @@ def compute_optimization(
             result=result,
             message=msg,
             cost_time=cost_time,
+            graph_label=graph_label,
         )
     elif isinstance(result, str):
         msg = f"CostTime={cost_time:.2f} for optimization failure: {result}"
@@ -619,6 +642,7 @@ def compute_optimization(
             result=None,
             message=msg,
             cost_time=cost_time,
+            graph_label=graph_label,
         )
     msg = f"Unknown type of result for optimization: {type(result)}."
     logger.error(msg)
@@ -626,6 +650,7 @@ def compute_optimization(
         result=None,
         message=msg,
         cost_time=cost_time,
+        graph_label=graph_label,
     )
 
 
@@ -640,11 +665,55 @@ def compute_dimer(
     allow_metal_element_in_gas: bool = False,
     for_system: str = "",
     gas_lookup: Callable[[str], Gas | None] | None = None,
+    gas_cache: Mapping[str, Gas] | None = None,
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    attempt_spec: AttemptSpec | None = None,
+    simplify_in_worker: bool = True,
+    record_trajectory: bool | None = None,
     deep_copy: bool = True,
 ) -> HelperDimerResult:
     """Run the dimer search without touching the reaction network."""
     _, logger = _new_helper_logger()
-    rxn_or_msg, (_, lst), cost_time, _ = funcs.helper_dimer(
+    dir_id = attempt_spec.dir_id if attempt_spec is not None else None
+    batch_id = attempt_spec.batch_id if attempt_spec is not None else None
+    seed = attempt_spec.seed if attempt_spec is not None else None
+    strategy = attempt_spec.strategy if attempt_spec is not None else ""
+    audit_no_ip_sps = (
+        bool(attempt_spec.audit_no_ip_sps)
+        if attempt_spec is not None
+        else False
+    )
+
+    if not cluster.check_minima(
+        fmax=float(config.event.max_force),
+        fqmin=float(config.event.min_frequency),
+    ):
+        msg = f"Cluster {cluster_key} is not at a minimum."
+        return HelperDimerResult(
+            result=None,
+            message=msg,
+            is_failed=True,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            dir_id=dir_id,
+            batch_id=batch_id,
+            seed=seed,
+            strategy=strategy,
+            audit_no_ip_sps=audit_no_ip_sps,
+        )
+
+    eff_gas_lookup = gas_lookup
+    if eff_gas_lookup is None and gas_cache is not None:
+        eff_gas_lookup = lambda gk: gas_cache.get(gk)  # noqa: E731
+
+    keep_traj = (
+        bool(record_trajectory)
+        if record_trajectory is not None
+        else bool(config.debug or config.exploration.record_trajectories)
+    )
+
+    detail = funcs.helper_dimer_detailed(
         config=config,
         graph=cluster,
         graph_label=cluster_key,
@@ -654,13 +723,75 @@ def compute_dimer(
         displacement=displacement,
         raise_when_fail=False,
         deep_copy=deep_copy,
-        gas_lookup=gas_lookup,
+        gas_lookup=eff_gas_lookup,
         allow_network_read=False,
+        known_events=known_events,
+        known_sps=known_sps,
+        attempt_spec=attempt_spec,
+        simplify_in_worker=simplify_in_worker,
+        record_trajectory=keep_traj,
     )
-    arr = np.array([a.positions for a in lst])
-    if isinstance(rxn_or_msg, str):
+    arr = (
+        np.array([a.positions for a in detail.trajectory])
+        if keep_traj and detail.trajectory
+        else None
+    )
+    if detail.is_early_old and detail.matched_event_hash is not None:
+        msg = (
+            f"Dimer search for {cluster_key} early-pruned (IP-SPS, "
+            f"angle={detail.early_angle_deg:.2f} deg) matching "
+            f"{detail.matched_event_hash} in {detail.cost_time:.2f} s."
+        )
+        logger.info(msg)
+        return HelperDimerResult(
+            result=None,
+            message=msg,
+            displacement_trajectory=arr,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            cost_time=detail.cost_time,
+            matched_event_hash=detail.matched_event_hash,
+            is_early_old=True,
+            early_angle_deg=detail.early_angle_deg,
+            dir_id=dir_id,
+            batch_id=batch_id,
+            seed=seed,
+            strategy=strategy,
+            audit_no_ip_sps=audit_no_ip_sps,
+            n_force_calls=detail.n_force_calls,
+        )
+    if detail.is_pre_vib_old and detail.matched_event_hash is not None:
+        msg = (
+            f"Dimer search for {cluster_key} matched known event "
+            f"{detail.matched_event_hash} before product vib in "
+            f"{detail.cost_time:.2f} s."
+        )
+        logger.info(msg)
+        return HelperDimerResult(
+            result=None,
+            message=msg,
+            displacement_trajectory=arr,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            cost_time=detail.cost_time,
+            matched_event_hash=detail.matched_event_hash,
+            is_pre_vib_old=True,
+            early_angle_deg=detail.early_angle_deg,
+            audit_candidate_hash=detail.audit_candidate_hash,
+            dir_id=dir_id,
+            batch_id=batch_id,
+            seed=seed,
+            strategy=strategy,
+            audit_no_ip_sps=audit_no_ip_sps,
+            n_force_calls=detail.n_force_calls,
+            ts_disp_flat=detail.ts_disp_flat,
+            ts_mode_flat=detail.ts_mode_flat,
+        )
+    if isinstance(detail.event_or_msg, str) or detail.event_or_msg is None:
         msg = f"Dimer search for {cluster_key} failed by "
-        msg += f"{cost_time:.2f} seconds because of {rxn_or_msg}"
+        msg += (
+            f"{detail.cost_time:.2f} seconds because of {detail.event_or_msg}"
+        )
         logger.error(msg)
         return HelperDimerResult(
             result=None,
@@ -669,18 +800,37 @@ def compute_dimer(
             displacement_trajectory=arr,
             for_cluster=cluster_key,
             for_system=for_system,
-            cost_time=cost_time,
+            cost_time=detail.cost_time,
+            early_angle_deg=detail.early_angle_deg,
+            audit_candidate_hash=detail.audit_candidate_hash,
+            dir_id=dir_id,
+            batch_id=batch_id,
+            seed=seed,
+            strategy=strategy,
+            audit_no_ip_sps=audit_no_ip_sps,
+            n_force_calls=detail.n_force_calls,
         )
     msg = f"Dimer search for {cluster_key} successfully, and"
-    msg += f" got {rxn_or_msg} by {cost_time:.2f} seconds."
+    msg += f" got {detail.event_or_msg} by {detail.cost_time:.2f} seconds."
     logger.info(msg)
     return HelperDimerResult(
-        result=rxn_or_msg,
+        result=detail.event_or_msg,
         message=msg,
         displacement_trajectory=arr,
         for_cluster=cluster_key,
         for_system=for_system,
-        cost_time=cost_time,
+        cost_time=detail.cost_time,
+        early_angle_deg=detail.early_angle_deg,
+        audit_candidate_hash=detail.audit_candidate_hash,
+        already_simplified=detail.already_simplified,
+        dir_id=dir_id,
+        batch_id=batch_id,
+        seed=seed,
+        strategy=strategy,
+        audit_no_ip_sps=audit_no_ip_sps,
+        n_force_calls=detail.n_force_calls,
+        ts_disp_flat=detail.ts_disp_flat,
+        ts_mode_flat=detail.ts_mode_flat,
     )
 
 
@@ -695,6 +845,8 @@ def compute_neb(
     for_system: str = "",
     allow_fixed_bonds_change: bool = False,
     nimages: int = 5,
+    simplify_in_worker: bool = True,
+    record_trajectory: bool | None = None,
     deep_copy: bool = True,
     **kwargs,
 ) -> HelperNebResult:
@@ -714,6 +866,11 @@ def compute_neb(
             is_failed=True,
         )
 
+    keep_traj = (
+        bool(record_trajectory)
+        if record_trajectory is not None
+        else bool(config.debug or config.exploration.record_trajectories)
+    )
     rxn_or_msg, (_, lst), cost_time, _ = funcs.helper_neb(
         config=config,
         graph=cluster,
@@ -730,7 +887,11 @@ def compute_neb(
             )
         ),
     )
-    arr = np.array([a.positions for a in lst[-int(nimages) :]])
+    arr = (
+        np.array([a.positions for a in lst[-int(nimages) :]])
+        if keep_traj and lst
+        else None
+    )
     if isinstance(rxn_or_msg, str):
         msg = f"NEB search for {cluster_key} failed by "
         msg += f"{cost_time:.2f} seconds because of {rxn_or_msg}"
@@ -744,6 +905,25 @@ def compute_neb(
             is_failed=True,
             cost_time=cost_time,
         )
+    already_simplified = False
+    if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+        try:
+            rxn_or_msg = rxn_or_msg.simplify(
+                env_radius=float(config.event.simplified_threshold)
+            )
+            already_simplified = True
+        except Exception as e:
+            msg = f"NEB search for {cluster_key} failed to simplify: {e}"
+            return HelperNebResult(
+                result=None,
+                message=msg,
+                trajectory=arr,
+                candidate_key=candidate_key,
+                for_cluster=cluster_key,
+                for_system=for_system,
+                is_failed=True,
+                cost_time=cost_time,
+            )
     msg = f"NEB search for {cluster_key} successfully, and"
     msg += f" got {rxn_or_msg} by {cost_time:.2f} seconds."
     return HelperNebResult(
@@ -754,6 +934,7 @@ def compute_neb(
         for_cluster=cluster_key,
         for_system=for_system,
         cost_time=cost_time,
+        already_simplified=already_simplified,
     )
 
 
@@ -767,11 +948,14 @@ def compute_adsorption(
     initial_atoms: Atoms | None = None,
     allow_fixed_atoms_adsorption: bool = False,
     for_system: str = "",
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    simplify_in_worker: bool = True,
     deep_copy: bool = True,
+    irun: int = 0,
 ) -> HelperAdsorptionResult:
     """Run the adsorption search without touching the reaction network."""
     _, logger = _new_helper_logger()
-    rxn_or_msg, _, cost_time, _ = funcs.helper_adsorption(
+    detail = funcs.helper_adsorption_detailed(
         gas=gas,
         graph=graph,
         config=config,
@@ -781,24 +965,50 @@ def compute_adsorption(
         allow_hash_change=True,
         raise_when_fail=False,
         deep_copy=deep_copy,
+        known_events=known_events,
+        simplify_in_worker=simplify_in_worker,
     )
+    if detail.is_pre_vib_old and detail.matched_event_hash is not None:
+        msg = (
+            f"Adsorption search {cluster_key} with {gas_key} matched known "
+            f"event {detail.matched_event_hash} before product vib in "
+            f"{detail.cost_time:.2f} s."
+        )
+        return HelperAdsorptionResult(
+            result=None,
+            message=msg,
+            cost_time=detail.cost_time,
+            for_cluster=cluster_key,
+            for_gas=gas_key,
+            for_system=for_system,
+            matched_event_hash=detail.matched_event_hash,
+            is_pre_vib_old=True,
+            irun=irun,
+        )
+    rxn_or_msg = detail.event_or_msg
     msg = f"Adsorption search {cluster_key} with {gas_key} " + r"{}"
-    msg += f" by {cost_time:.2f} seconds because of {rxn_or_msg}"
-    if isinstance(rxn_or_msg, str):
+    msg += f" by {detail.cost_time:.2f} seconds because of {rxn_or_msg}"
+    if isinstance(rxn_or_msg, str) or rxn_or_msg is None:
         msg = msg.format("failed")
         logger.error(msg)
         return HelperAdsorptionResult(
             result=None,
             message=msg,
+            cost_time=detail.cost_time,
             for_cluster=cluster_key,
             for_gas=gas_key,
             for_system=for_system,
+            is_failed=True,
+            irun=irun,
         )
     msg = msg.format("successfully")
     return HelperAdsorptionResult(
         result=rxn_or_msg,
         message=msg,
+        cost_time=detail.cost_time,
         for_cluster=cluster_key,
         for_gas=gas_key,
         for_system=for_system,
+        already_simplified=detail.already_simplified,
+        irun=irun,
     )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from time import perf_counter
-from typing import override
+from typing import Any, override
 
 import ray
 from ase import Atoms
@@ -14,7 +14,7 @@ from graphatoms.system import System
 
 from ._expl import RayExplorationMixin
 from ._runner import RayRunnerBase
-from ._tasks import actor_call, submit_task, task_apply, wait_one
+from ._tasks import actor_call
 
 __all__ = ["RayReactionNetworkGenerator"]
 
@@ -73,22 +73,17 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                 )
                 break
             self.logger.info(
-                f"Istep={self._istep}: Explore {len(unexplored)} systems."
+                f"Istep={self._istep}: Explore {len(unexplored)} systems "
+                "(cross-system pipelined)."
             )
-            for sys_key, system in unexplored.items():
-                start = perf_counter()
-                expl_success, _ = self.explore(system)
-                end = perf_counter()
-                if expl_success:
-                    self.logger.info(
-                        f"Istep={self._istep}: Exploration finished by "
-                        f"{end - start:.2f} s for system={sys_key}"
-                    )
-                else:
-                    self.logger.warning(
-                        f"Istep={self._istep}: Exploration failed by "
-                        f"{end - start:.2f} s for system={sys_key}"
-                    )
+            start = perf_counter()
+            expl_map = self.explore_systems(unexplored)
+            end = perf_counter()
+            n_ok = sum(1 for ok, _ in expl_map.values() if ok)
+            self.logger.info(
+                f"Istep={self._istep}: Pipelined exploration finished for "
+                f"{n_ok}/{len(unexplored)} systems in {end - start:.2f} s."
+            )
             system_dct = self._match_and_apply(system_dct)
         self.logger.info("-" * self._log_length)
         self.logger.info(f"Istep={self._istep}: Simulation finished.")
@@ -97,62 +92,102 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         self,
         dct: dict[str, System],
     ) -> dict[str, System]:
-        futures = []
         record = self._match_apply_recorder.record
         key_rxns = actor_call(self.actor, "key_rxn")
-        config_ref = ray.put(self.config) if key_rxns else None
-        for sys_key, system in dct.items():
-            # `record` is a plain dict after a restart (JSON round trip).
+        if not key_rxns:
+            return dct
+
+        # Gather all pending (sys_key, rxn_key, is_forward) tasks
+        per_sys_specs: dict[str, list[tuple[str, bool, None]]] = {}
+        needed_rxns: set[str] = set()
+        for sys_key in dct:
             rec = record.setdefault(sys_key, set())
-            system_ref = None
-            for is_forward in [True, False]:
+            specs: list[tuple[str, bool, None]] = []
+            for is_forward in (True, False):
                 for rxn_key in key_rxns:
                     if (rxn_key, is_forward) not in rec:
-                        if system_ref is None:
-                            system_ref = ray.put(system)
-                        futures.append(
-                            submit_task(
-                                task_apply,
-                                actor=self.actor,
-                                config=self.config,
-                                config_ref=config_ref,
-                                rxn_key=rxn_key,
-                                system=system_ref,
-                                match_mode=None,
-                                raise_when_fail=False,
-                                forward=is_forward,
-                            )
-                        )
-                        rec.add((rxn_key, is_forward))
-        self._match_apply_recorder.persist(self._match_apply_path)
-        self.logger.info(
-            f"Istep={self._istep}: Submit {len(futures)} match and apply tasks."
+                        specs.append((rxn_key, is_forward, None))
+                        needed_rxns.add(rxn_key)
+            if specs:
+                per_sys_specs[sys_key] = specs
+
+        if not needed_rxns:
+            return dct
+
+        event_store, tol_store = actor_call(
+            self.actor, "export_apply_bundle", sorted(needed_rxns)
+        )
+        event_ref = ray.put(event_store)
+        tol_ref = ray.put(tol_store)
+        chunk_size = max(
+            1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
 
-        while len(futures) > 0:
-            res, futures = wait_one(futures)
-            rxn_key, forward, apply_result, rmsd = res  # type: ignore
-            if isinstance(apply_result, Atoms):
-                new_system = System.from_ase(
-                    apply_result,
-                    parse_bonds=self.config.bonds,  # type: ignore
-                    parse_atoms_is_outer_or_not=True,
+        work_chunks: list[tuple[str, Any, list[tuple[str, bool, None]]]] = []
+        total_pairs = 0
+        for sys_key, specs in per_sys_specs.items():
+            sys_ref = ray.put(dct[sys_key])
+            total_pairs += len(specs)
+            for i in range(0, len(specs), chunk_size):
+                work_chunks.append(
+                    (sys_key, sys_ref, specs[i : i + chunk_size])
                 )
-                new_sys_key = new_system.get_key_for_metadata(False)
-                dct[new_sys_key] = new_system
-                self._check_reconstruction(rxn_key, rmsd)
-                self.logger.info(
-                    f"Apply for rxn_key={rxn_key}(fwd={forward}) "
-                    f"Successfully, RMSD={rmsd:.4f}, System={new_sys_key}"
+
+        self.logger.info(
+            f"Istep={self._istep}: Submit {total_pairs} match and apply pairs "
+            f"in {len(work_chunks)} chunks."
+        )
+
+        pool = self.worker_pool
+        idx = 0
+        while idx < len(work_chunks) or pool.inflight_count > 0:
+            while idx < len(work_chunks) and pool.has_idle():
+                sys_key, sys_ref, chunk = work_chunks[idx]
+                pool.submit(
+                    "run_apply_chunk",
+                    sys_ref,
+                    chunk,
+                    event_ref,
+                    tol_ref,
+                    meta=sys_key,
+                    raise_when_fail=False,
                 )
-            elif isinstance(apply_result, str):
-                self.logger.info(
-                    f"Apply for rxn_key={rxn_key}(fwd={forward}) failed. "
-                    f"Its error message is '{apply_result}'."
-                )
-            else:
-                raise AssertionError(
-                    "Apply result is not a ase.Atoms/str object. "
-                    f"Its type is {type(apply_result)}."
-                )
+                idx += 1
+            for res_chunk, sys_key, exc in pool.wait_batch(
+                max_returns=max(1, pool.inflight_count),
+                timeout=0.05,
+            ):
+                if exc is not None:
+                    raise exc
+                rec = record.setdefault(sys_key, set())
+                for rxn_key, forward, apply_result, rmsd in res_chunk:
+                    rec.add((rxn_key, forward))
+                    if isinstance(apply_result, Atoms):
+                        new_system = System.from_ase(
+                            apply_result,
+                            parse_bonds=self.config.bonds,  # type: ignore
+                            parse_atoms_is_outer_or_not=True,
+                        )
+                        new_sys_key = new_system.get_key_for_metadata(False)
+                        dct[new_sys_key] = new_system
+                        self._check_reconstruction(rxn_key, rmsd)
+                        self.logger.info(
+                            f"Apply for rxn_key={rxn_key}(fwd={forward}) "
+                            f"Successfully, RMSD={rmsd:.4f}, "
+                            f"System={new_sys_key}"
+                        )
+                    elif isinstance(apply_result, str):
+                        self.logger.info(
+                            f"Apply for rxn_key={rxn_key}(fwd={forward}) "
+                            f"failed. Its error message is '{apply_result}'."
+                        )
+                    else:
+                        raise AssertionError(
+                            "Apply result is not a ase.Atoms/str object. "
+                            f"Its type is {type(apply_result)}."
+                        )
+
+        # Persist only after results complete so a crash cannot skip unfinished
+        # match/apply pairs on restart.
+        self._match_apply_recorder.persist(self._match_apply_path)
         return dct

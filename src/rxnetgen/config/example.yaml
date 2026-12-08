@@ -59,7 +59,7 @@ exploration:
   surface_only_explore_single_core: true
   allow_multiple_adsorption: false
   allow_explore_bulk: false
-  thetacutoff: 30
+  thetacutoff: -1 # < 0 disables IP-SPS; > 0 enables batch-frozen Known-SP IP-SPS (deg)
   nfibonacci: 200
 
 event:

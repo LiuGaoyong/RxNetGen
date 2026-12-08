@@ -33,7 +33,7 @@ classifiers = [
 ]
 dependencies = [
     "ase>=3.0",
-    "graphatoms>=3.0",
+    "graphatoms>=4.0",
     "hydra-core",
     "loguru",
     "numpy",
@@ -49,17 +49,8 @@ ray = ["ray[default]>=2.52"]
 nequip = ["nequip"]
 
 [dependency-groups]
-dev = [
-    "rxnetgen[ray]",
-    "ruff>=0.11",
-    "pytest>=8.3",
-    "pytest-xdist",
-]
-notebook = [
-    "jupyterlab",
-    "chemiscope",
-    "nglview",
-]
+dev = ["rxnetgen[ray]", "ruff>=0.11", "pytest>=8.3", "pytest-xdist"]
+notebook = ["jupyterlab", "chemiscope", "nglview"]
 
 # uv config
 [tool.uv]

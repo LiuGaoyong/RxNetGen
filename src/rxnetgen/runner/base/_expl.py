@@ -4,10 +4,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
 
-from rxnetgen.network._recorder import OldNewRecorder4Confidence
-from rxnetgen.runner.common._helper import get_calculator
 from rxnetgen.runner.common import (
     RunnerABC,
     helper_adsorption,
@@ -16,7 +13,6 @@ from rxnetgen.runner.common import (
     helper_optimization,
 )
 from graphatoms.system import Cluster, Gas, SysGraph, System
-from rxnetgen.utils import asetools
 from rxnetgen.utils.adsorption import Helper
 from rxnetgen.utils.aseqhull import get_voronoi_candidates
 
@@ -218,7 +214,6 @@ class ExplorationBase(RunnerABC):
             msg = f"Cluster {cluster_key} is not at a minimum."
             self.logger.error(self._reformat_message(msg))
             raise AssertionError(msg)
-        calc: Calculator = get_calculator(self.config)
         start: float = perf_counter()
         futures: list = []
 
@@ -226,53 +221,17 @@ class ExplorationBase(RunnerABC):
         # submit dimer tasks to executor
         # -----------------------------------------------------------
         for _ in range(int(self.config.exploration.maxtry)):
-            thetacutoff = float(self.config.exploration.thetacutoff)
-            if thetacutoff < 0:
-                futures.append(
-                    self.executor.submit(
-                        helper_dimer,
-                        config=self.config,
-                        graph_label=cluster_key,
-                        allow_fixed_bonds_change=False,
-                        graph=cluster.model_copy(deep=True),
-                        raise_when_fail=False,
-                        displacement=None,
-                    )
+            futures.append(
+                self.executor.submit(
+                    helper_dimer,
+                    config=self.config,
+                    graph_label=cluster_key,
+                    allow_fixed_bonds_change=False,
+                    graph=cluster.model_copy(deep=True),
+                    raise_when_fail=False,
+                    displacement=None,
                 )
-            else:
-                disp = asetools.call_dimer_displace(
-                    atoms=cluster.to_ase().copy(),
-                    calc=calc,
-                    mask=None,
-                    parse_mask_from_atoms=True,
-                    start=start,
-                )
-                can_be_skip, cosine = self.network.exploration_can_be_skipped(
-                    cluster_key=cluster_key,
-                    diffpositions=disp,
-                    thetacutoff=thetacutoff,
-                )
-                if can_be_skip:
-                    self.network.recorder.cluster.setdefault(
-                        cluster_key,
-                        OldNewRecorder4Confidence(),
-                    ).found_skip()
-                    msg = "Skip to submit dimer task for "
-                else:
-                    msg = "Submit dimer task for "
-                    futures.append(
-                        self.executor.submit(
-                            helper_dimer,
-                            config=self.config,
-                            graph_label=cluster_key,
-                            allow_fixed_bonds_change=False,
-                            graph=cluster.model_copy(deep=True),
-                            raise_when_fail=False,
-                            displacement=disp,
-                        )
-                    )
-                msg = f"{msg}{cluster_key}, cosine={cosine:.2f}"
-                self.logger.info(self._reformat_message(msg))
+            )
         self.logger.info(
             self._reformat_message(
                 f"Submit {len(futures)} dimer tasks by "
@@ -291,7 +250,8 @@ class ExplorationBase(RunnerABC):
                 for_gas=None,
                 for_cluster=cluster_key,
                 for_system=system_key,
-                persist=True,
+                kind="dimer",
+                persist=False,
             )
             if label.startswith("fail"):
                 msg = f"Dimer search {label} by {cost_time:.2f}"
@@ -428,7 +388,8 @@ class ExplorationBase(RunnerABC):
                 for_gas=gas_key,
                 for_cluster=cluster_key,
                 for_system=system_key,
-                persist=True,
+                kind="adsorption",
+                persist=False,
             )
             if event_label.startswith("fail"):
                 msg = f"Adsorption search {event_label} by {cost_time:.2f}"
@@ -543,7 +504,8 @@ class ExplorationBase(RunnerABC):
                     for_gas=None,
                     for_cluster=cluster_key,
                     for_system=system_key,
-                    persist=True,
+                    kind="bulk",
+                    persist=False,
                 )
                 # record the explored candidate, so a restart will skip it
                 key = str(label).split("|", 1)[-1]

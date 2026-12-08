@@ -1,8 +1,9 @@
-"""Exploration orchestration for the Ray-native runners.
+"""Pipelined exploration orchestration for the Ray-native runners.
 
-The mixin assumes the concrete runner provides ``analysis``, ``gas_lst``,
-``gas_pressure_dct`` and ``actor``; it does not use ``self.network`` or an
-executor.
+Uses a persistent :class:`RayComputeWorkerPool` (zero Actor RPCs from compute
+workers), a Driver-side sliding window with cross-cluster/cross-system
+pipelining, deterministic ``dir_id`` prefix settlement, and batched atomic
+writes to :class:`RayNetworkActor`.
 """
 
 from __future__ import annotations
@@ -14,15 +15,31 @@ from typing import Any
 import numpy as np
 import ray
 from ase import Atoms
+from graphatoms.system import Cluster, Gas, System
 
+from rxnetgen.network._attempt import AttemptOutcome, KnownEventFingerprint
+from rxnetgen.network._stopping import build_stopping_rule
 from rxnetgen.runner.common._helper_tasks import (
     HelperAdsorptionResult,
     HelperDimerResult,
     HelperNebResult,
+    HelperOptimizationResult,
     HelperResult,
 )
-from rxnetgen.runner.exploration import classify_clusters
-from graphatoms.system import Cluster, Gas, System
+from rxnetgen.runner.common._orchestrator import (
+    AdsWorkItem,
+    BulkWorkItem,
+    DimerWorkItem,
+    GlobalExplorationScheduler,
+    OptWorkItem,
+    WorkItem,
+    build_audit_record_for_adsorption,
+    build_audit_record_for_dimer,
+    build_audit_record_for_neb,
+)
+from rxnetgen.runner.exploration import (
+    _classify_single_cluster,
+)
 from rxnetgen.utils.adsorption import Helper
 from rxnetgen.utils.aseqhull import get_voronoi_candidates
 
@@ -30,7 +47,6 @@ from ._tasks import (
     actor_call,
     submit_task,
     task_adsorption,
-    task_dimer,
     task_neb,
     task_optimization,
     wait_one,
@@ -40,82 +56,720 @@ __all__ = ["RayExplorationMixin"]
 
 
 class RayExplorationMixin:
-    """Ray-native implementation of the v2 exploration algorithm."""
+    """Ray-native pipelined exploration using a persistent compute pool."""
 
     def explore(
         self,
         system: System | Atoms | None = None,
     ) -> tuple[bool, float]:
-        dct, system_key, energy = self.analysis(system)
-        if system_key == "":
-            return False, energy
+        """Explore a single system via :meth:`explore_systems`."""
+        res = self.explore_systems({"_single": system})
+        return res.get("_single", (False, float("nan")))
 
-        config_ref = ray.put(self.config)
-        dct = self._optimize_clusters(dct, config_ref=config_ref)
-        lst_4bulk, lst_4surface, lst_4adsorption = classify_clusters(
+    def explore_systems(
+        self,
+        systems: dict[str, System | Atoms | None],
+    ) -> dict[str, tuple[bool, float]]:
+        """Explore one or more systems sharing a single Ray compute pool.
+
+        Features:
+        * Cross-system cluster deduplication and single-RPC cache lookup.
+        * Cluster-level pipelining: each optimized cluster enters exploration
+          immediately without waiting for slower optimizations.
+        * Driver-side sliding window (one active call per idle compute worker),
+          eliminating ``maxtry`` flooding and ``ray.cancel`` zombie tasks.
+        * Contiguous ``dir_id`` prefix commit with Strategy 1 late-result
+          isolation for strict reproducibility across worker counts.
+        """
+        outcomes: dict[str, tuple[bool, float]] = {}
+        pool = self.worker_pool
+        expl_cfg = self.config.exploration
+        stopping_rule = build_stopping_rule(expl_cfg)
+        max_inflight_cluster = max(1, min(pool.size, int(expl_cfg.batch_size)))
+        scheduler = GlobalExplorationScheduler(
             self.config,
-            dct,
+            max_inflight_per_cluster=max_inflight_cluster,
         )
-        msg = f"The system {system_key} will be explored"
-        msg += f" with {len(lst_4bulk)}-bulk,{len(lst_4adsorption)}"
-        msg += f"-adsorption,{len(lst_4surface)}-surface."
-        self.logger.info(msg)
 
-        refs: list = []
-        dimer_refs: dict[str, list] = defaultdict(list)
-        if len(lst_4bulk) > 0:
-            refs.extend(
-                self._submit_bulk(
-                    lst_4bulk,
-                    system_key=system_key,
-                    config_ref=config_ref,
+        all_raw_clusters: dict[str, Cluster] = {}
+        cluster_meta: dict[str, list[tuple[str, tuple[bool, int, str]]]] = (
+            defaultdict(list)
+        )
+
+        for req_key, sys_obj in systems.items():
+            dct, system_key, energy = self.analysis(sys_obj)
+            if system_key == "":
+                outcomes[req_key] = (False, energy)
+                continue
+            outcomes[req_key] = (True, energy)
+            for label, cluster in dct.items():
+                ck = cluster.get_key_for_metadata(False)
+                if ck not in all_raw_clusters:
+                    all_raw_clusters[ck] = cluster
+                cluster_meta[ck].append((system_key, label))
+
+        if not all_raw_clusters:
+            return outcomes
+
+        cached_map: dict[str, Cluster] = actor_call(
+            self.actor,
+            "batch_object_has_been_optimized",
+            all_raw_clusters,
+        )
+        snapshot: dict[str, Any] = actor_call(
+            self.actor,
+            "get_exploration_snapshot",
+            list(all_raw_clusters.keys()),
+        )
+
+        finished_clusters: set[str] = snapshot["finished_clusters"]
+        cluster_next_dir_ids: dict[str, int] = snapshot["cluster_next_dir_ids"]
+        cluster_ip_sps_disabled: dict[str, bool] = snapshot[
+            "cluster_ip_sps_disabled"
+        ]
+        finished_adsorptions: set[str] = snapshot["finished_adsorptions"]
+        explored_bulk: set[str] = snapshot["explored_bulk"]
+        known_events: dict[str, KnownEventFingerprint] = snapshot[
+            "known_events"
+        ]
+        known_sps: dict[
+            str, tuple[list[str], np.ndarray, np.ndarray | None]
+        ] = snapshot["known_sps"]
+        gas_cache: dict[str, Gas] = snapshot["gas_cache"]
+        for g in self.gas_lst:
+            gas_cache.setdefault(g.get_key_for_metadata(False), g)
+
+        # Shared read-only Plasma Object Store refs
+        known_events_ref = ray.put(known_events)
+        known_sps_refs: dict[str, Any] = {
+            ck: ray.put(v) for ck, v in known_sps.items()
+        }
+        gas_cache_ref = ray.put(gas_cache)
+        gas_refs: dict[str, Any] = {
+            g.get_key_for_metadata(False): ray.put(g) for g in self.gas_lst
+        }
+        cluster_refs: dict[str, Any] = {}
+
+        def _enqueue_cluster(
+            ck: str,
+            cluster: Cluster,
+            meta_list: list[tuple[str, tuple[bool, int, str]]],
+        ) -> None:
+            cluster_refs[ck] = ray.put(cluster)
+            for_sys = meta_list[0][0]
+            need_bulk = False
+            need_surface = False
+            need_ads = False
+            for _, (is_surface, ncore, _) in meta_list:
+                b, s, a = _classify_single_cluster(
+                    self.config, is_surface, ncore
                 )
-            )
-        for cluster in lst_4adsorption:
-            cluster_ref = ray.put(cluster)
-            for gas in self.gas_lst:
-                refs.extend(
-                    self._submit_adsorption(
+                need_bulk = need_bulk or b
+                need_surface = need_surface or s
+                need_ads = need_ads or a
+            if need_bulk:
+                n_b = scheduler.enqueue_bulk(
+                    cluster,
+                    explored_bulk=explored_bulk,
+                    for_system=for_sys,
+                )
+                if n_b == 0:
+                    self.logger.info(
+                        f"The bulk exploration for {ck} is finished."
+                    )
+            if need_ads:
+                for gas in self.gas_lst:
+                    n_a = scheduler.enqueue_adsorption(
                         cluster,
                         gas,
-                        system_key=system_key,
-                        config_ref=config_ref,
-                        cluster_ref=cluster_ref,
+                        finished_adsorptions=finished_adsorptions,
+                        for_system=for_sys,
+                    )
+                    if n_a == 0:
+                        gk = gas.get_key_for_metadata(False)
+                        self.logger.info(
+                            f"The adsorption for {ck} with {gk} "
+                            "has been explored."
+                        )
+            if need_surface:
+                if ck in finished_clusters:
+                    self.logger.info(f"the cluster {ck} has been explored.")
+                else:
+                    scheduler.register_surface_cluster(
+                        cluster,
+                        for_system=for_sys,
+                        start_dir_id=cluster_next_dir_ids.get(ck, 0),
+                        ip_sps_disabled=cluster_ip_sps_disabled.get(ck, False),
+                    )
+
+        pending_opt_meta: dict[
+            str, list[tuple[str, tuple[bool, int, str]]]
+        ] = {}
+        for ck, raw_cluster in all_raw_clusters.items():
+            if ck in cached_map:
+                opt_c = cached_map[ck]
+                self.logger.info(f"Read '{ck}' from the DB for {opt_c}.")
+                _enqueue_cluster(ck, opt_c, cluster_meta[ck])
+            else:
+                pending_opt_meta[ck] = cluster_meta[ck]
+                scheduler.enqueue_optimization(
+                    OptWorkItem(
+                        cluster_key=ck,
+                        cluster=raw_cluster,
+                        labels=cluster_meta[ck],
                     )
                 )
-        for cluster in lst_4surface:
-            cluster_key = cluster.get_key_for_metadata(False)
-            if actor_call(
-                self.actor,
-                "exploration_can_be_finished",
-                float(self.config.exploration.maxconfidence),
-                cluster_key,
-            ):
-                self.logger.info(
-                    f"the cluster {cluster_key} has been explored."
+
+        new_since_persist = 0
+        last_persist = perf_counter()
+        persist_interval = float(expl_cfg.persist_interval_seconds)
+        persist_every = max(1, int(expl_cfg.persist_every_n_new))
+
+        def _dispatch(item: WorkItem) -> None:
+            if isinstance(item, OptWorkItem):
+                pool.submit(
+                    "run_optimization",
+                    item.cluster,
+                    item.cluster_key,
+                    meta=item,
+                    allow_hash_change=False,
+                    allow_not_connected=False,
+                    run_vibration=True,
+                    deep_copy=True,
                 )
-                continue
-            cluster_ref = ray.put(cluster)
-            for _ in range(int(self.config.exploration.maxtry)):
-                ref = submit_task(
-                    task_dimer,
-                    actor=self.actor,
-                    config=self.config,
-                    config_ref=config_ref,
-                    cluster=cluster_ref,
-                    for_system=system_key,
+            elif isinstance(item, BulkWorkItem):
+                c_ref = cluster_refs[item.cluster_key]
+                pool.submit(
+                    "run_neb",
+                    c_ref,
+                    item.cluster_key,
+                    item.intermediate_atoms,
+                    item.final_atoms,
+                    meta=item,
+                    candidate_key=item.candidate_key,
+                    for_system=item.for_system,
+                    allow_fixed_bonds_change=False,
+                    deep_copy=True,
+                )
+            elif isinstance(item, AdsWorkItem):
+                c_ref = cluster_refs[item.cluster_key]
+                g_ref = gas_refs[item.gas_key]
+                pool.submit(
+                    "run_adsorption",
+                    g_ref,
+                    c_ref,
+                    item.cluster_key,
+                    item.gas_key,
+                    meta=item,
+                    initial_atoms=item.initial_atoms,
+                    for_system=item.for_system,
+                    known_events=known_events_ref,
+                    deep_copy=True,
+                    irun=item.irun,
+                )
+            else:
+                assert isinstance(item, DimerWorkItem)
+                ck = item.cluster_key
+                c_ref = cluster_refs[ck]
+                sp_ref = known_sps_refs.get(ck)
+                pool.submit(
+                    "run_dimer",
+                    c_ref,
+                    ck,
+                    meta=item,
+                    attempt_spec=item.spec,
+                    known_events=known_events_ref,
+                    known_sps=sp_ref,
+                    gas_cache=gas_cache_ref,
+                    for_system=item.spec.for_system,
                     allow_metal_element_in_gas=False,
                     allow_fixed_bonds_change=False,
                     allow_desorption="all",
                     deep_copy=True,
                 )
-                refs.append(ref)
-                dimer_refs[cluster_key].append(ref)
-        self._collect(refs, dimer_refs=dimer_refs)
-        return True, energy
+
+        def _fill_pool() -> None:
+            while pool.has_idle():
+                item = scheduler.pop_next_work()
+                if item is None:
+                    break
+                _dispatch(item)
+
+        def _synthesize_failure(meta: WorkItem, exc: BaseException) -> Any:
+            err_msg = f"Ray worker failure: {exc}"
+            if isinstance(meta, OptWorkItem):
+                return HelperOptimizationResult(
+                    result=None,
+                    message=err_msg,
+                    graph_label=meta.cluster_key,
+                )
+            if isinstance(meta, BulkWorkItem):
+                return HelperNebResult(
+                    result=None,
+                    message=err_msg,
+                    candidate_key=meta.candidate_key,
+                    for_cluster=meta.cluster_key,
+                    for_system=meta.for_system,
+                    is_failed=True,
+                )
+            if isinstance(meta, AdsWorkItem):
+                return HelperAdsorptionResult(
+                    result=None,
+                    message=err_msg,
+                    for_cluster=meta.cluster_key,
+                    for_gas=meta.gas_key,
+                    for_system=meta.for_system,
+                    is_failed=True,
+                    irun=meta.irun,
+                )
+            assert isinstance(meta, DimerWorkItem)
+            return HelperDimerResult(
+                result=None,
+                message=err_msg,
+                is_failed=True,
+                for_cluster=meta.cluster_key,
+                for_system=meta.spec.for_system,
+                dir_id=meta.spec.dir_id,
+                batch_id=meta.spec.batch_id,
+                seed=meta.spec.seed,
+                strategy=meta.spec.strategy,
+                audit_no_ip_sps=meta.spec.audit_no_ip_sps,
+            )
+
+        def _queue_late_audit(
+            actor_ops: list[dict[str, Any]],
+            late_res: HelperDimerResult,
+        ) -> None:
+            late_hash = (
+                late_res.matched_event_hash
+                if late_res.matched_event_hash
+                else (
+                    late_res.result.hash if late_res.result is not None else ""
+                )
+            )
+            late_outcome: AttemptOutcome
+            if late_res.is_early_old:
+                late_outcome = "old_early"
+            elif late_res.is_pre_vib_old:
+                late_outcome = "old_pre_vib"
+            elif late_res.result is not None:
+                late_outcome = "old"
+            else:
+                late_outcome = "fail"
+            audit = build_audit_record_for_dimer(
+                late_res,
+                outcome=late_outcome,
+                event_hash=late_hash,
+                is_late=True,
+            )
+            actor_ops.append({"op": "audit_only", "audit": audit})
+
+        _fill_pool()
+        while pool.inflight_count > 0 or scheduler.has_issuable_work():
+            _fill_pool()
+            if pool.inflight_count == 0:
+                break
+            completed = pool.wait_batch(
+                max_returns=min(16, max(1, pool.inflight_count)),
+                timeout=0.05,
+            )
+            actor_ops: list[dict[str, Any]] = []
+            opt_newly_ready: list[tuple[str, Cluster]] = []
+            gas_cache_dirty = False
+            known_events_dirty = False
+
+            for res, meta, exc in completed:
+                if exc is not None or res is None:
+                    res = _synthesize_failure(
+                        meta, exc or RuntimeError("empty result")
+                    )
+                if not isinstance(res, HelperResult):
+                    raise NotImplementedError(
+                        f"Unknown result type {type(res)}"
+                    )
+                self.logger.info(res.message)
+
+                if isinstance(res, HelperOptimizationResult):
+                    ck = res.graph_label or (
+                        meta.cluster_key
+                        if isinstance(meta, OptWorkItem)
+                        else ""
+                    )
+                    if isinstance(res.result, Cluster):
+                        actor_ops.append(
+                            {
+                                "op": "write_sysgraph",
+                                "graph": res.result,
+                                "type": "cluster",
+                            }
+                        )
+                        opt_newly_ready.append((ck, res.result))
+                    else:
+                        pending_opt_meta.pop(ck, None)
+
+                elif isinstance(res, HelperDimerResult):
+                    ck = res.for_cluster
+                    state = scheduler.dimer_states.get(ck)
+                    if state is None:
+                        continue
+                    ready, late_items = state.receive_result(res)
+                    for item in ready:
+                        if state.stopped:
+                            late_items.append(item)
+                            continue
+                        check_finish_on_item = (
+                            stopping_rule.name != "batch_plateau"
+                        )
+                        if (
+                            item.is_early_old
+                            and item.matched_event_hash is not None
+                        ):
+                            ev_hash = item.matched_event_hash
+                            audit = build_audit_record_for_dimer(
+                                item, outcome="old_early", event_hash=ev_hash
+                            )
+                            actor_ops.append(
+                                {
+                                    "op": "found",
+                                    "kind": "dimer",
+                                    "event": None,
+                                    "for_gas": None,
+                                    "for_cluster": ck,
+                                    "for_system": item.for_system,
+                                    "matched_event_hash": ev_hash,
+                                    "is_early": True,
+                                    "dir_id": item.dir_id,
+                                    "check_finish": check_finish_on_item,
+                                    "audit": audit,
+                                }
+                            )
+                        elif (
+                            item.is_pre_vib_old
+                            and item.matched_event_hash is not None
+                        ):
+                            ev_hash = item.matched_event_hash
+                            audit = build_audit_record_for_dimer(
+                                item, outcome="old_pre_vib", event_hash=ev_hash
+                            )
+                            actor_ops.append(
+                                {
+                                    "op": "found",
+                                    "kind": "dimer",
+                                    "event": None,
+                                    "for_gas": None,
+                                    "for_cluster": ck,
+                                    "for_system": item.for_system,
+                                    "matched_event_hash": ev_hash,
+                                    "is_pre_vib": True,
+                                    "dir_id": item.dir_id,
+                                    "check_finish": check_finish_on_item,
+                                    "audit": audit,
+                                }
+                            )
+                        elif item.result is not None:
+                            ev_hash = item.result.hash
+                            audit = build_audit_record_for_dimer(
+                                item, outcome="new", event_hash=ev_hash
+                            )
+                            actor_ops.append(
+                                {
+                                    "op": "found",
+                                    "kind": "dimer",
+                                    "event": item.result,
+                                    "for_gas": None,
+                                    "for_cluster": ck,
+                                    "for_system": item.for_system,
+                                    "already_simplified": (
+                                        item.already_simplified
+                                    ),
+                                    "ts_disp_flat": item.ts_disp_flat,
+                                    "ts_mode_flat": item.ts_mode_flat,
+                                    "dir_id": item.dir_id,
+                                    "check_finish": check_finish_on_item,
+                                    "audit": audit,
+                                }
+                            )
+                            if item.result.G is not None:
+                                gk = item.result.G.get_key_for_metadata(False)
+                                if gk not in gas_cache:
+                                    gas_cache[gk] = item.result.G
+                                    gas_cache_dirty = True
+                        else:
+                            ev_hash = ""
+                            audit = build_audit_record_for_dimer(
+                                item, outcome="fail"
+                            )
+                            actor_ops.append(
+                                {
+                                    "op": "found",
+                                    "kind": "dimer",
+                                    "event": item.message,
+                                    "for_gas": None,
+                                    "for_cluster": ck,
+                                    "for_system": item.for_system,
+                                    "dir_id": item.dir_id,
+                                    "check_finish": check_finish_on_item,
+                                    "audit": audit,
+                                }
+                            )
+
+                        if item.audit_no_ip_sps and item.audit_candidate_hash:
+                            actor_ops.append(
+                                {
+                                    "op": "ip_sps_audit",
+                                    "cluster_key": ck,
+                                    "dir_id": item.dir_id,
+                                    "is_false_positive": (
+                                        ev_hash != item.audit_candidate_hash
+                                    ),
+                                }
+                            )
+                        if item.dir_id is not None:
+                            actor_ops.append(
+                                {
+                                    "op": "advance_dir_id",
+                                    "cluster_key": ck,
+                                    "next_dir_id": item.dir_id + 1,
+                                }
+                            )
+                            if ((item.dir_id + 1) % state.batch_size) == 0:
+                                defer_zero = (
+                                    state.ip_sps_auto_halve
+                                    and not state.ip_sps_disabled
+                                    and state.effective_thetacutoff > 2.0
+                                )
+                                actor_ops.append(
+                                    {
+                                        "op": "close_batch",
+                                        "cluster_key": ck,
+                                        "dir_id": item.dir_id,
+                                        "defer_stop_on_zero": defer_zero,
+                                    }
+                                )
+                    for late_res in late_items:
+                        _queue_late_audit(actor_ops, late_res)
+
+                elif isinstance(res, HelperAdsorptionResult):
+                    ck = res.for_cluster
+                    gk = res.for_gas
+                    label_key = f"{ck}_{gk}"
+                    if (
+                        res.is_pre_vib_old
+                        and res.matched_event_hash is not None
+                    ):
+                        audit = build_audit_record_for_adsorption(
+                            res,
+                            irun=res.irun,
+                            outcome="old_pre_vib",
+                            event_hash=res.matched_event_hash,
+                        )
+                        actor_ops.append(
+                            {
+                                "op": "found",
+                                "kind": "adsorption",
+                                "event": None,
+                                "for_gas": gk,
+                                "for_cluster": ck,
+                                "for_system": res.for_system,
+                                "matched_event_hash": res.matched_event_hash,
+                                "is_pre_vib": True,
+                                "check_finish": False,
+                                "audit": audit,
+                            }
+                        )
+                    elif res.result is not None:
+                        audit = build_audit_record_for_adsorption(
+                            res,
+                            irun=res.irun,
+                            outcome="new",
+                            event_hash=res.result.hash,
+                        )
+                        actor_ops.append(
+                            {
+                                "op": "found",
+                                "kind": "adsorption",
+                                "event": res.result,
+                                "for_gas": gk,
+                                "for_cluster": ck,
+                                "for_system": res.for_system,
+                                "already_simplified": res.already_simplified,
+                                "check_finish": False,
+                                "audit": audit,
+                            }
+                        )
+                    else:
+                        audit = build_audit_record_for_adsorption(
+                            res, irun=res.irun, outcome="fail"
+                        )
+                        actor_ops.append(
+                            {
+                                "op": "found",
+                                "kind": "adsorption",
+                                "event": res.message,
+                                "for_gas": gk,
+                                "for_cluster": ck,
+                                "for_system": res.for_system,
+                                "check_finish": False,
+                                "audit": audit,
+                            }
+                        )
+                    if scheduler.mark_adsorption_item_done(label_key):
+                        actor_ops.append(
+                            {"op": "add_adsorption", "label": label_key}
+                        )
+
+                elif isinstance(res, HelperNebResult):
+                    ck = res.for_cluster
+                    if res.result is not None:
+                        audit = build_audit_record_for_neb(
+                            res, outcome="new", event_hash=res.result.hash
+                        )
+                        actor_ops.append(
+                            {
+                                "op": "found",
+                                "kind": "bulk",
+                                "event": res.result,
+                                "for_gas": None,
+                                "for_cluster": ck,
+                                "for_system": res.for_system,
+                                "already_simplified": res.already_simplified,
+                                "check_finish": False,
+                                "audit": audit,
+                            }
+                        )
+                    else:
+                        audit = build_audit_record_for_neb(res, outcome="fail")
+                        actor_ops.append(
+                            {
+                                "op": "found",
+                                "kind": "bulk",
+                                "event": res.message,
+                                "for_gas": None,
+                                "for_cluster": ck,
+                                "for_system": res.for_system,
+                                "check_finish": False,
+                                "audit": audit,
+                            }
+                        )
+                    actor_ops.append(
+                        {
+                            "op": "add_bulk",
+                            "label": f"{ck}@{res.candidate_key}",
+                        }
+                    )
+
+            if actor_ops:
+                now = perf_counter()
+                should_persist = (
+                    new_since_persist >= persist_every
+                    or (now - last_persist) >= persist_interval
+                )
+                acks: list[dict[str, Any]] = actor_call(
+                    self.actor,
+                    "record_attempt_batch",
+                    actor_ops,
+                    persist=should_persist,
+                )
+                if should_persist:
+                    new_since_persist = 0
+                    last_persist = now
+
+                extra_late_ops: list[dict[str, Any]] = []
+                for ack in acks:
+                    op = ack["op"]
+                    if op == "found":
+                        if ack.get("is_new"):
+                            new_since_persist += 1
+                            fp = ack.get("fingerprint")
+                            ev_h = ack.get("event_hash")
+                            if fp is not None and ev_h:
+                                known_events[ev_h] = fp
+                                known_events_dirty = True
+                        if ack.get("finished"):
+                            ck = ack["cluster_key"]
+                            st = scheduler.dimer_states.get(ck)
+                            if st is not None and not st.stopped:
+                                flushed = st.mark_stopped(
+                                    ack.get("stop_dir_id")
+                                )
+                                for late_r in flushed:
+                                    _queue_late_audit(extra_late_ops, late_r)
+                                cov = ack.get("coverage")
+                                cov_s = cov.summary_str() if cov else ""
+                                self.logger.info(
+                                    f"Finish exploration for {ck} "
+                                    f"(rule={stopping_rule.name}, "
+                                    f"stop_dir_id={st.stop_dir_id}): {cov_s}"
+                                )
+                    elif op == "ip_sps_audit" and ack.get("disabled"):
+                        ck = ack["cluster_key"]
+                        st = scheduler.dimer_states.get(ck)
+                        if st is not None and not st.ip_sps_disabled:
+                            st.ip_sps_disabled = True
+                            self.logger.warning(
+                                f"IP-SPS audit false-positive rate > 2% for "
+                                f"{ck}; disabling IP-SPS for this cluster."
+                            )
+                    elif op == "close_batch" and not ack.get("skipped"):
+                        ck = ack["cluster_key"]
+                        sp_snap = ack.get("known_sps")
+                        if sp_snap is not None:
+                            known_sps[ck] = sp_snap
+                            known_sps_refs[ck] = ray.put(sp_snap)
+                        st = scheduler.dimer_states.get(ck)
+                        if st is not None and not st.stopped:
+                            if ack.get("finished"):
+                                flushed = st.mark_stopped(
+                                    ack.get("stop_dir_id")
+                                )
+                                for late_r in flushed:
+                                    _queue_late_audit(extra_late_ops, late_r)
+                                cov = ack.get("coverage")
+                                cov_s = cov.summary_str() if cov else ""
+                                self.logger.info(
+                                    f"Finish exploration for {ck} "
+                                    f"(rule={stopping_rule.name}, "
+                                    f"stop_dir_id={st.stop_dir_id}): {cov_s}"
+                                )
+                            elif st.maybe_halve_thetacutoff(
+                                new_in_batch=int(ack.get("new_in_batch", 0))
+                            ):
+                                self.logger.info(
+                                    f"Halved IP-SPS thetacutoff for {ck} to "
+                                    f"{st.effective_thetacutoff:.2f} deg."
+                                )
+                if extra_late_ops:
+                    actor_call(
+                        self.actor,
+                        "record_attempt_batch",
+                        extra_late_ops,
+                        persist=False,
+                    )
+
+            # Enqueue newly optimized clusters immediately (pipelining)
+            for ck, opt_cluster in opt_newly_ready:
+                meta_list = pending_opt_meta.pop(ck, [])
+                if meta_list:
+                    _enqueue_cluster(ck, opt_cluster, meta_list)
+
+            if known_events_dirty:
+                known_events_ref = ray.put(known_events)
+            if gas_cache_dirty:
+                gas_cache_ref = ray.put(gas_cache)
+
+        for ck, st in scheduler.dimer_states.items():
+            if not st.stopped:
+                cov = actor_call(self.actor, "coverage_stats", ck)
+                self.logger.info(
+                    f"Cluster {ck} reached budget (maxtry={st.maxtry}): "
+                    f"{cov.summary_str()}"
+                )
+
+        actor_call(self.actor, "persistence")
+        return outcomes
 
     # ------------------------------------------------------------------
-    #                          optimization
+    #   Legacy helpers kept for backward-compatible unit tests & callers
     # ------------------------------------------------------------------
     def _optimize_clusters(
         self,
@@ -179,9 +833,6 @@ class RayExplorationMixin:
         )
         return optimized
 
-    # ------------------------------------------------------------------
-    #                          submission
-    # ------------------------------------------------------------------
     def _bulk_candidates(
         self,
         cluster: Cluster,
@@ -324,9 +975,6 @@ class RayExplorationMixin:
         )
         return refs
 
-    # ------------------------------------------------------------------
-    #                           collection
-    # ------------------------------------------------------------------
     def _collect(
         self,
         refs: list,
@@ -357,18 +1005,7 @@ class RayExplorationMixin:
                         cluster_key,
                     )
                 ):
-                    cluster_refs = tracked_dimer.pop(cluster_key)
-                    pending_set = set(pending)
-                    to_cancel = [r for r in cluster_refs if r in pending_set]
-                    for r in to_cancel:
-                        ray.cancel(r, force=False)
-                    if to_cancel:
-                        cancel_set = set(to_cancel)
-                        pending = [r for r in pending if r not in cancel_set]
-                        self.logger.info(
-                            f"Finish exploration for {cluster_key}; "
-                            f"canceled {len(to_cancel)} pending dimer tasks."
-                        )
+                    tracked_dimer.pop(cluster_key)
             elif isinstance(result, HelperNebResult):
                 pass
             else:

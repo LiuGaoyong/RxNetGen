@@ -3,13 +3,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase.cluster.octahedron import Octahedron
+from graphatoms.system import Cluster, System
 from hydra import compose, initialize
 
 import rxnetgen.runner.exploration as v2expl
 from rxnetgen.config import CONFIG_DIR, Config
 from rxnetgen.runner.common._helper_tasks import HelperNebResult
 from rxnetgen.runner.otfkmc import OTFKMC
-from graphatoms.system import Cluster, System
 
 this_dir = Path(__file__).parent
 
@@ -76,7 +76,7 @@ def test_bulk_exploration_flow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = OTFKMC(config=config)
-    candidate_runner = runner._ExplorationBase__second_step_bulk
+    candidate_runner = runner._ExplorationBase__second_step_bulk  # type: ignore
     monkeypatch.setattr(v2expl, "helper_neb", fake_helper_neb)
     monkeypatch.setattr(runner, "executor", EagerExecutor())
 

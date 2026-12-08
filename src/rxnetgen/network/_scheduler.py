@@ -1,7 +1,7 @@
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Self, override
+from typing import Any, Self, override
 
 import numpy as np
 from pydantic import BaseModel, FilePath, NewPath, validate_call
@@ -27,15 +27,93 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 class Scheduler(BaseModel):
     dR: dict[str, NDArray] = {}
     is_fixed: dict[str, NDArray] = {}
+    # Batch-frozen Known-SP vectors for in-flight IP-SPS (Hayakawa et al. 2021)
+    sp_hashes: dict[str, list[str]] = {}
+    sp_dR: dict[str, NDArray] = {}
+    sp_modes: dict[str, NDArray] = {}
 
     @override
     def __str__(self) -> str:
         msg = " ".join(f"{k}:{len(v)}dR" for k, v in self.dR.items())
-        return f"{self.__class__.__name__}({msg})"
+        sp_msg = " ".join(f"{k}:{len(v)}SP" for k, v in self.sp_hashes.items())
+        parts = [p for p in (msg, sp_msg) if p]
+        return f"{self.__class__.__name__}({' | '.join(parts)})"
 
     def clear(self) -> None:
         self.is_fixed.clear()
         self.dR.clear()
+        self.sp_hashes.clear()
+        self.sp_dR.clear()
+        self.sp_modes.clear()
+
+    def add_known_sp(
+        self,
+        cluster_key: str,
+        event_hash: str,
+        disp_flat: np.ndarray,
+        mode_flat: np.ndarray | None = None,
+    ) -> bool:
+        """Record a confirmed saddle-point displacement & mode vector."""
+        disp = np.asarray(disp_flat, dtype=float).reshape(-1)
+        norm = float(np.linalg.norm(disp))
+        if norm <= 1e-12:
+            return False
+        disp_unit = (disp / norm).reshape(1, -1)
+
+        if mode_flat is not None:
+            mode = np.asarray(mode_flat, dtype=float).reshape(-1)
+            m_norm = float(np.linalg.norm(mode))
+            mode_unit = (
+                (mode / m_norm).reshape(1, -1)
+                if m_norm > 1e-12
+                else np.zeros_like(disp_unit)
+            )
+        else:
+            mode_unit = np.zeros_like(disp_unit)
+
+        hashes = self.sp_hashes.setdefault(cluster_key, [])
+        if event_hash in hashes:
+            return False
+        if cluster_key in self.sp_dR:
+            if self.sp_dR[cluster_key].shape[1] != disp_unit.shape[1]:
+                return False
+            self.sp_dR[cluster_key] = np.vstack(
+                (self.sp_dR[cluster_key], disp_unit)
+            )
+            self.sp_modes[cluster_key] = np.vstack(
+                (self.sp_modes[cluster_key], mode_unit)
+            )
+        else:
+            self.sp_dR[cluster_key] = disp_unit
+            self.sp_modes[cluster_key] = mode_unit
+        hashes.append(event_hash)
+        return True
+
+    def get_known_sps(
+        self,
+        cluster_key: str,
+    ) -> tuple[list[str], np.ndarray, np.ndarray | None] | None:
+        """Return ``(hashes, unit_dR, unit_modes)`` for ``cluster_key``."""
+        hashes = self.sp_hashes.get(cluster_key)
+        if not hashes or cluster_key not in self.sp_dR:
+            return None
+        modes = self.sp_modes.get(cluster_key)
+        return (
+            list(hashes),
+            self.sp_dR[cluster_key].copy(),
+            (modes.copy() if modes is not None else None),
+        )
+
+    def export_all_known_sps(
+        self,
+    ) -> dict[str, tuple[list[str], np.ndarray, np.ndarray | None]]:
+        """Return a snapshot dict of known SP vectors for all clusters."""
+        out: dict[str, tuple[list[str], np.ndarray, np.ndarray | None]] = {}
+        for ck in list(self.sp_hashes):
+            entry = self.get_known_sps(ck)
+            if entry is not None:
+                out[ck] = entry
+        return out
 
     @validate_call
     def write_npz(
@@ -46,8 +124,17 @@ class Scheduler(BaseModel):
         **kwargs,
     ) -> FilePath:
         save: Callable = np.savez_compressed if compress else np.savez
-        dct = {f"{k}_is_fixed": v for k, v in self.is_fixed.items()}
-        dct = {f"{k}_dR": v for k, v in self.dR.items()} | dct
+        dct: dict[str, np.ndarray] = {}
+        for k, v in self.is_fixed.items():
+            dct[f"{k}_is_fixed"] = v
+        for k, v in self.dR.items():
+            dct[f"{k}_dR"] = v
+        for k, hashes in self.sp_hashes.items():
+            dct[f"{k}_sp_hashes"] = np.asarray(hashes, dtype=str)
+        for k, v in self.sp_dR.items():
+            dct[f"{k}_sp_dR"] = v
+        for k, v in self.sp_modes.items():
+            dct[f"{k}_sp_modes"] = v
         atomic_write(
             target=filename,
             writer=lambda p: save(p, allow_pickle=False, **dct),
@@ -57,15 +144,19 @@ class Scheduler(BaseModel):
     @classmethod
     @validate_call
     def read_npz(cls, filename: FilePath, *args, **kwargs) -> Self:
-        data: dict[str, dict[str, NDArray]] = defaultdict(dict)
+        data: dict[str, dict[str, Any]] = defaultdict(dict)
+        # Match longer suffixes first so "<key>_sp_dR" is not parsed as "_dR".
+        suffixes = ("sp_hashes", "sp_modes", "sp_dR", "is_fixed", "dR")
         with np.load(filename) as npz:
             dct: Mapping[str, NDArray] = npz
             for k, v in dct.items():
-                # Split on the known suffix: `rsplit("_", 1)` would turn
-                # "<key>_is_fixed" into ("<key>_is", "fixed").
-                for field in ("is_fixed", "dR"):
+                for field in suffixes:
                     if k.endswith(f"_{field}"):
-                        data[field][k.removesuffix(f"_{field}")] = v
+                        key = k.removesuffix(f"_{field}")
+                        if field == "sp_hashes":
+                            data[field][key] = [str(x) for x in v.tolist()]
+                        else:
+                            data[field][key] = v
                         break
                 else:
                     raise KeyError(f"Unknown scheduler entry: {k}")

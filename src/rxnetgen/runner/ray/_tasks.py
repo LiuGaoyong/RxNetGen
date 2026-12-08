@@ -12,6 +12,7 @@ the network call.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -19,9 +20,9 @@ import ray
 from ase import Atoms
 
 from rxnetgen.config import Config
+from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.network._clsnetwork import ReactionNetwork
 from rxnetgen.runner.common._helper import (
-    get_calculator,
     compute_apply,
     compute_match,
 )
@@ -35,15 +36,16 @@ from rxnetgen.runner.common._helper_tasks import (
     compute_neb,
     compute_optimization,
 )
-from rxnetgen.reaction import EventInfo
-from graphatoms.system import Cluster, Gas, System
-from rxnetgen.utils.asetools import call_dimer_displace
+from rxnetgen.reaction import EventBase, EventInfo
+from graphatoms.system import Cluster, Gas, SysGraph, System
 
 from ._actor import RayNetworkActorHandle
+from ._worker_pool import _run_apply_chunk_impl, _run_match_chunk_impl
 
 __all__ = [
     "submit_task",
     "wait_one",
+    "wait_batch",
     "actor_call",
     "task_optimization",
     "task_dimer",
@@ -51,6 +53,12 @@ __all__ = [
     "task_adsorption",
     "task_match",
     "task_apply",
+    "pure_task_optimization",
+    "pure_task_dimer",
+    "pure_task_neb",
+    "pure_task_adsorption",
+    "pure_task_match_chunk",
+    "pure_task_apply_chunk",
 ]
 
 
@@ -65,9 +73,13 @@ def submit_task(
     config_ref: Any | None = None,
     **kwargs,
 ):
-    """Submit one Ray task with the actor and the configured CPU count."""
+    """Submit one Ray task with the actor and configured CPU/GPU resources."""
     ncpus = max(1, int(config.parallel_ncpus_for_tasks))
-    return task.options(num_cpus=ncpus).remote(
+    ngpus = max(0.0, float(getattr(config, "parallel_ngpus_for_tasks", 0.0)))
+    opts: dict[str, Any] = {"num_cpus": ncpus}
+    if ngpus > 0.0:
+        opts["num_gpus"] = ngpus
+    return task.options(**opts).remote(
         actor=actor,
         config=config if config_ref is None else config_ref,
         **kwargs,
@@ -78,6 +90,22 @@ def wait_one(refs: list) -> tuple[object, list]:
     """Return one finished result and the remaining ObjectRefs."""
     done, remaining = ray.wait(refs, num_returns=1)
     return ray.get(done[0]), list(remaining)
+
+
+def wait_batch(
+    refs: list,
+    *,
+    max_returns: int = 16,
+    timeout: float | None = 0.05,
+) -> tuple[list[object], list]:
+    """Return up to ``max_returns`` completed results and remaining refs."""
+    if not refs:
+        return [], []
+    n_req = min(max(1, int(max_returns)), len(refs))
+    done, remaining = ray.wait(refs, num_returns=n_req, timeout=timeout)
+    if not done:
+        done, remaining = ray.wait(refs, num_returns=1)
+    return [ray.get(r) for r in done], list(remaining)
 
 
 def actor_call(
@@ -163,32 +191,6 @@ def task_dimer(
             for_system=for_system,
         )
 
-    thetacutoff = float(config.exploration.thetacutoff)
-    displacement: np.ndarray | None = None
-    if thetacutoff > 0:
-        displacement = call_dimer_displace(
-            atoms=cluster.to_ase().copy(),
-            parse_mask_from_atoms=True,
-            calc=get_calculator(config),
-            mask=None,
-        )
-        can_skip, cosine = actor_call(
-            actor,
-            "exploration_can_be_skipped",
-            thetacutoff,
-            displacement,
-            cluster_key,
-        )
-        if can_skip:
-            actor_call(actor, "record_skip", cluster_key)
-            return HelperDimerResult(
-                result=None,
-                message=f"Skip {cluster_key} exploration. Cosine={cosine:.4f}.",
-                is_skipped=True,
-                for_cluster=cluster_key,
-                for_system=for_system,
-            )
-
     def _lookup_gas(gas_key: str) -> Gas | None:
         if actor_call(actor, "contain_sysgraph", gas_key, "gas"):
             return actor_call(actor, "read_sysgraph", gas_key, "gas")
@@ -198,9 +200,9 @@ def task_dimer(
         config=config,
         cluster=cluster,
         cluster_key=cluster_key,
-        displacement=displacement,
         for_system=for_system,
         gas_lookup=_lookup_gas,
+        simplify_in_worker=True,
         **kwargs,
     )
     if result.result is not None:
@@ -211,7 +213,9 @@ def task_dimer(
             None,
             cluster_key,
             for_system=for_system,
-            persist=True,
+            kind="dimer",
+            already_simplified=result.already_simplified,
+            persist=False,
         )
         if str(result.result) not in event_label:
             result.message += (
@@ -226,8 +230,12 @@ def task_dimer(
             None,
             cluster_key,
             for_system=for_system,
-            persist=True,
+            kind="dimer",
+            persist=False,
         )
+    # Drop large objects already written to the actor before returning to driver
+    result.result = None
+    result.displacement_trajectory = None
     return result
 
 
@@ -268,7 +276,9 @@ def task_neb(
             None,
             cluster_key,
             for_system=for_system,
-            persist=True,
+            kind="bulk",
+            already_simplified=result.already_simplified,
+            persist=False,
         )
         if str(result.result) not in event_label:
             result.message += (
@@ -283,7 +293,8 @@ def task_neb(
             None,
             cluster_key,
             for_system=for_system,
-            persist=True,
+            kind="bulk",
+            persist=False,
         )
     actor_call(actor, "add_bulk", f"{cluster_key}@{candidate_key}")
     return result
@@ -347,7 +358,9 @@ def task_adsorption(
             gas_key,
             cluster_key,
             for_system=for_system,
-            persist=True,
+            kind="adsorption",
+            already_simplified=result.already_simplified,
+            persist=False,
         )
         if str(result.result) not in event_label:
             result.message += (
@@ -414,3 +427,150 @@ def _actor_tolerance(
     if float(config.geometry.tolerance) <= 0:
         return 0.0
     return float(actor_call(actor, "tolerance_for_cluster", cluster_key))
+
+
+# ----------------------------------------------------------------------
+#     Pure-compute Ray tasks (zero Actor RPCs, used in stateless mode)
+# ----------------------------------------------------------------------
+@ray.remote
+def pure_task_optimization(
+    config: Config,
+    graph: Cluster | Gas | System,
+    graph_label: str,
+    **kwargs,
+) -> HelperOptimizationResult:
+    """Optimize one graph without calling the network actor."""
+    return compute_optimization(
+        config=config,
+        graph=graph,
+        graph_label=graph_label,
+        **kwargs,
+    )
+
+
+@ray.remote
+def pure_task_dimer(
+    config: Config,
+    cluster: Cluster,
+    cluster_key: str,
+    *,
+    attempt_spec: AttemptSpec | None = None,
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    gas_cache: Mapping[str, Gas] | None = None,
+    for_system: str = "",
+    allow_fixed_bonds_change: bool = False,
+    allow_desorption: bool | str = "all",
+    allow_metal_element_in_gas: bool = False,
+    deep_copy: bool = True,
+) -> HelperDimerResult:
+    """Pure dimer search with worker-side simplification and zero actor RPC."""
+    return compute_dimer(
+        config=config,
+        cluster=cluster,
+        cluster_key=cluster_key,
+        attempt_spec=attempt_spec,
+        known_events=known_events,
+        known_sps=known_sps,
+        gas_cache=gas_cache,
+        for_system=for_system,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        allow_desorption=allow_desorption,  # type: ignore[arg-type]
+        allow_metal_element_in_gas=allow_metal_element_in_gas,
+        simplify_in_worker=True,
+        deep_copy=deep_copy,
+    )
+
+
+@ray.remote
+def pure_task_adsorption(
+    config: Config,
+    gas: Gas,
+    graph: Cluster | System,
+    cluster_key: str,
+    gas_key: str,
+    *,
+    initial_atoms: Atoms | None = None,
+    for_system: str = "",
+    known_events: Mapping[str, KnownEventFingerprint] | None = None,
+    allow_fixed_atoms_adsorption: bool = False,
+    deep_copy: bool = True,
+    irun: int = 0,
+) -> HelperAdsorptionResult:
+    """Pure adsorption search with pre-vib dedup and zero actor RPC."""
+    return compute_adsorption(
+        gas=gas,
+        config=config,
+        graph=graph,
+        cluster_key=cluster_key,
+        gas_key=gas_key,
+        initial_atoms=initial_atoms,
+        for_system=for_system,
+        known_events=known_events,
+        allow_fixed_atoms_adsorption=allow_fixed_atoms_adsorption,
+        simplify_in_worker=True,
+        deep_copy=deep_copy,
+        irun=irun,
+    )
+
+
+@ray.remote
+def pure_task_neb(
+    config: Config,
+    cluster: Cluster,
+    cluster_key: str,
+    intermediate_atoms: Atoms,
+    final_atoms: Atoms,
+    *,
+    candidate_key: str = "",
+    for_system: str = "",
+    allow_fixed_bonds_change: bool = False,
+    nimages: int = 5,
+    deep_copy: bool = True,
+) -> HelperNebResult:
+    """Pure bulk NEB search with worker-side simplification and zero RPC."""
+    return compute_neb(
+        config=config,
+        cluster=cluster,
+        cluster_key=cluster_key,
+        intermediate_atoms=intermediate_atoms,
+        final_atoms=final_atoms,
+        candidate_key=candidate_key,
+        for_system=for_system,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        nimages=nimages,
+        simplify_in_worker=True,
+        deep_copy=deep_copy,
+    )
+
+
+@ray.remote
+def pure_task_match_chunk(
+    config: Config,
+    system: System,
+    chunk_specs: list[tuple[str, bool, str, float]],
+    pattern_store: Mapping[str, SysGraph],
+) -> list[tuple[str, bool, np.ndarray | None]]:
+    """Run a batch of graph match operations with zero actor RPCs."""
+    return _run_match_chunk_impl(config, system, chunk_specs, pattern_store)
+
+
+@ray.remote
+def pure_task_apply_chunk(
+    config: Config,
+    system: System | Atoms,
+    chunk_specs: list[tuple[str, bool, np.ndarray | None]],
+    event_store: Mapping[str, EventBase],
+    tolerance_store: Mapping[str, float],
+    *,
+    raise_when_fail: bool = False,
+) -> list[tuple[str, bool, Atoms | str, float]]:
+    """Run a batch of event applications with zero actor RPCs."""
+    return _run_apply_chunk_impl(
+        config,
+        system,
+        chunk_specs,
+        event_store,
+        tolerance_store,
+        raise_when_fail=raise_when_fail,
+    )

@@ -17,7 +17,7 @@ guards this invariant.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -27,11 +27,16 @@ from ray.actor import ActorClass, ActorProxy
 
 from rxnetgen.config import Config
 from rxnetgen.network import ReactionNetwork
+from rxnetgen.network._attempt import (
+    AttemptAuditRecord,
+    AttemptKind,
+)
 from rxnetgen.network._clsnetwork import NETWORK_PATH_PREFIX
 from rxnetgen.network._metadata import (
     _MetaDataBasic as MetaDataBasic,
 )
 from rxnetgen.network._recorder import OldNewRecorder4Confidence
+from rxnetgen.network._stopping import build_stopping_rule
 from rxnetgen.reaction import EventBase, EventInfo
 from rxnetgen.runner.common._base import find_clusters
 from rxnetgen.runner.common._helper import (
@@ -163,12 +168,20 @@ class _RayNetworkActor:
 
     async def found(
         self,
-        event: EventBase | str,
+        event: EventBase | str | None,
         for_gas: str | None,
         for_cluster: str,
         *,
         for_system: str | None = None,
         persist: bool = True,
+        kind: AttemptKind | None = None,
+        already_simplified: bool = False,
+        matched_event_hash: str | None = None,
+        is_early: bool = False,
+        is_pre_vib: bool = False,
+        ts_disp_flat: np.ndarray | None = None,
+        ts_mode_flat: np.ndarray | None = None,
+        audit: AttemptAuditRecord | None = None,
     ) -> str:
         return self._network.found(
             event,
@@ -176,7 +189,331 @@ class _RayNetworkActor:
             for_cluster=for_cluster,
             for_system=for_system,
             persist=persist,
+            kind=kind,
+            already_simplified=already_simplified,
+            matched_event_hash=matched_event_hash,
+            is_early=is_early,
+            is_pre_vib=is_pre_vib,
+            ts_disp_flat=ts_disp_flat,
+            ts_mode_flat=ts_mode_flat,
+            audit=audit,
         )
+
+    async def batch_object_has_been_optimized(
+        self,
+        graphs: dict[Any, Cluster],
+    ) -> dict[Any, Cluster]:
+        """Check optimization cache for many clusters in a single RPC."""
+        found: dict[Any, Cluster] = {}
+        for key, graph in graphs.items():
+            cached = self._network.object_has_been_optimized(graph)
+            if isinstance(cached, Cluster):
+                found[key] = cached
+        return found
+
+    async def get_exploration_snapshot(
+        self,
+        cluster_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Export exploration state, known events, Known-SPs & gas cache."""
+        stopping_rule = build_stopping_rule(self._config.exploration)
+        confidence = float(self._config.exploration.maxconfidence)
+        keys_to_check = (
+            list(cluster_keys)
+            if cluster_keys is not None
+            else list(self._network.recorder.cluster.keys())
+        )
+        finished_clusters: set[str] = set()
+        cluster_next_dir_ids: dict[str, int] = {}
+        cluster_ip_sps_disabled: dict[str, bool] = {}
+        for ck in keys_to_check:
+            rec = self._network.recorder.cluster.get(ck)
+            if rec is not None:
+                cluster_next_dir_ids[ck] = int(rec.next_dir_id)
+                cluster_ip_sps_disabled[ck] = bool(rec.ip_sps_disabled)
+                if self._network.exploration_can_be_finished(
+                    confidence=confidence,
+                    cluster_key=ck,
+                    stopping_rule=stopping_rule,
+                ):
+                    finished_clusters.add(ck)
+            else:
+                cluster_next_dir_ids[ck] = 0
+                cluster_ip_sps_disabled[ck] = False
+        gas_cache: dict[str, Gas] = {
+            gk: Gas.from_ase(self._network.db_gas[gk])
+            for gk in self._network.db_gas
+        }
+        return {
+            "finished_clusters": finished_clusters,
+            "cluster_next_dir_ids": cluster_next_dir_ids,
+            "cluster_ip_sps_disabled": cluster_ip_sps_disabled,
+            "finished_adsorptions": set(self._network.recorder.adsorption),
+            "explored_bulk": set(self._network.recorder.bulk),
+            "known_events": self._network.get_known_event_fingerprints(),
+            "known_sps": self._network.scheduler.export_all_known_sps(),
+            "gas_cache": gas_cache,
+        }
+
+    async def record_attempt_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        persist: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Atomically apply an ordered batch of exploration updates.
+
+        Enforces Strategy 1 atomically inside the batch: if a cluster hits its
+        stopping condition at ``dir_id = k``, any subsequent ``dimer`` items
+        for that cluster in the same batch are demoted to ``is_late=True`` and
+        logged only to ``attempts.jsonl`` without mutating the DB or counters.
+        """
+        stopping_rule = build_stopping_rule(self._config.exploration)
+        confidence = float(self._config.exploration.maxconfidence)
+        stopped_in_batch: dict[str, int | None] = {}
+        acks: list[dict[str, Any]] = []
+        for item in items:
+            op = item["op"]
+            if op == "write_sysgraph":
+                is_new = self._network.write_sysgraph(
+                    item["graph"], item["type"]
+                )
+                acks.append({"op": op, "is_new": is_new})
+            elif op == "audit_only":
+                self._network.record_audit(item["audit"])
+                acks.append({"op": op})
+            elif op == "advance_dir_id":
+                ck = item["cluster_key"]
+                if ck in stopped_in_batch:
+                    acks.append({"op": op, "skipped": True})
+                    continue
+                self._network.advance_cluster_dir_id(
+                    ck,
+                    int(item["next_dir_id"]),
+                    persist=False,
+                )
+                acks.append({"op": op})
+            elif op == "ip_sps_audit":
+                ck = item["cluster_key"]
+                item_dir = item.get("dir_id")
+                if ck in stopped_in_batch and (
+                    item_dir is None or stopped_in_batch[ck] != item_dir
+                ):
+                    acks.append(
+                        {
+                            "op": op,
+                            "cluster_key": ck,
+                            "disabled": False,
+                            "skipped": True,
+                        }
+                    )
+                    continue
+                disabled = self._network.record_ip_sps_audit(
+                    ck,
+                    is_false_positive=bool(item["is_false_positive"]),
+                    persist=False,
+                )
+                acks.append(
+                    {
+                        "op": op,
+                        "cluster_key": ck,
+                        "disabled": disabled,
+                    }
+                )
+            elif op == "close_batch":
+                ck = item["cluster_key"]
+                if ck in stopped_in_batch:
+                    acks.append(
+                        {
+                            "op": op,
+                            "cluster_key": ck,
+                            "new_in_batch": 0,
+                            "finished": True,
+                            "skipped": True,
+                        }
+                    )
+                    continue
+                new_in_batch = self._network.close_cluster_batch(
+                    ck, persist=False
+                )
+                defer_stop = bool(
+                    item.get("defer_stop_on_zero", False) and new_in_batch == 0
+                )
+                finished = False
+                cov = None
+                if not defer_stop and self._network.exploration_can_be_finished(
+                    confidence=confidence,
+                    cluster_key=ck,
+                    stopping_rule=stopping_rule,
+                ):
+                    finished = True
+                    stopped_in_batch[ck] = item.get("dir_id")
+                    cov = self._network.coverage_stats(ck)
+                acks.append(
+                    {
+                        "op": op,
+                        "cluster_key": ck,
+                        "new_in_batch": new_in_batch,
+                        "finished": finished,
+                        "stop_dir_id": item.get("dir_id"),
+                        "coverage": cov,
+                        "known_sps": self._network.scheduler.get_known_sps(ck),
+                    }
+                )
+            elif op == "add_adsorption":
+                self._network.mark_adsorption_done(item["label"], persist=False)
+                acks.append({"op": op, "label": item["label"]})
+            elif op == "add_bulk":
+                self._network.mark_bulk_done(item["label"], persist=False)
+                acks.append({"op": op, "label": item["label"]})
+            elif op == "found":
+                ck = item["for_cluster"]
+                kind: AttemptKind = item.get("kind", "dimer")
+                if kind == "dimer" and ck in stopped_in_batch:
+                    audit: AttemptAuditRecord | None = item.get("audit")
+                    if audit is not None:
+                        audit.is_late = True
+                        self._network.record_audit(audit)
+                    acks.append(
+                        {
+                            "op": op,
+                            "cluster_key": ck,
+                            "dir_id": item.get("dir_id"),
+                            "is_late": True,
+                            "is_new": False,
+                            "finished": False,
+                        }
+                    )
+                    continue
+                label = self._network.found(
+                    item.get("event"),
+                    for_gas=item.get("for_gas"),
+                    for_cluster=ck,
+                    for_system=item.get("for_system"),
+                    persist=False,
+                    kind=kind,
+                    already_simplified=bool(
+                        item.get("already_simplified", False)
+                    ),
+                    matched_event_hash=item.get("matched_event_hash"),
+                    is_early=bool(item.get("is_early", False)),
+                    is_pre_vib=bool(item.get("is_pre_vib", False)),
+                    ts_disp_flat=item.get("ts_disp_flat"),
+                    ts_mode_flat=item.get("ts_mode_flat"),
+                    audit=item.get("audit"),
+                )
+                if kind == "dimer" and item.get("dir_id") is not None:
+                    self._network.advance_cluster_dir_id(
+                        ck, int(item["dir_id"]) + 1, persist=False
+                    )
+                ev = item.get("event")
+                ev_hash = (
+                    str(item["matched_event_hash"])
+                    if item.get("matched_event_hash") is not None
+                    else (ev.hash if isinstance(ev, EventBase) else "")
+                )
+                finished = False
+                cov = None
+                if kind == "dimer" and item.get("check_finish", True):
+                    finished = self._network.exploration_can_be_finished(
+                        confidence=confidence,
+                        cluster_key=ck,
+                        stopping_rule=stopping_rule,
+                    )
+                    if finished:
+                        stopped_in_batch[ck] = item.get("dir_id")
+                        cov = self._network.coverage_stats(ck)
+                fp = (
+                    self._network.get_known_event_fingerprints().get(ev_hash)
+                    if ev_hash and label.startswith("new")
+                    else None
+                )
+                acks.append(
+                    {
+                        "op": op,
+                        "cluster_key": ck,
+                        "dir_id": item.get("dir_id"),
+                        "label": label,
+                        "event_hash": ev_hash,
+                        "is_new": label.startswith("new"),
+                        "is_late": False,
+                        "finished": finished,
+                        "stop_dir_id": item.get("dir_id") if finished else None,
+                        "coverage": cov,
+                        "fingerprint": fp,
+                    }
+                )
+            else:
+                raise ValueError(f"Unknown batch op: {op!r}")
+        if persist:
+            self._network.persistence()
+        return acks
+
+    async def coverage_stats(self, cluster_key: str) -> Any:
+        """Return Good-Turing / Chao1 diagnostics for one surface cluster."""
+        return self._network.coverage_stats(cluster_key)
+
+    async def export_match_bundle(
+        self,
+        rxn_keys: list[str] | None = None,
+    ) -> tuple[list[tuple[str, bool, str, float]], dict[str, SysGraph]]:
+        """Export all match specs and deduplicated minima patterns in 1 RPC."""
+        keys = (
+            list(rxn_keys)
+            if rxn_keys is not None
+            else list(self._network.metadata.table.key_rxn)
+        )
+        specs: list[tuple[str, bool, str, float]] = []
+        pattern_store: dict[str, SysGraph] = {}
+        use_tol = float(self._config.geometry.tolerance) > 0.0
+        for rxn_key in keys:
+            info = self._network.read_event_info(rxn_key)
+            tol = (
+                float(
+                    _tolerance_for_cluster(
+                        self._config, self._network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+            for is_forward, pat_key in (
+                (True, info.key_r),
+                (False, info.key_p),
+            ):
+                if pat_key not in pattern_store:
+                    pattern_store[pat_key] = self._network.read_sysgraph(
+                        pat_key, "minima", True
+                    )
+                specs.append((rxn_key, is_forward, pat_key, tol))
+        return specs, pattern_store
+
+    async def export_apply_bundle(
+        self,
+        rxn_keys: list[str] | None = None,
+    ) -> tuple[dict[str, EventBase], dict[str, float]]:
+        """Export deduplicated events and ITLEE tolerances in 1 RPC."""
+        keys = (
+            list(rxn_keys)
+            if rxn_keys is not None
+            else list(self._network.metadata.table.key_rxn)
+        )
+        event_store: dict[str, EventBase] = {}
+        tol_store: dict[str, float] = {}
+        use_tol = float(self._config.geometry.tolerance) > 0.0
+        for rxn_key in keys:
+            info, rxn = self._network.read_event(rxn_key)
+            event_store[rxn_key] = rxn
+            tol_store[rxn_key] = (
+                float(
+                    _tolerance_for_cluster(
+                        self._config, self._network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+        return event_store, tol_store
 
     async def find_clusters(
         self,

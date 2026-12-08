@@ -25,7 +25,7 @@ from graphatoms.utils.bytestool import atomic_write
 
 from ._expl import RayExplorationMixin
 from ._runner import RayRunnerBase
-from ._tasks import actor_call, submit_task, task_apply, task_match, wait_one
+from ._tasks import actor_call
 
 __all__ = ["RayOTFKMC", "OTFKMCInfo"]
 
@@ -65,28 +65,42 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
         key_rxns = actor_call(self.actor, "key_rxn")
         if not key_rxns:
             return {}
-        config_ref = ray.put(self.config)
+        specs, pattern_store = actor_call(
+            self.actor, "export_match_bundle", key_rxns
+        )
+        if not specs:
+            return {}
         system_ref = ray.put(system)
-        futures = []
-        for rxn_key in key_rxns:
-            for rxn_is_forward in [True, False]:
-                futures.append(
-                    submit_task(
-                        task_match,
-                        actor=self.actor,
-                        config=self.config,
-                        config_ref=config_ref,
-                        system=system_ref,
-                        rxn_is_forward=rxn_is_forward,
-                        rxn_key=rxn_key,
-                    )
-                )
+        pattern_ref = ray.put(pattern_store)
+        chunk_size = max(
+            1, int(getattr(self.config, "ray_match_chunk_size", 64))
+        )
+        chunks = [
+            specs[i : i + chunk_size] for i in range(0, len(specs), chunk_size)
+        ]
+        pool = self.worker_pool
         matching_dct: dict[tuple[str, bool], np.ndarray] = {}
-        while len(futures) > 0:
-            res, futures = wait_one(futures)
-            rxn_key, rxn_is_forward, single_match_res = res  # type: ignore
-            if single_match_res is not None:
-                matching_dct[(rxn_key, rxn_is_forward)] = single_match_res
+        idx = 0
+        while idx < len(chunks) or pool.inflight_count > 0:
+            while idx < len(chunks) and pool.has_idle():
+                pool.submit(
+                    "run_match_chunk",
+                    system_ref,
+                    chunks[idx],
+                    pattern_ref,
+                )
+                idx += 1
+            for res, _, exc in pool.wait_batch(
+                max_returns=max(1, pool.inflight_count),
+                timeout=0.05,
+            ):
+                if exc is not None:
+                    raise exc
+                for rxn_key, rxn_is_forward, single_match_res in res:
+                    if single_match_res is not None:
+                        matching_dct[(rxn_key, rxn_is_forward)] = (
+                            single_match_res
+                        )
         return matching_dct
 
     def _apply_reaction(
@@ -96,17 +110,18 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
         match_mode: np.ndarray,
         rxn_is_forward: bool,
     ) -> tuple[Atoms | str, float]:
-        ref = submit_task(
-            task_apply,
-            actor=self.actor,
-            config=self.config,
-            rxn_key=selected_rxn_key,
-            system=system,
-            match_mode=match_mode,
-            raise_when_fail=True,
-            forward=rxn_is_forward,
+        event_store, tol_store = actor_call(
+            self.actor, "export_apply_bundle", [selected_rxn_key]
         )
-        _, _, apply_result, rmsd = ray.get(ref)
+        results = self.worker_pool.run_one(
+            "run_apply_chunk",
+            system,
+            [(selected_rxn_key, rxn_is_forward, match_mode)],
+            event_store,
+            tol_store,
+            raise_when_fail=True,
+        )
+        _, _, apply_result, rmsd = results[0]
         return apply_result, rmsd
 
     @override

@@ -10,13 +10,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.cluster import Octahedron
 from ase.io import read
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from scipy.spatial.transform import Rotation
 
-from rxnetgen.network import MetaData, ReactionNetwork
-from rxnetgen.network import _commands
+from rxnetgen.network import MetaData, ReactionNetwork, _commands
 from rxnetgen.network._metadata import _MetaDataTable
 from rxnetgen.network._recorder import OldNewRecorder4Confidence, RecorderInfo
 from rxnetgen.network._scheduler import Scheduler
@@ -25,13 +25,13 @@ from rxnetgen.parallel._base import SerialExecutor
 from rxnetgen.parallel._ray import RayExecutor
 from rxnetgen.reaction import Adsorption, Desorption, Reaction
 from rxnetgen.runner.base.otfkmc import update_gas_number
+from rxnetgen.runner.base.rxngen import MatchApplyRecorder
 from rxnetgen.runner.common._errors import (
     CheckVibrationFailed,
     HelperException,
     OptimizationFailed,
 )
 from rxnetgen.runner.common._helper_tasks import HelperDimerResult
-from rxnetgen.runner.base.rxngen import MatchApplyRecorder
 from rxnetgen.utils.asetools import _clone_calculator
 
 DATA = Path(__file__).parent.parent / "data"
@@ -111,6 +111,7 @@ def test_desorption_removes_matched_gas_not_last_atoms() -> None:
         G=Gas.read_npz(d / "O2.npz"),
     )
     atoms = read(d / "system.xyz")
+    assert isinstance(atoms, Atoms)
     n_pd = int((atoms.numbers == 46).sum())
     # Put the gas atoms first, so "delete the last len(G) atoms" is wrong.
     is_o = atoms.numbers == 8
@@ -213,6 +214,7 @@ def test_update_gas_number_consumes_on_adsorption_and_releases_on_desorption():
         P=SysGraph.read_npz(d / "Pd58CO.npz"),
     )
     des = ads.reversed
+    assert ads.G is not None
     gas_key = ads.G.get_key_for_metadata()
     gas_num = {gas_key: 10.0}
     logger = SimpleNamespace(info=lambda *a, **kw: None)
@@ -365,8 +367,8 @@ def test_exploration_collect_cancels_remaining_dimer_futures(
     runner.config = SimpleNamespace(
         event=SimpleNamespace(simplified_threshold=7.0),
         exploration=SimpleNamespace(maxconfidence=1.0),
-    )
-    runner.logger = SimpleNamespace(info=lambda *a, **kw: None)
+    )  # type: ignore
+    runner.logger = SimpleNamespace(info=lambda *a, **kw: None)  # type: ignore
     net.recorder.cluster["c1"] = OldNewRecorder4Confidence(
         old=1, new=1, continuous_old=1, continuous_nonnew=1
     )

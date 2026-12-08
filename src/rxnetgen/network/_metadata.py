@@ -222,28 +222,32 @@ class _MetaDataTable(BaseModel):
         cluster_key: str | None = None,
         system_key: str | None = None,
         gas_key: str | None = None,
+        include_gas: bool = False,
         **kwargs,
     ) -> int:
+        def _gas_matches(stored_gas: str | None) -> bool:
+            if gas_key is not None:
+                return stored_gas == gas_key
+            return True if include_gas else stored_gas is None
+
         if cluster_key is not None:
             counts = [
                 self.count[i]
                 for i, ck in enumerate(self.for_cluster)
-                if (
-                    ck == cluster_key
-                    and ((gas_key is None) or self.key_g[i] == gas_key)
-                )
+                if ck == cluster_key and _gas_matches(self.key_g[i])
             ]
         elif system_key is not None:
             counts = [
                 self.count[i]
                 for i, sk in enumerate(self.for_system)
-                if (
-                    sk == system_key
-                    and ((gas_key is None) or self.key_g[i] == gas_key)
-                )
+                if sk == system_key and _gas_matches(self.key_g[i])
             ]
         else:
-            counts = list(self.count)
+            counts = [
+                self.count[i]
+                for i in range(len(self.count))
+                if _gas_matches(self.key_g[i])
+            ]
         return min(counts) if counts else 0
 
 

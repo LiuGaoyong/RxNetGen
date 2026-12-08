@@ -25,7 +25,7 @@ Ref:
 from abc import abstractmethod
 from collections import defaultdict
 from datetime import datetime
-from typing import Annotated, Any, Self, override
+from typing import Annotated, Any, Literal, Self, override
 
 import pydantic
 
@@ -51,22 +51,48 @@ class RecorderItemBase(pydantic.BaseModel):
 
 
 class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
+    # Per-cluster event hit spectrum and prefix/batch state. All new fields
+    # have safe defaults so legacy `recorder.json` files reload seamlessly.
+    hits: dict[str, pydantic.NonNegativeInt] = pydantic.Field(
+        default_factory=dict
+    )
+    early_old: pydantic.NonNegativeInt = 0
+    pre_vib_old: pydantic.NonNegativeInt = 0
+    batch_new_counts: list[pydantic.NonNegativeInt] = pydantic.Field(
+        default_factory=list
+    )
+    last_batch_new_total: pydantic.NonNegativeInt = 0
+    continuous_zero_new_batches: pydantic.NonNegativeInt = 0
+    next_dir_id: pydantic.NonNegativeInt = 0
+    ip_sps_disabled: bool = False
+    ip_sps_audit_total: pydantic.NonNegativeInt = 0
+    ip_sps_audit_false_pos: pydantic.NonNegativeInt = 0
+
+    def min_hit_count(self) -> int:
+        """Return the minimum hit count among events seen on this cluster."""
+        positive = [int(c) for c in self.hits.values() if int(c) > 0]
+        return min(positive) if positive else 0
+
     @pydantic.validate_call
     def get_williams_confidence(
         self, min_found: pydantic.NonNegativeInt
     ) -> Annotated[float, pydantic.Field(ge=0.5, le=1.0)]:
         """The Williams confidence formula.
 
+        Uses successful searches (``old + new``) as the denominator so
+        convergence failures do not artificially inflate confidence.
+
         Args:
-            min_found: The minimum time found for all events.
+            min_found: The minimum hit count among discovered events.
 
         Returns:
-            The confidence value.
+            The confidence value in ``[0.5, 1.0]``.
         """
         m = self.continuous_nonnew
-        # No search recorded yet: report the lower bound instead of
+        n_success = self.old + self.new
+        # No successful search recorded yet: report the lower bound instead of
         # raising ZeroDivisionError.
-        factor = min_found / self.total if self.total > 0 else 0.0
+        factor = min_found / n_success if n_success > 0 else 0.0
         factor2 = 1 / (1 + factor)
         value = 1 / (1 + factor2**m)
         return value
@@ -80,12 +106,16 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         if confidence <= 0:
             raise KeyError("The confidence must be positive.")
         elif confidence < 1:
-            # Use Williams formula
-            assert min_found is not None, (
-                "min_found must be provided for Williams"
-                + " formula (i.e. confidence < 1)."
-            )
-            value = self.get_williams_confidence(min_found)
+            # Use Williams formula; prefer per-cluster hit spectrum when present
+            if self.hits:
+                eff_min = self.min_hit_count()
+            else:
+                assert min_found is not None, (
+                    "min_found must be provided for Williams"
+                    + " formula (i.e. confidence < 1)."
+                )
+                eff_min = min_found
+            value = self.get_williams_confidence(eff_min)
         else:
             # Use Xu-Henkelman formula
             value = self.continuous_old
@@ -120,8 +150,58 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         self.old += 1
 
     def found_fail(self) -> None:
-        self.continuous_nonnew += 1
+        # Convergence failure is missing information, not evidence of
+        # completeness: reset consecutive-old streak and do not inflate `m`.
+        self.continuous_old = 0
         self.fail += 1
+
+    def record_hit(
+        self,
+        event_hash: str,
+        *,
+        early: bool = False,
+        pre_vib: bool = False,
+    ) -> Literal["new", "old"]:
+        """Record one hit of ``event_hash`` in this cluster's hit spectrum."""
+        prev = int(self.hits.get(event_hash, 0))
+        self.hits[event_hash] = prev + 1
+        if prev == 0:
+            self.found_new()
+            return "new"
+        self.found_old()
+        if early:
+            self.early_old += 1
+        if pre_vib:
+            self.pre_vib_old += 1
+        return "old"
+
+    def record_batch_summary(self, new_in_batch: int) -> None:
+        """Record the number of cluster-new events found in one full batch."""
+        count = max(0, int(new_in_batch))
+        self.batch_new_counts.append(count)
+        if count == 0:
+            self.continuous_zero_new_batches += 1
+        else:
+            self.continuous_zero_new_batches = 0
+
+    def close_batch(self) -> int:
+        """Close the current batch using ``new`` delta since previous batch."""
+        new_in_batch = max(0, int(self.new) - int(self.last_batch_new_total))
+        self.last_batch_new_total = int(self.new)
+        self.record_batch_summary(new_in_batch)
+        return new_in_batch
+
+    def record_ip_sps_audit(self, *, is_false_positive: bool) -> bool:
+        """Record one IP-SPS audit check; disable IP-SPS if FP rate > 2%."""
+        self.ip_sps_audit_total += 1
+        if is_false_positive:
+            self.ip_sps_audit_false_pos += 1
+        if (
+            self.ip_sps_audit_false_pos > 0
+            and (self.ip_sps_audit_false_pos / self.ip_sps_audit_total) > 0.02
+        ):
+            self.ip_sps_disabled = True
+        return self.ip_sps_disabled
 
 
 class RecorderInfo(RecorderItemBase):
@@ -168,8 +248,8 @@ class RecorderInfo(RecorderItemBase):
 
 
 class RecorderBase(OurBaseModel):
-    cluster: dict[str, OldNewRecorder4Confidence] = defaultdict(
-        OldNewRecorder4Confidence
+    cluster: dict[str, OldNewRecorder4Confidence] = pydantic.Field(
+        default_factory=lambda: defaultdict(OldNewRecorder4Confidence)
     )
     adsorption: Any
     bulk: Any
@@ -189,13 +269,21 @@ class RecorderBase(OurBaseModel):
 
 
 class Recorder(RecorderBase):
-    adsorption: set[str] = set()
-    bulk: set[str] = set()
+    adsorption: set[str] = pydantic.Field(default_factory=set)
+    bulk: set[str] = pydantic.Field(default_factory=set)
+    adsorption_stats: dict[str, OldNewRecorder4Confidence] = pydantic.Field(
+        default_factory=lambda: defaultdict(OldNewRecorder4Confidence)
+    )
+    bulk_stats: dict[str, OldNewRecorder4Confidence] = pydantic.Field(
+        default_factory=lambda: defaultdict(OldNewRecorder4Confidence)
+    )
 
     @override
     def clear(self) -> None:
         self.adsorption.clear()
         self.bulk.clear()
+        self.adsorption_stats.clear()
+        self.bulk_stats.clear()
         super().clear()
 
 

@@ -24,6 +24,144 @@ DEFAULT_CHECK_FMAX = 0.1
 DEFAULT_CHECK_FQMIN = 5.0
 
 
+def compute_event_hash(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+) -> str:
+    """Compute the canonical hash of an event from its graph components.
+
+    This depends only on the graph hashes of ``R``, ``P``, ``T``, and ``G``
+    (independent of vibrational frequencies) and is symmetric under swapping
+    ``R`` and ``P``.
+    """
+    t_h = t.hash if t is not None else ""
+    g_h = g.hash if g is not None else ""
+    v = ",".join([*sorted([r.hash, p.hash]), t_h, g_h])
+    return hash_string(v)
+
+
+def _moved_atoms_by_graph(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+) -> set[int]:
+    """Return atom indices whose bonding changes between R and P/T."""
+    graph_node_moved: set[int] = set()
+    g0: igraph.Graph = r.get_igraph()
+    for g1 in [i.get_igraph() for i in [p, t] if i is not None]:
+        for g2 in [g1.difference(g0), g0.difference(g1)]:
+            for e in g2.es:
+                for vid in e.tuple:
+                    graph_node_moved.add(vid)
+    return graph_node_moved
+
+
+def _sub_rtgp_graphs(
+    r: SysGraph,
+    t: SysGraph | None,
+    g: Gas | None,
+    p: SysGraph,
+    *,
+    nmax: int,
+    sub: np.ndarray,
+    gas_moved: list[int],
+    exclude_energetics: bool = False,
+) -> tuple[list[SysGraph | None], np.ndarray]:
+    drop_idxs = np.array([], dtype=sub.dtype)
+    result: list[SysGraph | None] = []
+    for i in [r, t, g, p]:
+        if i is None or isinstance(i, Gas):
+            result.append(i)
+        elif isinstance(i, SysGraph):
+            if len(i) == nmax:
+                sub_i = np.append(sub, gas_moved)
+            else:
+                sub_i = np.setdiff1d(sub, gas_moved)
+            item = Cluster.select2sysgraph(
+                i,
+                sub_idxs=sub_i,
+                exclude_energetics=exclude_energetics,
+            )  # type: ignore
+            if not item.is_connected:
+                biggest = item.connected_components_biggest
+                arr = np.setdiff1d(np.arange(len(item)), biggest)
+                # Map local disconnected indices back to original atom IDs
+                # so indices beyond `len(sub)` (e.g. gas) cannot fail.
+                drop_idxs = np.append(drop_idxs, sub_i[arr])
+            result.append(item)
+        else:
+            raise TypeError(f"Unknown type: {type(i)}")
+    return result, np.setdiff1d(np.unique(drop_idxs), gas_moved)
+
+
+def simplify_rtgp_graphs(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+    *,
+    env_hop: int = 1,
+    env_radius: float = 5.0,
+    exclude_energetics: bool = False,
+) -> tuple[SysGraph, SysGraph | None, Gas | None, SysGraph]:
+    """Simplify ``(R, P, T, G)`` graphs without validating frequencies.
+
+    Produces the exact same simplified subgraph tuple ``(r, t, g, p)`` as
+    :meth:`RTGP.simplify`, enabling event deduplication before running
+    expensive product vibrational analysis.
+    """
+    graph_node_moved = _moved_atoms_by_graph(r=r, p=p, t=t)
+    moved: np.ndarray = np.asarray(list(graph_node_moved), dtype=int)
+    nmax = max(len(r), len(p))
+    nmin = min(len(r), len(p))
+    gas_moved = list(range(nmin, nmax))
+    moved = np.setdiff1d(moved, gas_moved)
+    if len(moved) == 0:
+        raise ValueError(
+            "Cannot simplify the event: no non-gas atom changes its "
+            "bonding between R and P."
+        )
+
+    sub1_r = r._get_neighbor_igraph(moved, hop=env_hop)
+    sub1_p = p._get_neighbor_igraph(moved, hop=env_hop)
+    sub1 = np.setdiff1d(np.append(sub1_r, sub1_p), gas_moved)
+    if t is not None:
+        sub1_t = t._get_neighbor_igraph(moved, hop=env_hop)
+        sub1 = np.setdiff1d(np.append(sub1, sub1_t), gas_moved)
+
+    pos = r.positions[moved, :].reshape(-1, len(moved), 3)
+    radius = 1e-6 if env_radius < 1e-6 else env_radius
+    v = r.positions[:, np.newaxis, :] - pos
+    d = np.linalg.norm(v, axis=-1).min(-1)
+    sub = np.argwhere(d < radius).flatten()
+    sub = np.unique(np.append(sub1, sub))
+
+    rtgp: list[SysGraph | None] = []
+    for _ in range(10):
+        rtgp, drop_idxs = _sub_rtgp_graphs(
+            r=r,
+            t=t,
+            g=g,
+            p=p,
+            nmax=nmax,
+            sub=sub,
+            gas_moved=gas_moved,
+            exclude_energetics=exclude_energetics,
+        )
+        if len(drop_idxs) == 0:
+            break
+        sub = np.setdiff1d(sub, drop_idxs)
+
+    r_sub, t_sub, g_sub, p_sub = rtgp  # type: ignore
+    assert isinstance(r_sub, SysGraph)
+    assert isinstance(p_sub, SysGraph)
+    assert g_sub is None or isinstance(g_sub, Gas)
+    assert t_sub is None or isinstance(t_sub, SysGraph)
+    return r_sub, t_sub, g_sub, p_sub
+
+
 class MoveABC(ABC):
     """The base class for all moves."""
 
@@ -200,10 +338,7 @@ class RTGP(OurFrozenModel):
     @cached_property
     @override  # for __hash__ method of the base class
     def hash(self) -> str:
-        t = self.T.hash if self.T is not None else ""
-        g = self.G.hash if self.G is not None else ""
-        v = ",".join([*sorted([self.R.hash, self.P.hash]), t, g])
-        return hash_string(v)
+        return compute_event_hash(r=self.R, p=self.P, t=self.T, g=self.G)
 
     def analysis_moved_atoms_by_geometry(
         self,
@@ -222,14 +357,7 @@ class RTGP(OurFrozenModel):
 
     def analysis_moved_atoms_by_graph(self) -> set[int]:
         """Analysis the moved atoms by graph theory."""
-        graph_node_moved: set[int] = set()
-        g0: igraph.Graph = self.R.get_igraph()
-        for g1 in [i.get_igraph() for i in [self.P, self.T] if i is not None]:
-            for g2 in [g1.difference(g0), g0.difference(g1)]:
-                for e in g2.es:
-                    for vid in e.tuple:
-                        graph_node_moved.add(vid)
-        return graph_node_moved
+        return _moved_atoms_by_graph(r=self.R, p=self.P, t=self.T)
 
     def simplify(
         self,
@@ -243,85 +371,16 @@ class RTGP(OurFrozenModel):
         Note: the union set of the moved atoms by the geometry distance
             and the graph theory distance is used to simplify the event.
         """
-        graph_node_moved = self.analysis_moved_atoms_by_graph()
-        moved: np.ndarray = np.asarray(list(graph_node_moved), dtype=int)
-        nmax = max(len(self.R), len(self.P))
-        nmin = min(len(self.R), len(self.P))
-        gas_moved = list(range(nmin, nmax))
-        moved = np.setdiff1d(moved, gas_moved)
-        if len(moved) == 0:
-            # Without a moved atom there is no centre for the environment;
-            # fail explicitly instead of on an empty `min` below.
-            raise ValueError(
-                "Cannot simplify the event: no non-gas atom changes its "
-                "bonding between R and P."
-            )
-
-        # get the neighbors of the moved atoms by graph theory
-        sub1_r = self.R._get_neighbor_igraph(moved, hop=env_hop)
-        sub1_p = self.P._get_neighbor_igraph(moved, hop=env_hop)
-        sub1 = np.setdiff1d(np.append(sub1_r, sub1_p), gas_moved)
-        if self.T is not None:
-            sub1_t = self.T._get_neighbor_igraph(moved, hop=env_hop)
-            sub1 = np.setdiff1d(np.append(sub1, sub1_t), gas_moved)
-
-        # get the neighbors of the moved atoms by geometry distance
-        pos = self.R.positions[moved, :].reshape(-1, len(moved), 3)
-        env_radius = 1e-6 if env_radius < 1e-6 else env_radius
-        v = self.R.positions[:, np.newaxis, :] - pos
-        d = np.linalg.norm(v, axis=-1).min(-1)
-        sub = np.argwhere(d < env_radius).flatten()
-        sub = np.unique(np.append(sub1, sub))
-
-        # while True:
-        for _ in range(10):
-            rtgp, drop_idxs = self.__sub_rgtp(
-                nmax=nmax,
-                sub=sub,
-                gas_moved=gas_moved,
-            )
-            if len(drop_idxs) == 0:
-                break
-            sub = np.setdiff1d(sub, drop_idxs)
-
-        r, t, g, p = rtgp  # type: ignore
-        assert isinstance(r, SysGraph)
-        assert isinstance(p, SysGraph)
-        assert g is None or isinstance(g, Gas)
-        assert t is None or isinstance(t, SysGraph)
+        r, t, g, p = simplify_rtgp_graphs(
+            r=self.R,
+            p=self.P,
+            t=self.T,
+            g=self.G,
+            env_hop=int(env_hop),
+            env_radius=float(env_radius),
+            exclude_energetics=False,
+        )
         return self.__class__(R=r, T=t, G=g, P=p)
-
-    def __sub_rgtp(
-        self,
-        nmax: int,
-        sub: np.ndarray,
-        gas_moved: list[int],
-    ) -> tuple[list[SysGraph | None], np.ndarray]:
-        drop_idxs = np.array([], dtype=sub.dtype)
-        result: list[SysGraph | None] = []
-        for i in [self.R, self.T, self.G, self.P]:
-            if i is None or isinstance(i, Gas):
-                result.append(i)
-            elif isinstance(i, SysGraph):
-                if len(i) == nmax:
-                    sub_i = np.append(sub, gas_moved)
-                else:
-                    sub_i = np.setdiff1d(sub, gas_moved)
-                item = Cluster.select2sysgraph(
-                    i,
-                    sub_idxs=sub_i,
-                    exclude_energetics=False,
-                )  # type: ignore
-                if not item.is_connected:
-                    biggest = item.connected_components_biggest
-                    arr = np.setdiff1d(np.arange(len(item)), biggest)
-                    # Map local disconnected indices back to original atom IDs
-                    # so indices beyond `len(sub)` (e.g. gas) cannot fail.
-                    drop_idxs = np.append(drop_idxs, sub_i[arr])
-                result.append(item)
-            else:
-                raise TypeError(f"Unknown type: {type(i)}")
-        return result, np.setdiff1d(np.unique(drop_idxs), gas_moved)
 
     @property
     def reversed(self) -> Self:

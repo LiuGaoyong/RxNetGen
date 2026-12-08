@@ -19,17 +19,21 @@ from ._optional import (
 
 __all__ = [
     "RAY_INSTALL_HINT",
+    "RayComputeWorkerPool",
     "RayNetworkActor",
     "RayNotInstalledError",
     "RayOTFKMC",
     "RayReactionNetworkGenerator",
+    "create_compute_pool",
     "create_network_actor",
 ]
 
 _RAY_EXPORTS = (
+    "RayComputeWorkerPool",
     "RayNetworkActor",
     "RayOTFKMC",
     "RayReactionNetworkGenerator",
+    "create_compute_pool",
     "create_network_actor",
 )
 
@@ -45,6 +49,13 @@ def __getattr__(name: str) -> Any:
         return {
             "RayNetworkActor": RayNetworkActor,
             "create_network_actor": create_network_actor,
+        }[name]
+    if name in ("RayComputeWorkerPool", "create_compute_pool"):
+        from ._worker_pool import RayComputeWorkerPool, create_compute_pool
+
+        return {
+            "RayComputeWorkerPool": RayComputeWorkerPool,
+            "create_compute_pool": create_compute_pool,
         }[name]
     if name == "RayOTFKMC":
         from .otfkmc import RayOTFKMC
