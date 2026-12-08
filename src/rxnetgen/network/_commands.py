@@ -77,8 +77,16 @@ def table(path: Path = ".") -> None:
     assert pathlib.Path(path).exists()
     net = Net(path, restart=True, format="dir")
     df = net.metadata.table.dataframe
-    col = [0, 5, 6, 7, 8, 11, 12]
-    print(df[df.columns[col]])
+    cols = [
+        "key_rxn",
+        "Ea_forword",
+        "rate_forword",
+        "rate_reversed",
+        "Ea_reversed",
+        "count",
+        "dE",
+    ]
+    print(df[cols])
 
 
 # ----------------
@@ -108,20 +116,17 @@ def view_structure(
     name_or_path: str,
     path: Path = ".",
 ) -> None:
-    try:
-        fname = pathlib.Path(name_or_path)
-        if fname.name.count("*") == 0:
-            assert fname.exists() and fname.is_file()
+    fname = pathlib.Path(name_or_path)
+    if fname.name.count("*") == 0:
+        if fname.exists() and fname.is_file():
             return _ase_view(SysGraph.read_npz(fname).to_ase())
-        else:
+    else:
+        matched_files = sorted(fname.parent.glob(fname.name))
+        if matched_files:
             return _ase_view(
-                [
-                    SysGraph.read_npz(i).to_ase()
-                    for i in fname.parent.glob(fname.name)
-                ]
+                [SysGraph.read_npz(i).to_ase() for i in matched_files]
             )
-    except ValueError:
-        name = name_or_path
+    name = name_or_path
 
     assert pathlib.Path(path).exists()
     net = Net(path, restart=True, format="dir")

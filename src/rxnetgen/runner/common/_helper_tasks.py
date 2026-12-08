@@ -4,6 +4,7 @@ These helper functions only run calculation, and check the result.
 They also check whether the calculation is necessary and output logger.
 """
 
+from collections.abc import Callable
 import dataclasses as dc
 from io import StringIO
 from typing import Any, Literal, Protocol
@@ -31,6 +32,10 @@ __all__ = [
     "helper_adsorption",
     "helper_neb",
     "helper_optimization",
+    "compute_optimization",
+    "compute_dimer",
+    "compute_neb",
+    "compute_adsorption",
     "HelperOptimizationResult",
     "HelperAdsorptionResult",
     "HelperDimerResult",
@@ -216,6 +221,7 @@ class HelperDimerResult(HelperResult):
     is_skipped: bool = False
     is_failed: bool = False
     for_cluster: str = ""
+    for_system: str = ""
 
 
 def helper_dimer(
@@ -225,6 +231,8 @@ def helper_dimer(
     allow_fixed_bonds_change: bool = False,
     allow_desorption: bool | Literal["all", "input"] = "all",
     allow_metal_element_in_gas: bool = False,
+    displacement: np.ndarray | None = None,
+    for_system: str = "",
     deep_copy: bool = True,
     network: NetworkLike | None = None,
     **kwargs,
@@ -279,6 +287,7 @@ def helper_dimer(
             message=msg,
             has_been_finished=True,
             for_cluster=cluster_key,
+            for_system=for_system,
         )
 
     # -----------------------------------------------------------
@@ -295,13 +304,14 @@ def helper_dimer(
             message=msg,
             is_failed=True,
             for_cluster=cluster_key,
+            for_system=for_system,
         )
 
     # -----------------------------------------------------------
     # check whether this dimer search can be skipped
     # -----------------------------------------------------------
     thetacutoff = float(config.exploration.thetacutoff)
-    if thetacutoff > 0:
+    if displacement is None and thetacutoff > 0:
         displacement = call_dimer_displace(
             atoms=cluster.to_ase().copy(),
             parse_mask_from_atoms=True,
@@ -320,9 +330,8 @@ def helper_dimer(
                 message=msg,
                 is_skipped=True,
                 for_cluster=cluster_key,
+                for_system=for_system,
             )
-    else:
-        displacement = None
 
     # -----------------------------------------------------------
     # do dimer search
@@ -353,6 +362,7 @@ def helper_dimer(
             is_failed=True,
             displacement_trajectory=arr,
             for_cluster=cluster_key,
+            for_system=for_system,
             cost_time=cost_time,
         )
     else:
@@ -363,6 +373,7 @@ def helper_dimer(
             message=msg,
             displacement_trajectory=arr,
             for_cluster=cluster_key,
+            for_system=for_system,
             cost_time=cost_time,
         )
 
@@ -388,6 +399,7 @@ def helper_neb(
     allow_fixed_bonds_change: bool = False,
     nimages: int = 5,
     deep_copy: bool = True,
+    network: NetworkLike | None = None,
     **kwargs,
 ) -> HelperNebResult:
     """NEB search for transition state of a bulk candidate path.
@@ -412,88 +424,22 @@ def helper_neb(
         deep_copy: Whether to deep copy the optimized graph.
     """
     assert isinstance(cluster, Cluster), "The `cluster` must be a Cluster."
-    log_container, logger, network = (
-        StringIO(),
-        Logger(
-            core=Core(),
-            exception=None,
-            depth=0,
-            record=False,
-            lazy=False,
-            colors=False,
-            raw=False,
-            capture=True,
-            patchers=[],
-            extra={},
-        ),
-        ReactionNetwork.from_config(config, restart=True, remote_mode=True),
-    )
-    logger.add(log_container, level="DEBUG", format=LOGURU_FORMAT)
-
-    # -----------------------------------------------------------
-    # check if the cluster is at a minimum
-    # -----------------------------------------------------------
+    network = _get_network(config, network)
     use_pos_uuid = network.get_use_position_uuid(cluster)
     cluster_key = cluster.get_key_for_metadata(use_pos_uuid)
-    if not cluster.check_minima(
-        fmax=float(config.event.max_force),
-        fqmin=float(config.event.min_frequency),
-    ):
-        msg = f"Cluster {cluster_key} is not at a minimum."
-        return HelperNebResult(
-            result=None,
-            message=msg,
-            candidate_key=candidate_key,
-            for_cluster=cluster_key,
-            for_system=for_system,
-            is_failed=True,
-        )
-
-    # -----------------------------------------------------------
-    # do NEB search
-    # -----------------------------------------------------------
-    rxn_or_msg, (_, lst), cost_time, _ = funcs.helper_neb(
+    return compute_neb(
         config=config,
-        graph=cluster,
-        **(
-            kwargs
-            | dict(
-                graph_label=f"{cluster_key}|{candidate_key}",
-                intermediate_atoms=intermediate_atoms,
-                final_atoms=final_atoms,
-                allow_fixed_bonds_change=allow_fixed_bonds_change,
-                nimages=nimages,
-                raise_when_fail=False,
-                deep_copy=deep_copy,
-            )
-        ),
+        cluster=cluster,
+        cluster_key=cluster_key,
+        intermediate_atoms=intermediate_atoms,
+        final_atoms=final_atoms,
+        candidate_key=candidate_key,
+        for_system=for_system,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        nimages=nimages,
+        deep_copy=deep_copy,
+        **kwargs,
     )
-    arr = np.array([a.positions for a in lst[-int(nimages) :]])
-    if isinstance(rxn_or_msg, str):
-        msg = f"NEB search for {cluster_key} failed by "
-        msg += f"{cost_time:.2f} seconds because of {rxn_or_msg}"
-        return HelperNebResult(
-            result=None,
-            message=msg,
-            trajectory=arr,
-            candidate_key=candidate_key,
-            for_cluster=cluster_key,
-            for_system=for_system,
-            is_failed=True,
-            cost_time=cost_time,
-        )
-    else:
-        msg = f"NEB search for {cluster_key} successfully, and"
-        msg += f" got {rxn_or_msg} by {cost_time:.2f} seconds."
-        return HelperNebResult(
-            result=rxn_or_msg,
-            message=msg,
-            trajectory=arr,
-            candidate_key=candidate_key,
-            for_cluster=cluster_key,
-            for_system=for_system,
-            cost_time=cost_time,
-        )
 
 
 @dc.dataclass
@@ -501,6 +447,7 @@ class HelperAdsorptionResult(HelperResult):
     result: Adsorption | None
     for_cluster: str = ""
     for_gas: str = ""
+    for_system: str = ""
 
 
 def helper_adsorption(
@@ -510,6 +457,7 @@ def helper_adsorption(
     *,
     initial_atoms: Atoms | None = None,
     allow_fixed_atoms_adsorption: bool = False,
+    for_system: str = "",
     deep_copy: bool = True,
     network: NetworkLike | None = None,
     **kwargs,
@@ -551,6 +499,7 @@ def helper_adsorption(
             message=msg,
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
 
     # ---------------------------------------------
@@ -564,6 +513,7 @@ def helper_adsorption(
             message=msg,
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
 
     # ---------------------------------------------
@@ -595,6 +545,7 @@ def helper_adsorption(
             message=msg,
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
     else:
         msg = msg.format("successfully")
@@ -603,6 +554,7 @@ def helper_adsorption(
             message=msg,
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
 
 
@@ -686,6 +638,8 @@ def compute_dimer(
     allow_fixed_bonds_change: bool = False,
     allow_desorption: bool | Literal["all", "input"] = "all",
     allow_metal_element_in_gas: bool = False,
+    for_system: str = "",
+    gas_lookup: Callable[[str], Gas | None] | None = None,
     deep_copy: bool = True,
 ) -> HelperDimerResult:
     """Run the dimer search without touching the reaction network."""
@@ -700,6 +654,8 @@ def compute_dimer(
         displacement=displacement,
         raise_when_fail=False,
         deep_copy=deep_copy,
+        gas_lookup=gas_lookup,
+        allow_network_read=False,
     )
     arr = np.array([a.positions for a in lst])
     if isinstance(rxn_or_msg, str):
@@ -712,6 +668,7 @@ def compute_dimer(
             is_failed=True,
             displacement_trajectory=arr,
             for_cluster=cluster_key,
+            for_system=for_system,
             cost_time=cost_time,
         )
     msg = f"Dimer search for {cluster_key} successfully, and"
@@ -722,6 +679,80 @@ def compute_dimer(
         message=msg,
         displacement_trajectory=arr,
         for_cluster=cluster_key,
+        for_system=for_system,
+        cost_time=cost_time,
+    )
+
+
+def compute_neb(
+    config: Config,
+    cluster: Cluster,
+    cluster_key: str,
+    intermediate_atoms: Atoms,
+    final_atoms: Atoms,
+    *,
+    candidate_key: str = "",
+    for_system: str = "",
+    allow_fixed_bonds_change: bool = False,
+    nimages: int = 5,
+    deep_copy: bool = True,
+    **kwargs,
+) -> HelperNebResult:
+    """Run the NEB search without touching the reaction network."""
+    assert isinstance(cluster, Cluster), "The `cluster` must be a Cluster."
+    if not cluster.check_minima(
+        fmax=float(config.event.max_force),
+        fqmin=float(config.event.min_frequency),
+    ):
+        msg = f"Cluster {cluster_key} is not at a minimum."
+        return HelperNebResult(
+            result=None,
+            message=msg,
+            candidate_key=candidate_key,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            is_failed=True,
+        )
+
+    rxn_or_msg, (_, lst), cost_time, _ = funcs.helper_neb(
+        config=config,
+        graph=cluster,
+        **(
+            kwargs
+            | dict(
+                graph_label=f"{cluster_key}|{candidate_key}",
+                intermediate_atoms=intermediate_atoms,
+                final_atoms=final_atoms,
+                allow_fixed_bonds_change=allow_fixed_bonds_change,
+                nimages=nimages,
+                raise_when_fail=False,
+                deep_copy=deep_copy,
+            )
+        ),
+    )
+    arr = np.array([a.positions for a in lst[-int(nimages) :]])
+    if isinstance(rxn_or_msg, str):
+        msg = f"NEB search for {cluster_key} failed by "
+        msg += f"{cost_time:.2f} seconds because of {rxn_or_msg}"
+        return HelperNebResult(
+            result=None,
+            message=msg,
+            trajectory=arr,
+            candidate_key=candidate_key,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            is_failed=True,
+            cost_time=cost_time,
+        )
+    msg = f"NEB search for {cluster_key} successfully, and"
+    msg += f" got {rxn_or_msg} by {cost_time:.2f} seconds."
+    return HelperNebResult(
+        result=rxn_or_msg,
+        message=msg,
+        trajectory=arr,
+        candidate_key=candidate_key,
+        for_cluster=cluster_key,
+        for_system=for_system,
         cost_time=cost_time,
     )
 
@@ -735,6 +766,7 @@ def compute_adsorption(
     *,
     initial_atoms: Atoms | None = None,
     allow_fixed_atoms_adsorption: bool = False,
+    for_system: str = "",
     deep_copy: bool = True,
 ) -> HelperAdsorptionResult:
     """Run the adsorption search without touching the reaction network."""
@@ -760,6 +792,7 @@ def compute_adsorption(
             message=msg,
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
     msg = msg.format("successfully")
     return HelperAdsorptionResult(
@@ -767,4 +800,5 @@ def compute_adsorption(
         message=msg,
         for_cluster=cluster_key,
         for_gas=gas_key,
+        for_system=for_system,
     )

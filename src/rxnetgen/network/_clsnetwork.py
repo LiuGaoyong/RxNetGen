@@ -8,7 +8,10 @@ import numpy as np
 from ase import Atoms
 
 from rxnetgen.config import Config, EventConfig
-from rxnetgen.network._equivalence import EquivalenceRegistry
+from rxnetgen.network._equivalence import (
+    EquivalenceEntry,
+    EquivalenceRegistry,
+)
 from rxnetgen.network._metadata import MetaData
 from rxnetgen.network._metadata import (
     _MetaDataBasic as MetaDataBasic,
@@ -157,7 +160,6 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                         config=config.event,
                         **kwargs,
                     )
-                    break
                 except Exception as e:
                     time.sleep(abs(remote_retry_times))
                     err = e
@@ -266,6 +268,26 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 result.metadata.table.merge(  # Output duplicate info
                     network.metadata.table, idxs=[i]
                 )
+            for k, entry in network.equivalence.clusters.items():
+                existing = result.equivalence.clusters.get(k)
+                if existing is None:
+                    result.equivalence.clusters[k] = entry.model_copy()
+                else:
+                    result.equivalence.clusters[k] = EquivalenceEntry(
+                        delta=min(existing.delta, entry.delta),
+                        attempts=existing.attempts + entry.attempts,
+                        failures=existing.failures + entry.failures,
+                    )
+            for k, entry in network.equivalence.events.items():
+                existing = result.equivalence.events.get(k)
+                if existing is None:
+                    result.equivalence.events[k] = entry.model_copy()
+                else:
+                    result.equivalence.events[k] = EquivalenceEntry(
+                        delta=min(existing.delta, entry.delta),
+                        attempts=existing.attempts + entry.attempts,
+                        failures=existing.failures + entry.failures,
+                    )
         n = len(result.metadata.table.key_rxn)
         print(f"Merge networks({n} events) done.", flush=True)
         result.scheduler.clear()
@@ -276,11 +298,6 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
     @classmethod
     def reformat_message(cls, msg: str) -> str:
         return msg
-        __LOGURU_FORMAT_LENGTH: int = 37
-        __LOGURU_TOTAL_LENGTH: int = 120
-        len_msg = __LOGURU_TOTAL_LENGTH - __LOGURU_FORMAT_LENGTH
-        lst = wrap_line(msg, width_min=len_msg, width_max=len_msg + 20)
-        return ("\n" + " " * __LOGURU_FORMAT_LENGTH).join(lst)
 
     @override
     def __len__(self) -> int:
@@ -536,11 +553,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             for_system = ""
         if for_gas is None:
             for_gas = ""
-        old_new = self.__recorder.cluster[for_cluster]
-        min_found = self.__metadata.table.get_minconut_for(
-            cluster_key=for_cluster,
-            system_key=for_system,
-            gas_key=None,
+        old_new = self.__recorder.cluster.setdefault(
+            for_cluster,
+            OldNewRecorder4Confidence(),
         )
         if isinstance(event, str):
             old_new.found_fail()
@@ -583,6 +598,12 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 result = f"old {event}"
         else:
             raise ValueError(f"Unknown event type: {type(event)}")
+
+        min_found = self.__metadata.table.get_minconut_for(
+            cluster_key=for_cluster,
+            system_key=for_system,
+            gas_key=None,
+        )
 
         info = RecorderInfo.from_oldnew(
             oldnew=old_new,

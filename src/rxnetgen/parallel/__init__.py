@@ -1,8 +1,6 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from joblib import Parallel, delayed
-
 from rxnetgen.parallel._base import (
     MultiprocessingExecutor,
     ParallelExecutorABC,
@@ -16,10 +14,13 @@ __all__ = [
     "ParallelExecutorABC",
     "get_executor",
 ]
-BACKENDS = [
+EXECUTOR_BACKENDS = [
     "serial",
     "multiprocessing",
     "ray",
+]
+BACKENDS = [
+    *EXECUTOR_BACKENDS,
     "joblib",
 ]
 
@@ -54,7 +55,9 @@ def get_executor(
             nworkers = None
         return MultiprocessingExecutor(nworkers=nworkers, **kwargs)  # type: ignore[call-arg]
     else:
-        raise ValueError(f"Unknown backend: {backend} Available: {BACKENDS}")
+        raise ValueError(
+            f"Unknown backend: {backend} Available: {EXECUTOR_BACKENDS}"
+        )
 
 
 def executor_map(
@@ -106,18 +109,28 @@ def get_executor_map(
             raise RuntimeError(
                 "joblib backend does not support `only_submit=True`."
             )
+        from joblib import Parallel, delayed
+
         lst = [delayed(fn)(**params) for params in fn_params]
         return list(Parallel(n_jobs=nworkers, **kwargs)(lst))
-    else:
+    executor = get_executor(
+        backend=backend,
+        nworkers=nworkers,
+        **kwargs,
+    )
+    if only_submit:
         return executor_map(
             fn=fn,
             fn_params=fn_params,
-            executor=get_executor(
-                backend=backend,
-                nworkers=nworkers,
-                **kwargs,
-            ),
-            only_submit=only_submit,
+            executor=executor,
+            only_submit=True,
+        )
+    with executor:
+        return executor_map(
+            fn=fn,
+            fn_params=fn_params,
+            executor=executor,
+            only_submit=False,
         )
 
 

@@ -5,11 +5,23 @@ from typing import Self, override
 
 import numpy as np
 from pydantic import BaseModel, FilePath, NewPath, validate_call
-from sklearn.metrics.pairwise import cosine_similarity
 
 from graphatoms.dataclasses._numpydantic import NDArray
 from graphatoms.system import SysGraph  # type: ignore
 from graphatoms.utils.bytestool import atomic_write
+
+
+def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Compute pairwise cosine similarity between row vectors of `a` and `b`."""
+    a_norm = np.linalg.norm(a, axis=1, keepdims=True)
+    b_norm = np.linalg.norm(b, axis=1, keepdims=True)
+    a_unit = np.divide(
+        a, a_norm, out=np.zeros_like(a, dtype=float), where=a_norm > 0
+    )
+    b_unit = np.divide(
+        b, b_norm, out=np.zeros_like(b, dtype=float), where=b_norm > 0
+    )
+    return a_unit @ b_unit.T
 
 
 class Scheduler(BaseModel):
@@ -113,7 +125,7 @@ class Scheduler(BaseModel):
             )
             dR: NDArray = self.dR[key]
             assert dR.ndim == 2 and dR.shape[1] == dR_new.shape[1]
-            cos: np.ndarray = cosine_similarity(dR, dR_new)
+            cos: np.ndarray = _cosine_similarity(dR, dR_new)
             if np.max(cos) <= np.cos(np.deg2rad(thetacutoff)):
                 self.dR[key] = np.vstack((dR, dR_new))  # row_stack
                 return False, np.max(cos)

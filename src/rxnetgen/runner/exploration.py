@@ -1,8 +1,13 @@
+from collections import defaultdict
+from typing import Any
+
 from ase import Atoms
 
 from rxnetgen.config import Config
+from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.parallel import executor_map
 from rxnetgen.runner.base._expl import ExplorationBase as _Base
+from rxnetgen.runner.common._helper import get_calculator
 from rxnetgen.runner.common._helper_tasks import (
     HelperAdsorptionResult,
     HelperDimerResult,
@@ -12,6 +17,7 @@ from rxnetgen.runner.common._helper_tasks import (
     helper_dimer,
     helper_neb,
 )
+from rxnetgen.utils.asetools import call_dimer_displace
 from graphatoms.system import Cluster, System
 
 
@@ -51,6 +57,10 @@ class ExplorationBase(_Base):
     def collect(self, futures: list) -> None:
         """Collect the results from the futures."""
         threshold_str = f"{self.config.event.simplified_threshold:.2f}"
+        confidence = float(self.config.exploration.maxconfidence)
+        dimer_futures: dict[str, list[Any]] = getattr(
+            self, "_dimer_futures", {}
+        )
         graph_label_seq: set[str] = set()
         while len(futures) > 0:
             future_result, futures = self.executor.wait(futures)  # type: ignore
@@ -62,6 +72,7 @@ class ExplorationBase(_Base):
                         event_label = self.network.found(
                             for_cluster=future_result.for_cluster,
                             for_gas=future_result.for_gas,
+                            for_system=future_result.for_system,
                             persist=True,
                             event=event,
                         )
@@ -73,30 +84,56 @@ class ExplorationBase(_Base):
                     graph_label = f"{cluster_key}_{gas_key}"
                     graph_label_seq.add(graph_label)
                 elif isinstance(future_result, HelperDimerResult):
+                    cluster_key = future_result.for_cluster
                     if future_result.result is not None:
                         event = future_result.result
                         event_label = self.network.found(
                             event=event,
-                            for_cluster=future_result.for_cluster,
+                            for_cluster=cluster_key,
                             for_gas=None,
+                            for_system=future_result.for_system,
                             persist=True,
                         )
                         if str(event) not in event_label:
                             msg += f" Simplify original {event} by threshold "
-                            msg += (
-                                f"{self.config.event.simplified_threshold:.2f}"
-                            )
+                            msg += threshold_str
                     elif future_result.is_failed:
                         self.network.found(
                             future_result.message,
-                            for_cluster=future_result.for_cluster,
+                            for_cluster=cluster_key,
                             for_gas=None,
+                            for_system=future_result.for_system,
                             persist=True,
                         )
                     elif future_result.is_skipped:
-                        self.network.recorder.cluster[
-                            future_result.for_cluster
-                        ].found_skip()
+                        self.network.recorder.cluster.setdefault(
+                            cluster_key,
+                            OldNewRecorder4Confidence(),
+                        ).found_skip()
+                    if self.network.exploration_can_be_finished(
+                        confidence=confidence,
+                        cluster_key=cluster_key,
+                    ):
+                        pending_for_cluster = dimer_futures.pop(cluster_key, [])
+                        to_drop = {
+                            id(f)
+                            for f in pending_for_cluster
+                            if any(f is cur for cur in futures)
+                        }
+                        if to_drop:
+                            for f in pending_for_cluster:
+                                if id(f) in to_drop:
+                                    self.executor.cancel(f)
+                            futures = [
+                                f for f in futures if id(f) not in to_drop
+                            ]
+                            cancel_msg = (
+                                f"Finish exploration for {cluster_key} with "
+                                f"confidence {confidence:.2f}. "
+                                f"Canceled {len(to_drop)} remaining dimer "
+                                "tasks."
+                            )
+                            self.logger.info(self._reformat_message(cancel_msg))
                 elif isinstance(future_result, HelperNebResult):
                     if future_result.result is not None:
                         event = future_result.result
@@ -134,6 +171,7 @@ class ExplorationBase(_Base):
                 )
         for graph_label in graph_label_seq:
             self.network.recorder.adsorption.add(graph_label)
+        dimer_futures.clear()
         self.network.persistence()
 
     def submit(
@@ -162,6 +200,7 @@ class ExplorationBase(_Base):
         self.logger.info(self._reformat_message(msg))
         # 2.2 exploration for each cluster ... ...
         futures = []
+        self._dimer_futures: dict[str, list[Any]] = defaultdict(list)
         if len(lst_4bulk) > 0:
             futures.extend(
                 self.__second_step_bulk(
@@ -177,28 +216,79 @@ class ExplorationBase(_Base):
                             helper_adsorption_func=helper_adsorption,
                             cluster=cluster,
                             gas=gas,
+                            for_system=system_key,
                         )
                     )
         if len(lst_4surface) > 0:
+            thetacutoff = float(self.config.exploration.thetacutoff)
+            confidence = float(self.config.exploration.maxconfidence)
+            maxtry = int(self.config.exploration.maxtry)
+            calc = get_calculator(self.config) if thetacutoff > 0 else None
             for cluster in lst_4surface:
-                futures.extend(
-                    executor_map(
-                        fn=helper_dimer,
-                        executor=self.executor,
-                        fn_params=[
-                            dict(
-                                cluster=cluster,
-                                config=self.config,
-                                allow_metal_element_in_gas=False,
-                                allow_fixed_bonds_change=False,
-                                allow_desorption="all",
-                                deep_copy=True,
-                            )
-                            for _ in range(int(self.config.exploration.maxtry))
-                        ],
-                        only_submit=True,
+                cluster_key = cluster.get_key_for_metadata(False)
+                if self.network.exploration_can_be_finished(
+                    confidence=confidence,
+                    cluster_key=cluster_key,
+                ):
+                    self.logger.info(
+                        self._reformat_message(
+                            f"the cluster {cluster_key} has been explored."
+                        )
                     )
-                )
+                    continue
+                fn_params: list[dict[str, Any]] = []
+                for _ in range(maxtry):
+                    disp = None
+                    if thetacutoff > 0:
+                        assert calc is not None
+                        disp = call_dimer_displace(
+                            atoms=cluster.to_ase().copy(),
+                            parse_mask_from_atoms=True,
+                            calc=calc,
+                            mask=None,
+                        )
+                        can_skip, cosine = (
+                            self.network.exploration_can_be_skipped(
+                                cluster_key=cluster_key,
+                                thetacutoff=thetacutoff,
+                                diffpositions=disp,
+                            )
+                        )
+                        if can_skip:
+                            self.network.recorder.cluster.setdefault(
+                                cluster_key,
+                                OldNewRecorder4Confidence(),
+                            ).found_skip()
+                            self.logger.info(
+                                self._reformat_message(
+                                    f"Skip to submit dimer task for "
+                                    f"{cluster_key}, cosine={cosine:.2f}"
+                                )
+                            )
+                            continue
+                    fn_params.append(
+                        dict(
+                            cluster=cluster,
+                            config=self.config,
+                            allow_metal_element_in_gas=False,
+                            allow_fixed_bonds_change=False,
+                            allow_desorption="all",
+                            displacement=disp,
+                            for_system=system_key,
+                            deep_copy=True,
+                        )
+                    )
+                if fn_params:
+                    submitted = list(
+                        executor_map(
+                            fn=helper_dimer,
+                            executor=self.executor,
+                            fn_params=fn_params,
+                            only_submit=True,
+                        )
+                    )
+                    self._dimer_futures[cluster_key].extend(submitted)
+                    futures.extend(submitted)
         return True, energy, futures
 
     def __second_step_bulk(

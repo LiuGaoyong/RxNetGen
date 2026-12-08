@@ -256,7 +256,7 @@ class RayRunnerBase:
                 self.gas_lst,
                 self.logger,
             )
-        return result, sys_k, energy
+        return result, system.get_key_for_metadata(False), energy
 
     def _check_reconstruction(self, rxn_key: str, rmsd: float) -> None:
         """Run the ITLEE L3a reconstruction check on the actor (if enabled)."""

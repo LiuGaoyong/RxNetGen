@@ -3,7 +3,6 @@ from functools import reduce
 from pathlib import Path
 from typing import Literal, Self, override
 
-import matplotlib
 import numpy as np
 import numpy.typing as npt
 import pydantic
@@ -14,9 +13,6 @@ from ase.constraints import FixAtoms, FixBondLengths
 from ase.data import chemical_symbols as SYMBOLS
 from ase.data import covalent_radii as COV_R
 from ase.geometry import find_mic
-from ase.visualize.plot import plot_atoms
-from matplotlib import pyplot as plt
-from matplotlib.axes import Axes
 from numpy.typing import ArrayLike
 from scipy.spatial.transform import Rotation
 
@@ -26,8 +22,6 @@ from graphatoms.system import Cluster, Gas, System
 from graphatoms.utils.bytestool import atomic_write
 from graphatoms.utils.rdutils import rdmol2ase, smiles2rdmol
 from rxnetgen.utils.asetools import call_optimization as optimize
-
-matplotlib.use("Agg")
 
 
 #########################################
@@ -504,13 +498,13 @@ class DirectAdsorption(AdsorptionABC):
         # place gas into
         if distance is None:
             d_gas = gas.positions - gas.positions.mean(axis=0)
-            d_gas_max: float = np.max(np.linalg.norm(d_gas, axis=0))
-            d_gas_min: float = np.max(COV_R[gas.numbers])
+            d_gas_max: float = float(np.max(np.linalg.norm(d_gas, axis=1)))
+            d_gas_min: float = float(np.max(COV_R[gas.numbers]))
             v_core = grid_core - anchor_core
-            _, d_core = find_mic(v_core, atoms.cell)
-            distance = np.mean(d_core) + d_gas_min  # type: ignore
-            distance += 0.5 * (d_gas_max - d_gas_min)  # type: ignore
-        assert isinstance(distance, float)
+            _, d_core = find_mic(v_core, atoms.cell, atoms.pbc)
+            distance = float(np.mean(d_core)) + d_gas_min
+            distance += 0.5 * (d_gas_max - d_gas_min)
+        distance = float(distance)
 
         adsorbate.set_positions(
             adsorbate.positions
@@ -654,7 +648,7 @@ def get_grid_and_anchor_of_core(
         base_direction = np.asarray(base_direction)
         grid += base_direction.flatten()[:3]
     v = pos[:, np.newaxis, :] - grid[np.newaxis, :, :]  # (n_pos, n_grid, 3)
-    _, vlen = find_mic(v.reshape(-1, 3), atoms.cell, True)
+    _, vlen = find_mic(v.reshape(-1, 3), atoms.cell, atoms.pbc)
     d = vlen.reshape(v.shape[:2])
 
     matrix_cov_r = np.column_stack([cov_r] * len(grid))
@@ -762,8 +756,15 @@ class Helper:
 
 def plot(atoms: Atoms, pngfname: Path) -> None:
     """Plot the atoms."""
+    from ase.visualize.plot import plot_atoms
+    from matplotlib.axes import Axes
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     atoms.wrap(pbc=any(atoms.pbc))
-    fig, axes = plt.subplots(2, 2, dpi=150, figsize=(16, 12))
+    fig = Figure(dpi=150, figsize=(16, 12))
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(2, 2)
     for ax, rot in zip(
         axes.flatten(),
         [
@@ -774,7 +775,6 @@ def plot(atoms: Atoms, pngfname: Path) -> None:
         ],
     ):
         assert isinstance(ax, Axes)
-        # atoms.write()
         plot_atoms(
             atoms,
             ax=ax,
@@ -791,4 +791,3 @@ def plot(atoms: Atoms, pngfname: Path) -> None:
         pngfname.with_suffix(".png"),
         writer=lambda p: fig.savefig(p),
     )
-    plt.close(fig)

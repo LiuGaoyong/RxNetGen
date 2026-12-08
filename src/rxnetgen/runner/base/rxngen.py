@@ -72,6 +72,7 @@ class ReactionNetworkGenerator(ExplorationBase):
     def run(self) -> None:
         """Run the simulation for the given number of steps."""
         system_dct: dict[str, System] = self.__initial_system_dct
+        self.__istep = 0
         for self.__istep in range(self.config.max_steps):
             un_explred_systems: dict[str, System] = {
                 k: v

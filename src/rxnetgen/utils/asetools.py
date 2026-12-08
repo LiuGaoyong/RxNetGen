@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -108,9 +109,11 @@ def call_optimization(
 
     # NOTE: `atoms` can also be an `ase.mep.neb.BaseNEB` (see `call_neb`).
     # It is optimized like an `Atoms`, but it only provides the
-    # `get_positions()` method instead of the `positions` attribute.
-    atoms.calc = calc
-    atoms.calc.reset()
+    # `get_positions()` method instead of the `positions` attribute, and each
+    # image already owns its own calculator.
+    if not isinstance(atoms, BaseNEB):
+        atoms.calc = calc
+        atoms.calc.reset()
     optimizer: Optimizer = OPT_CLS(
         atoms,
         trajectory=trajectory,
@@ -207,6 +210,8 @@ def call_dimer(
                 fixed_indices.extend(constr.get_indices())
         fixed_indices = list(set(fixed_indices))
         mask = [i not in fixed_indices for i in range(len(atoms))]
+    elif mask is None:
+        mask = [True] * len(atoms)
     else:
         mask = np.asarray(mask, dtype=bool).tolist()
     if calc is not None:
@@ -236,25 +241,28 @@ def call_dimer(
     converged = False
 
     # run dimer
-    with DimerControl(**(param | kwargs)) as d_control:
-        d_atoms = MinModeAtoms(atoms, d_control)
-        d_atoms.displace(displacement_vector=displacement)
-        with MinModeTranslate(d_atoms, logfile=param["logfile"]) as dim_rlx:
-            for _ in range(max_steps):
-                _trajectory_record(container=data, object=dim_rlx)
-                if traj is not None:
-                    traj.write(atoms=data[-1])
-                converged = dim_rlx.run(fmax=fmax, steps=1)
-                if np.any(np.isinf(data[-1].positions)):
-                    raise RuntimeError(_ERR_MSG)
-                if np.any(np.isnan(atoms.positions)):
-                    raise RuntimeError(_ERR_MSG)
-                if converged:
+    try:
+        with DimerControl(**(param | kwargs)) as d_control:
+            d_atoms = MinModeAtoms(atoms, d_control)
+            d_atoms.displace(displacement_vector=displacement)
+            with MinModeTranslate(d_atoms, logfile=param["logfile"]) as dim_rlx:
+                for _ in range(max_steps):
                     _trajectory_record(container=data, object=dim_rlx)
                     if traj is not None:
                         traj.write(atoms=data[-1])
-                        traj.close()
-                    break
+                    converged = dim_rlx.run(fmax=fmax, steps=1)
+                    if np.any(np.isinf(data[-1].positions)):
+                        raise RuntimeError(_ERR_MSG)
+                    if np.any(np.isnan(atoms.positions)):
+                        raise RuntimeError(_ERR_MSG)
+                    if converged:
+                        _trajectory_record(container=data, object=dim_rlx)
+                        if traj is not None:
+                            traj.write(atoms=data[-1])
+                        break
+    finally:
+        if traj is not None:
+            traj.close()
     return data, converged
 
 
@@ -311,7 +319,7 @@ def build_neb_images(
     images: list[Atoms] = []
     for k, at in zip(["initial", "final"], [atoms, final_atoms]):
         lst, converged = call_optimization(
-            at,
+            at.copy(),
             calc,
             method=method4opt,
             max_steps=max_steps,
@@ -360,6 +368,24 @@ def build_neb_images(
     return result
 
 
+def _clone_calculator(
+    calc: Calculator,
+    calc_factory: Callable[[], Calculator] | None = None,
+) -> Calculator:
+    """Build an independent calculator for one NEB image.
+
+    `deepcopy` is fast for lightweight calculators (e.g. EMT) but can fail on
+    compiled PyTorch models (e.g. NequIP); fall back to `calc_factory` when
+    provided.
+    """
+    try:
+        return deepcopy(calc)
+    except Exception:
+        if calc_factory is not None:
+            return calc_factory()
+        raise
+
+
 def run_neb(
     images: list[Atoms],
     calc: Calculator,
@@ -374,6 +400,7 @@ def run_neb(
     method4opt: str = "FIRE",
     max_steps: int = 100,
     fmax: float = 0.05,
+    calc_factory: Callable[[], Calculator] | None = None,
 ) -> tuple[list[Atoms], bool]:
     """Run the NEB optimization on the given images.
 
@@ -410,7 +437,7 @@ def run_neb(
     """
     assert len(images) >= 3, "The NEB band must have at least 3 images."
     for at in images:
-        at.calc = deepcopy(calc)
+        at.calc = _clone_calculator(calc, calc_factory=calc_factory)
         at.calc.reset()
         at.get_potential_energy()
     neb = DyNEB(
@@ -453,6 +480,7 @@ def call_neb(
     method4opt: str = "FIRE",
     max_steps: int = 100,
     fmax: float = 0.05,
+    calc_factory: Callable[[], Calculator] | None = None,
 ) -> tuple[list[Atoms], bool]:
     """Call NEB method to search transition state.
 
@@ -548,6 +576,7 @@ def call_neb(
         method4opt=method4opt,
         max_steps=max_steps,
         fmax=fmax,
+        calc_factory=calc_factory,
     )
 
 

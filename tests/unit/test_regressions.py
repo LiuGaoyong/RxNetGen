@@ -1,27 +1,38 @@
 # ruff: noqa: D100, D101, D102, D103, D104
 """Regression tests for fixes that keep numerical results unchanged."""
 
+import ast
+import inspect
 import pickle
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from ase.cluster import Octahedron
 from ase.io import read
-from graphatoms.system import Cluster, Gas, System
+from graphatoms.system import Cluster, Gas, SysGraph, System
+from scipy.spatial.transform import Rotation
 
-from rxnetgen.network import ReactionNetwork
+from rxnetgen.network import MetaData, ReactionNetwork
+from rxnetgen.network import _commands
+from rxnetgen.network._metadata import _MetaDataTable
 from rxnetgen.network._recorder import OldNewRecorder4Confidence, RecorderInfo
 from rxnetgen.network._scheduler import Scheduler
-from rxnetgen.parallel import executor_map
+from rxnetgen.parallel import executor_map, get_executor
 from rxnetgen.parallel._base import SerialExecutor
-from rxnetgen.reaction import Desorption
+from rxnetgen.parallel._ray import RayExecutor
+from rxnetgen.reaction import Adsorption, Desorption, Reaction
+from rxnetgen.runner.base.otfkmc import update_gas_number
 from rxnetgen.runner.common._errors import (
     CheckVibrationFailed,
     HelperException,
     OptimizationFailed,
 )
+from rxnetgen.runner.common._helper_tasks import HelperDimerResult
 from rxnetgen.runner.base.rxngen import MatchApplyRecorder
+from rxnetgen.utils.asetools import _clone_calculator
 
 DATA = Path(__file__).parent.parent / "data"
 
@@ -122,3 +133,329 @@ def test_merge_keeps_first_network(tmp_path: Path) -> None:
     assert n_events > 0
     merged = ReactionNetwork.merge(na, nb, new_path=tmp_path / "m")
     assert len(merged.metadata.table.key_rxn) == n_events
+
+
+def test_adsorption_apply_transforms_adsorbate_under_rigid_motion() -> None:
+    d = DATA / "for-match" / "adsorption"
+    ads = Adsorption(
+        R=SysGraph.read_npz(d / "Pd58.npz"),
+        G=Gas.read_npz(d / "CO.npz"),
+        P=SysGraph.read_npz(d / "Pd58CO.npz"),
+    ).simplify()
+    ref_min_dist = float(
+        np.linalg.norm(
+            ads.P.positions[:-2, None, :] - ads.P.positions[None, -2:, :],
+            axis=-1,
+        ).min()
+    )
+
+    atoms = Octahedron("Pd", 8)
+    rot = Rotation.from_euler("xyz", [35.0, 50.0, 20.0], degrees=True)
+    atoms.set_positions(
+        rot.apply(atoms.positions) + np.array([100.0, -40.0, 25.0])
+    )
+    sys_moved = System.from_ase(atoms)
+    res, _ = ads.apply(sys_moved)
+    actual_min_dist = float(
+        np.linalg.norm(
+            res.positions[:-2, None, :] - res.positions[None, -2:, :],
+            axis=-1,
+        ).min()
+    )
+    assert actual_min_dist == pytest.approx(ref_min_dist, abs=0.5)
+
+    # 1D matched_indxs must also be accepted by EventBase.apply.
+    matched = sys_moved.get_match_mode(ads.R)
+    assert matched is not None
+    res_1d, _ = ads.apply(sys_moved, matched_indxs=matched[0])
+    assert len(res_1d) == len(sys_moved) + 2
+
+
+def test_desorption_dE_and_Ea_match_reversed_adsorption() -> None:
+    d = DATA / "for-match" / "adsorption"
+    ads = Adsorption(
+        R=SysGraph.read_npz(d / "Pd58.npz"),
+        G=Gas.read_npz(d / "CO.npz"),
+        P=SysGraph.read_npz(d / "Pd58CO.npz"),
+    )
+    des = ads.reversed
+    assert des.get_dE() == pytest.approx(-ads.get_dE())
+    assert des.get_Ea() == pytest.approx(des.get_dE())
+
+
+def test_analysis_moved_atoms_by_geometry_detects_ts_excursion() -> None:
+    d = DATA / "for-match"
+    r = SysGraph.read_npz(d / "minima" / "Pd236" / "1824a8.npz")
+    p = SysGraph.read_npz(d / "minima" / "Pd236" / "515f12.npz")
+    ts = SysGraph.read_npz(d / "ts" / "Pd236" / "1824a8.npz")
+    rxn = Reaction(R=r, T=ts, P=p)
+    # Every atom whose R->P, R->T, or T->P displacement >= threshold is moved.
+    moved = rxn.analysis_moved_atoms_by_geometry(min_distance=0.05)
+    n = len(r)
+    expected = {
+        i
+        for i in range(n)
+        if max(
+            np.linalg.norm(r.positions[i] - p.positions[i]),
+            np.linalg.norm(r.positions[i] - ts.positions[i]),
+            np.linalg.norm(ts.positions[i] - p.positions[i]),
+        )
+        >= 0.05
+    }
+    assert moved == expected
+
+
+def test_update_gas_number_consumes_on_adsorption_and_releases_on_desorption():
+    d = DATA / "for-match" / "adsorption"
+    ads = Adsorption(
+        R=SysGraph.read_npz(d / "Pd58.npz"),
+        G=Gas.read_npz(d / "CO.npz"),
+        P=SysGraph.read_npz(d / "Pd58CO.npz"),
+    )
+    des = ads.reversed
+    gas_key = ads.G.get_key_for_metadata()
+    gas_num = {gas_key: 10.0}
+    logger = SimpleNamespace(info=lambda *a, **kw: None)
+
+    update_gas_number(ads, gas_num, logger)
+    assert gas_num[gas_key] == pytest.approx(9.0)
+    update_gas_number(des, gas_num, logger)
+    assert gas_num[gas_key] == pytest.approx(10.0)
+
+
+def test_williams_confidence_and_mincount_for_cluster() -> None:
+    table = _MetaDataTable(
+        key_rxn=["r1", "r2", "r3"],
+        key_r=["a", "a", "b"],
+        key_g=[None, "gas-co", None],
+        key_t=["t1", None, "t3"],
+        key_p=["p1", "p2", "p3"],
+        Ea_forword=[0.5, 0.0, 0.5],
+        rate_forword=[1.0, 1.0, 1.0],
+        rate_reversed=[1.0, 1.0, 1.0],
+        Ea_reversed=[0.5, 0.5, 0.5],
+        for_cluster=["c1", "c1", "c2"],
+        for_system=["s1", "s1", "s2"],
+        count=[3, 5, 2],
+        dE=[0.0, -0.2, 0.0],
+    )
+    assert table.get_minconut_for(cluster_key="c1") == 3
+    # Non-interned string copy must match by value (`==`), not identity (`is`).
+    gas_copy = "".join(["gas", "-", "co"])
+    assert table.get_minconut_for(cluster_key="c1", gas_key=gas_copy) == 5
+    assert table.get_minconut_for(cluster_key="missing") == 0
+
+    rec = OldNewRecorder4Confidence()
+    rec.found_new()
+    rec.found_old()
+    rec.found_old()
+    assert rec.continuous_nonnew == 2
+    assert rec.continuous_old == 2
+    conf = rec.get_williams_confidence(min_found=2)
+    assert 0.5 < conf <= 1.0
+    assert rec.exploration_can_be_finished(confidence=0.6, min_found=2) is True
+
+    # Underflow to 1.0 in float64 must still pass Pydantic validation.
+    rec_high = OldNewRecorder4Confidence(
+        old=1000, new=1, continuous_old=1000, continuous_nonnew=1000
+    )
+    assert rec_high.get_williams_confidence(min_found=500) == pytest.approx(1.0)
+    info = RecorderInfo.from_oldnew(rec_high, min_found=500)
+    assert info.confidence <= 1.0
+
+
+def test_scheduler_pure_numpy_cosine_similarity() -> None:
+    s = Scheduler()
+    skip0, cos0 = s.can_be_skip(
+        "c1", np.array([[1.0, 0.0, 0.0]]), thetacutoff=30
+    )
+    assert not skip0 and cos0 == -1.0
+    skip1, cos1 = s.can_be_skip(
+        "c1", np.array([[2.0, 0.0, 0.0]]), thetacutoff=30
+    )
+    assert skip1 and cos1 == pytest.approx(1.0)
+    skip2, cos2 = s.can_be_skip(
+        "c1", np.array([[0.0, 1.0, 0.0]]), thetacutoff=30
+    )
+    assert not skip2 and cos2 == pytest.approx(0.0)
+    # Zero vector must not produce NaN.
+    skip3, cos3 = s.can_be_skip(
+        "c1", np.array([[0.0, 0.0, 0.0]]), thetacutoff=30
+    )
+    assert not skip3 and cos3 == pytest.approx(0.0)
+
+
+def test_network_found_after_restart_and_merge_equivalence(
+    tmp_path: Path,
+) -> None:
+    p1 = tmp_path / "net1"
+    n1 = ReactionNetwork(p1, restart=False)
+    n1.equivalence.set_delta("c1", 0.2)
+    n1.equivalence.record_attempt("c1")
+    n1.persistence()
+
+    # Reloaded network has a plain dict for `recorder.cluster`.
+    n1_reloaded = ReactionNetwork(p1, restart=True)
+    assert (
+        n1_reloaded.found("fail-msg", for_gas=None, for_cluster="new-c")
+        == "fail"
+    )
+
+    p2 = tmp_path / "net2"
+    n2 = ReactionNetwork(p2, restart=False)
+    n2.equivalence.set_delta("c1", 0.05)
+    n2.equivalence.record_failure("c1")
+    n2.persistence()
+
+    merged = ReactionNetwork.merge(n1_reloaded, n2, new_path=tmp_path / "m")
+    assert merged.equivalence.get_delta("c1", 0.0) == pytest.approx(0.05)
+    assert merged.equivalence.clusters["c1"].attempts == 2
+    assert merged.equivalence.clusters["c1"].failures == 1
+
+
+def test_bkl_solver_edge_cases(monkeypatch) -> None:
+    meta = MetaData(
+        table=_MetaDataTable(
+            key_rxn=["r1"],
+            key_r=["a"],
+            key_g=[None],
+            key_t=["t1"],
+            key_p=["p1"],
+            Ea_forword=[0.5],
+            rate_forword=[2.0],
+            rate_reversed=[1.0],
+            Ea_reversed=[0.5],
+            for_cluster=["c1"],
+            for_system=["s1"],
+            count=[1],
+            dE=[0.0],
+        )
+    )
+    # rho1 close to 1.0 and rho2 == 0.0 must not IndexError or return inf.
+    monkeypatch.setattr(np.random, "random", lambda n: np.array([1.0, 0.0]))
+    _, rxn_key, is_fwd, dt, k_tot = meta.bkl_solver(
+        {("r1", True): np.array([[0, 1]])}
+    )
+    assert rxn_key == "r1"
+    assert is_fwd is True
+    assert np.isfinite(dt) and dt == pytest.approx(0.0)
+    assert k_tot == pytest.approx(2.0)
+
+
+def test_exploration_collect_cancels_remaining_dimer_futures(
+    tmp_path: Path,
+) -> None:
+    from rxnetgen.runner.exploration import ExplorationBase
+
+    canceled: list[str] = []
+
+    class _FakeExecutor:
+        def wait(self, futures):
+            return futures[0], futures[1:]
+
+        def cancel(self, future):
+            canceled.append(future)
+
+    net = ReactionNetwork(tmp_path / "event", restart=False)
+    # After 1 failed/old check with maxconfidence=0.5 (Xu-Henkelman >= 1),
+    # set maxconfidence=1 so 2 consecutive olds trigger finish.
+    runner = object.__new__(ExplorationBase)
+    runner.network = net
+    runner.executor = _FakeExecutor()  # type: ignore[assignment]
+    runner.config = SimpleNamespace(
+        event=SimpleNamespace(simplified_threshold=7.0),
+        exploration=SimpleNamespace(maxconfidence=1.0),
+    )
+    runner.logger = SimpleNamespace(info=lambda *a, **kw: None)
+    net.recorder.cluster["c1"] = OldNewRecorder4Confidence(
+        old=1, new=1, continuous_old=1, continuous_nonnew=1
+    )
+
+    f1 = HelperDimerResult(
+        result=None, message="skip", is_skipped=True, for_cluster="c1"
+    )
+    f2 = HelperDimerResult(
+        result=None, message="f2", is_failed=True, for_cluster="c1"
+    )
+    f3 = HelperDimerResult(
+        result=None, message="f3", is_failed=True, for_cluster="c1"
+    )
+    # Simulate 2 consecutive olds already achieved before collecting f1.
+    net.recorder.cluster["c1"].found_old()
+    runner._dimer_futures = {"c1": [f1, f2, f3]}  # type: ignore[assignment]
+    runner.collect([f1, f2, f3])
+    assert canceled == [f2, f3]
+
+
+def test_adsorption_import_is_lazy_without_matplotlib() -> None:
+    import rxnetgen.utils.adsorption as ads_mod
+
+    tree = ast.parse(inspect.getsource(ads_mod))
+    top_level_imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level_imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_imports.append(node.module)
+    assert not any(m.startswith("matplotlib") for m in top_level_imports)
+    assert "matplotlib.use(" not in inspect.getsource(ads_mod)
+
+
+def test_parallel_executor_backends_and_ray_wait_kwargs(monkeypatch) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        get_executor("joblib")
+    assert "joblib" not in str(exc_info.value).split("Available:")[-1]
+
+    captured: dict = {}
+
+    class _FakeRay:
+        def is_initialized(self):
+            return True
+
+        def wait(self, futures, **kwargs):
+            captured.update(kwargs)
+            return futures[:2], futures[2:]
+
+        def get(self, ref):
+            return ref
+
+    import rxnetgen.parallel._ray as ray_mod
+
+    monkeypatch.setattr(ray_mod, "ray", _FakeRay())
+    monkeypatch.setattr(ray_mod, "_RAY_AVAILABLE", True)
+    ex = RayExecutor()
+    val, rem = ex.wait(["a", "b", "c"], num_returns=2)  # type: ignore[arg-type]
+    assert captured["num_returns"] == 2
+    assert val == "a"
+    assert rem == ["c", "b"]
+
+
+def test_view_structure_falls_back_to_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    net_dir = tmp_path / "event"
+    net = ReactionNetwork(net_dir, restart=False)
+    gas = Gas.read_npz(DATA / "for-match" / "adsorption" / "CO.npz")
+    net.write_sysgraph(gas, "gas")
+    net.persistence()
+
+    viewed: list = []
+    monkeypatch.setattr(_commands, "_ase_view", lambda a: viewed.append(a))
+    _commands.view_structure(
+        gas.get_key_for_metadata(False), path=net_dir.as_posix()
+    )
+    assert len(viewed) == 1
+    assert len(viewed[0]) == len(gas)
+
+
+def test_clone_calculator_uses_factory_when_deepcopy_fails() -> None:
+    class _UnpicklableCalc:
+        def __deepcopy__(self, memo):
+            raise TypeError("cannot deepcopy compiled model")
+
+    sentinel = object()
+    cloned = _clone_calculator(
+        _UnpicklableCalc(),  # type: ignore[arg-type]
+        calc_factory=lambda: sentinel,  # type: ignore[arg-type]
+    )
+    assert cloned is sentinel

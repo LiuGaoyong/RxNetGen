@@ -28,9 +28,11 @@ from rxnetgen.runner.common._helper import (
 from rxnetgen.runner.common._helper_tasks import (
     HelperAdsorptionResult,
     HelperDimerResult,
+    HelperNebResult,
     HelperOptimizationResult,
     compute_adsorption,
     compute_dimer,
+    compute_neb,
     compute_optimization,
 )
 from rxnetgen.reaction import EventInfo
@@ -45,6 +47,7 @@ __all__ = [
     "actor_call",
     "task_optimization",
     "task_dimer",
+    "task_neb",
     "task_adsorption",
     "task_match",
     "task_apply",
@@ -59,13 +62,14 @@ def submit_task(
     *,
     actor: RayNetworkActorHandle,
     config: Config,
+    config_ref: Any | None = None,
     **kwargs,
 ):
     """Submit one Ray task with the actor and the configured CPU count."""
     ncpus = max(1, int(config.parallel_ncpus_for_tasks))
     return task.options(num_cpus=ncpus).remote(
         actor=actor,
-        config=config,
+        config=config if config_ref is None else config_ref,
         **kwargs,
     )
 
@@ -118,6 +122,7 @@ def task_dimer(
     config: Config,
     cluster: Cluster,
     actor: RayNetworkActorHandle,
+    for_system: str = "",
     **kwargs,
 ) -> HelperDimerResult:
     """Run a dimer search and write its result through the actor."""
@@ -133,6 +138,7 @@ def task_dimer(
             message=f"the cluster {cluster_key} has been explored.",
             has_been_finished=True,
             for_cluster=cluster_key,
+            for_system=for_system,
         )
 
     if not cluster.check_minima(
@@ -140,12 +146,21 @@ def task_dimer(
         fqmin=float(config.event.min_frequency),
     ):
         msg = f"Cluster {cluster_key} is not at a minimum."
-        actor_call(actor, "found", msg, None, cluster_key, persist=True)
+        actor_call(
+            actor,
+            "found",
+            msg,
+            None,
+            cluster_key,
+            for_system=for_system,
+            persist=True,
+        )
         return HelperDimerResult(
             result=None,
             message=msg,
             is_failed=True,
             for_cluster=cluster_key,
+            for_system=for_system,
         )
 
     thetacutoff = float(config.exploration.thetacutoff)
@@ -171,13 +186,21 @@ def task_dimer(
                 message=f"Skip {cluster_key} exploration. Cosine={cosine:.4f}.",
                 is_skipped=True,
                 for_cluster=cluster_key,
+                for_system=for_system,
             )
+
+    def _lookup_gas(gas_key: str) -> Gas | None:
+        if actor_call(actor, "contain_sysgraph", gas_key, "gas"):
+            return actor_call(actor, "read_sysgraph", gas_key, "gas")
+        return None
 
     result = compute_dimer(
         config=config,
         cluster=cluster,
         cluster_key=cluster_key,
         displacement=displacement,
+        for_system=for_system,
+        gas_lookup=_lookup_gas,
         **kwargs,
     )
     if result.result is not None:
@@ -187,6 +210,7 @@ def task_dimer(
             result.result,
             None,
             cluster_key,
+            for_system=for_system,
             persist=True,
         )
         if str(result.result) not in event_label:
@@ -201,8 +225,67 @@ def task_dimer(
             result.message,
             None,
             cluster_key,
+            for_system=for_system,
             persist=True,
         )
+    return result
+
+
+@ray.remote
+def task_neb(
+    config: Config,
+    cluster: Cluster,
+    intermediate_atoms: Atoms,
+    final_atoms: Atoms,
+    actor: RayNetworkActorHandle,
+    candidate_key: str = "",
+    for_system: str = "",
+    allow_fixed_bonds_change: bool = False,
+    nimages: int = 5,
+    deep_copy: bool = True,
+    **kwargs,
+) -> HelperNebResult:
+    """Run a bulk NEB search and write its result through the actor."""
+    cluster_key = cluster.get_key_for_metadata(_use_positions_uuid(cluster))
+    result = compute_neb(
+        config=config,
+        cluster=cluster,
+        cluster_key=cluster_key,
+        intermediate_atoms=intermediate_atoms,
+        final_atoms=final_atoms,
+        candidate_key=candidate_key,
+        for_system=for_system,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        nimages=nimages,
+        deep_copy=deep_copy,
+        **kwargs,
+    )
+    if result.result is not None:
+        event_label = actor_call(
+            actor,
+            "found",
+            result.result,
+            None,
+            cluster_key,
+            for_system=for_system,
+            persist=True,
+        )
+        if str(result.result) not in event_label:
+            result.message += (
+                f" Simplify original {result.result} by threshold "
+                f"{config.event.simplified_threshold:.2f}"
+            )
+    else:
+        actor_call(
+            actor,
+            "found",
+            result.message,
+            None,
+            cluster_key,
+            for_system=for_system,
+            persist=True,
+        )
+    actor_call(actor, "add_bulk", f"{cluster_key}@{candidate_key}")
     return result
 
 
@@ -212,6 +295,7 @@ def task_adsorption(
     config: Config,
     graph: Cluster | System,
     actor: RayNetworkActorHandle,
+    for_system: str = "",
     **kwargs,
 ) -> HelperAdsorptionResult:
     """Run an adsorption search and write its result through the actor."""
@@ -232,6 +316,7 @@ def task_adsorption(
             ),
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
 
     if not graph.ncore > 0:
@@ -240,6 +325,7 @@ def task_adsorption(
             message=f"Cluster {cluster_key} must have core.",
             for_cluster=cluster_key,
             for_gas=gas_key,
+            for_system=for_system,
         )
 
     kwargs.pop("graph_label", None)
@@ -250,6 +336,7 @@ def task_adsorption(
         graph=graph,
         cluster_key=cluster_key,
         gas_key=gas_key,
+        for_system=for_system,
         **kwargs,
     )
     if result.result is not None:
@@ -259,6 +346,7 @@ def task_adsorption(
             result.result,
             gas_key,
             cluster_key,
+            for_system=for_system,
             persist=True,
         )
         if str(result.result) not in event_label:

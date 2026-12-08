@@ -54,7 +54,7 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
     @pydantic.validate_call
     def get_williams_confidence(
         self, min_found: pydantic.NonNegativeInt
-    ) -> Annotated[float, pydantic.Field(ge=0.5, lt=1.0)]:
+    ) -> Annotated[float, pydantic.Field(ge=0.5, le=1.0)]:
         """The Williams confidence formula.
 
         Args:
@@ -115,7 +115,7 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         self.new += 1
 
     def found_old(self) -> None:
-        self.continuous_nonnew += 0
+        self.continuous_nonnew += 1
         self.continuous_old += 1
         self.old += 1
 
@@ -126,7 +126,7 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
 
 class RecorderInfo(RecorderItemBase):
     create_at: datetime = pydantic.Field(default_factory=lambda: datetime.now())
-    confidence: Annotated[float, pydantic.Field(ge=0.5, lt=1.0)]
+    confidence: Annotated[float, pydantic.Field(ge=0.5, le=1.0)]
     for_cluster: str = pydantic.Field(default="")
     for_system: str = pydantic.Field(default="")
     for_gas: str = pydantic.Field(default="")

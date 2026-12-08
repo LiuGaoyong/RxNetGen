@@ -1,5 +1,6 @@
 # ruff: noqa: E501
 """Tests for RayExecutor.submit cache mechanism."""
+
 import gc
 import weakref
 

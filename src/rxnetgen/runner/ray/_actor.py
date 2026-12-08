@@ -31,6 +31,7 @@ from rxnetgen.network._clsnetwork import NETWORK_PATH_PREFIX
 from rxnetgen.network._metadata import (
     _MetaDataBasic as MetaDataBasic,
 )
+from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.reaction import EventBase, EventInfo
 from rxnetgen.runner.common._base import find_clusters
 from rxnetgen.runner.common._helper import (
@@ -213,10 +214,28 @@ class _RayNetworkActor:
         )
 
     async def record_skip(self, cluster_key: str) -> None:
-        self._network.recorder.cluster[cluster_key].found_skip()
+        self._network.recorder.cluster.setdefault(
+            cluster_key,
+            OldNewRecorder4Confidence(),
+        ).found_skip()
 
     async def add_adsorption(self, graph_label: str) -> None:
         self._network.recorder.adsorption.add(graph_label)
+
+    async def filter_bulk_candidates(
+        self,
+        cluster_key: str,
+        candidate_keys: list[str],
+    ) -> list[str]:
+        """Return candidate keys not yet recorded in ``recorder.bulk``."""
+        explored = self._network.recorder.bulk
+        return [
+            k for k in candidate_keys if f"{cluster_key}@{k}" not in explored
+        ]
+
+    async def add_bulk(self, graph_label: str) -> None:
+        """Record one explored bulk NEB candidate."""
+        self._network.recorder.bulk.add(graph_label)
 
 
 RayNetworkActor: ActorClass[_RayNetworkActor] = ray.remote(

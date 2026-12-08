@@ -101,10 +101,11 @@ class RayExecutor(ParallelExecutorABC):
         timeout: float | None = None,
         **kwargs,
     ) -> tuple[Any, list[ray.ObjectRef]]:  # type: ignore
+        num_returns = kwargs.pop("num_returns", 1)
         done, unfinished = ray.wait(  # type: ignore
             futures,
             timeout=timeout,
-            num_returns=1,
+            num_returns=num_returns,
             **kwargs,
         )
         if len(done) == 0:

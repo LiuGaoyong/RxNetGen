@@ -72,6 +72,15 @@ class ParallelExecutorABC(ABC):
             Exception: If fn(*args) raises for any values.
         """
 
+    def shutdown(self, wait: bool = True) -> None:
+        """Release resources held by the executor."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.shutdown(wait=True)
+
 
 class MultiprocessingExecutor(ParallelExecutorABC):
     @override
@@ -134,6 +143,10 @@ class MultiprocessingExecutor(ParallelExecutorABC):
                 chunksize=chunksize,
             )
         )
+
+    @override
+    def shutdown(self, wait: bool = True) -> None:
+        self.__executor.shutdown(wait=wait)
 
 
 class SerialExecutor(MultiprocessingExecutor):

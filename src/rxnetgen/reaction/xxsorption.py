@@ -31,12 +31,23 @@ class Adsorption(EventBase):
         self,
         atoms: Atoms,
         matched_indxs: list[int] | np.ndarray,
-        info: dict[str, Any] = {},
+        info: dict[str, Any] | None = None,
     ) -> tuple[Atoms, float]:
         """Apply the event once to the system."""
+        if info is None:
+            info = {}
+        _, rot, centroid_r, centroid_sys, _ = self._align_to_atoms(
+            atoms, matched_indxs
+        )
         result, rmsd = super().apply_once(atoms, matched_indxs, info=info)
         patoms: Atoms = self.P.to_ase(exclude_energetics=True)
         mask = np.arange(len(self.P)) >= len(self.R)
+        ads_atoms = patoms[mask]
+        # Map the newly adsorbed atoms from the event frame into the system's
+        # coordinate frame using the same Kabsch alignment as the reactant.
+        ads_atoms.set_positions(
+            rot.inv().apply(ads_atoms.positions - centroid_r) + centroid_sys
+        )
         if "is_fix" in result.info:
             result.info["is_fix"] = np.append(
                 result.info["is_fix"],
@@ -48,7 +59,7 @@ class Adsorption(EventBase):
         )
         result.info.pop("is_outer", None)
         result.info.pop("is_core", None)
-        result.extend(patoms[mask])
+        result.extend(ads_atoms)
         return result, rmsd
 
     @override
@@ -147,10 +158,12 @@ class Desorption(EventBase):
         self,
         atoms: Atoms,
         matched_indxs: list[int] | np.ndarray,
-        info: dict[str, Any] = {},
+        info: dict[str, Any] | None = None,
     ) -> tuple[Atoms, float]:
         """Apply the event once to the system."""
         assert self.G is not None, "The gas must be not None."
+        if info is None:
+            info = {}
         result, rmsd = super().apply_once(atoms, matched_indxs, info=info)
         # R = P + G, so the gas is R[len(P):]. Delete the system atoms that
         # are matched to those R positions, wherever they sit in `atoms`.
@@ -168,10 +181,10 @@ class Desorption(EventBase):
 
     @override
     def get_Ea(self, *args, **kwargs) -> float:  # type: ignore
-        """The desorption reaction does not have an activation energy.
+        """Get the activation energy (in eV) of the desorption event.
 
-        Returns:
-            np.inf
+        For barrierless adsorption, the desorption barrier equals the
+        desorption free-energy change ``E(P) + E(G) - E(R)``.
         """
         return self.get_dE(*args, **kwargs)
 
@@ -192,7 +205,7 @@ class Desorption(EventBase):
             temp=temperature,
             pressure=pressure,
         )
-        return e_R + e_G - e_P
+        return e_P + e_G - e_R
 
     @override
     def get_rate(

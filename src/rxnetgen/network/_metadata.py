@@ -43,17 +43,19 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
         if isinstance(config, Config):
             config = config.event
         if not isinstance(config, dict):
-            if isinstance(config, EventConfig):
-                config = dc.asdict(config)  # type: ignore
-            elif isinstance(config, _MetaDataBasic):
+            if isinstance(config, _MetaDataBasic):
                 config = config.to_dict()
+            elif isinstance(config, EventConfig):
+                config = dc.asdict(config)  # type: ignore
         return cls(**config)  # type: ignore
 
     def check_consistency(
         self,
         config: EventConfig | Self,
-        exclude_keys: set[str] = {"db_format"},
+        exclude_keys: set[str] | None = None,
     ) -> None:
+        if exclude_keys is None:
+            exclude_keys = {"db_format"}
         msg = r"The keys of {} must be the same as input, "
         msg += r"but we got {}(from self) and {}(from input)"
         for k in self.__pydantic_fields__:
@@ -202,7 +204,6 @@ class _MetaDataTable(BaseModel):
             else:
                 idx = self.index_of(k)
                 self.count[idx] += other.count[i]
-                len(self.key_r[idx])
                 print(
                     f"Find duplicate key: {k}\n"
                     f"  dE:   (old={self.dE[idx]},new={other.dE[i]})\n"
@@ -224,31 +225,26 @@ class _MetaDataTable(BaseModel):
         **kwargs,
     ) -> int:
         if cluster_key is not None:
-            return min(
-                [
-                    self.count[i]
-                    for i, ck in enumerate(self.for_cluster)
-                    if (
-                        ck == cluster_key
-                        and ((gas_key is None) or self.key_g[i] is gas_key)
-                    )
-                ]
-                + [0]
-            )
+            counts = [
+                self.count[i]
+                for i, ck in enumerate(self.for_cluster)
+                if (
+                    ck == cluster_key
+                    and ((gas_key is None) or self.key_g[i] == gas_key)
+                )
+            ]
         elif system_key is not None:
-            return min(
-                [
-                    self.count[i]
-                    for i, sk in enumerate(self.for_system)
-                    if (
-                        sk == system_key
-                        and ((gas_key is None) or self.key_g[i] is gas_key)
-                    )
-                ]
-                + [0]
-            )
+            counts = [
+                self.count[i]
+                for i, sk in enumerate(self.for_system)
+                if (
+                    sk == system_key
+                    and ((gas_key is None) or self.key_g[i] == gas_key)
+                )
+            ]
         else:
-            return min(self.count + [0])
+            counts = list(self.count)
+        return min(counts) if counts else 0
 
 
 class MetaData(BaseModel):
@@ -277,7 +273,7 @@ class MetaData(BaseModel):
         self,
         matching_dct: dict[tuple[str, bool], np.ndarray],
         *args,
-        env_pressure: dict[str, float] = {},
+        env_pressure: dict[str, float] | None = None,
         **kwargs,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
         """Solve the BKL equation to select the reaction.
@@ -293,6 +289,8 @@ class MetaData(BaseModel):
             4. The time increment.
             5. The total rate of the selected reaction.
         """
+        if env_pressure is None:
+            env_pressure = {}
         lst: list[tuple[str, bool, int, float]] = []
         names = ["rxn_key", "is_forward", "nmatched", "rate"]
         for (rxn_key, is_forward), single_match_res in matching_dct.items():
@@ -318,10 +316,15 @@ class MetaData(BaseModel):
         rho1, rho2 = np.random.random(2)
 
         # cumulative rate table, binary search the selected event
-        index: int = np.searchsorted(np.cumsum(rates), rho1 * k_tot)
+        index = int(
+            min(
+                np.searchsorted(np.cumsum(rates), rho1 * k_tot),
+                len(rates) - 1,
+            )
+        )
 
-        # time increment: -ln(rho2) / k_tot
-        dt = float(-np.log(rho2) / k_tot)
+        # time increment: -ln(u) / k_tot with u = 1 - rho2 in (0, 1]
+        dt = float(-np.log(1.0 - rho2) / k_tot)
 
         rxn_key = str(df["rxn_key"].iloc[index])
         is_forward = bool(df["is_forward"].iloc[index])
@@ -398,7 +401,6 @@ class MetaData(BaseModel):
                     + "be the same as the original event."
                     + " Please contact the developer."
                 )
-            self.table.count.append(1)
             temperature = float(self.basic.temperature)
             info = EventInfo.from_event(
                 event=event,
@@ -406,6 +408,7 @@ class MetaData(BaseModel):
                 for_cluster=for_cluster,
                 temperature=temperature,
             )
+            self.table.count.append(1)
             for k, v in info.to_dict().items():
                 lst: list = getattr(self.table, k)
                 lst.append(v)

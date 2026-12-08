@@ -14,7 +14,7 @@ from graphatoms.system import System
 
 from ._expl import RayExplorationMixin
 from ._runner import RayRunnerBase
-from ._tasks import actor_call, submit_task, task_apply
+from ._tasks import actor_call, submit_task, task_apply, wait_one
 
 __all__ = ["RayReactionNetworkGenerator"]
 
@@ -60,6 +60,7 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
     @override
     def run(self) -> None:
         system_dct: dict[str, System] = self._initial_system_dct
+        self._istep = 0
         for self._istep in range(self.config.max_steps):
             unexplored = {
                 k: v
@@ -98,19 +99,25 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
     ) -> dict[str, System]:
         futures = []
         record = self._match_apply_recorder.record
+        key_rxns = actor_call(self.actor, "key_rxn")
+        config_ref = ray.put(self.config) if key_rxns else None
         for sys_key, system in dct.items():
             # `record` is a plain dict after a restart (JSON round trip).
             rec = record.setdefault(sys_key, set())
+            system_ref = None
             for is_forward in [True, False]:
-                for rxn_key in actor_call(self.actor, "key_rxn"):
+                for rxn_key in key_rxns:
                     if (rxn_key, is_forward) not in rec:
+                        if system_ref is None:
+                            system_ref = ray.put(system)
                         futures.append(
                             submit_task(
                                 task_apply,
                                 actor=self.actor,
                                 config=self.config,
+                                config_ref=config_ref,
                                 rxn_key=rxn_key,
-                                system=system,
+                                system=system_ref,
                                 match_mode=None,
                                 raise_when_fail=False,
                                 forward=is_forward,
@@ -123,10 +130,8 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         )
 
         while len(futures) > 0:
-            done, _ = ray.wait(list(futures), num_returns=1)
-            ref = done[0]
-            futures.remove(ref)
-            rxn_key, forward, apply_result, rmsd = ray.get(ref)
+            res, futures = wait_one(futures)
+            rxn_key, forward, apply_result, rmsd = res  # type: ignore
             if isinstance(apply_result, Atoms):
                 new_system = System.from_ase(
                     apply_result,

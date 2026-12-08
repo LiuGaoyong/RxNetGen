@@ -4,6 +4,7 @@ These helper functions only run calculation, and check the result.
 They do not check whether the calculation is necessary and output logger.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -294,6 +295,8 @@ def helper_dimer(
     displacement: np.ndarray | None = None,
     raise_when_fail: bool = False,
     deep_copy: bool = True,
+    gas_lookup: Callable[[str], Gas | None] | None = None,
+    allow_network_read: bool = True,
     **kwargs,
 ) -> tuple[Reaction | Desorption | str, tuple[Any, list[Atoms]], float, str]:
     """Dimer search for transition state.
@@ -558,33 +561,23 @@ def helper_dimer(
         gas_atoms = Atoms(numbers=gas_z, positions=gas_r)  # type: ignore
         gas_init = Gas.from_ase(gas_atoms, parse_bonds=config.bonds)  # type: ignore
         gas_key, _gas_complete = gas_init.get_key_for_metadata(), False
-        try:
-            network = ReactionNetwork.from_config(
-                config=config, remote_mode=True, restart=True
-            )
-            if network.contain_sysgraph(gas_key, "gas"):
+        if gas_lookup is not None:
+            cached_gas = gas_lookup(gas_key)
+            if cached_gas is not None:
+                gas = cached_gas
                 _gas_complete = True
-                gas = network.read_sysgraph(gas_key, "gas")
-            elif str(allow_desorption).lower() == "input":
-                raise NotImplementedError("Not implemented yet.")
-                gas_name_set = set(config.event.gas_sticking.keys())
-                gas_name_set.update(config.initial_gas_pressure.keys())
-                if gas_init.smiles not in gas_name_set:
-                    msg = (
-                        f"The gas({gas_init.smiles}) is not in the input file."
-                    )
-                    e = HelperException(msg, label=graph_label)
-                    if raise_when_fail:
-                        raise e
-                    else:
-                        return (
-                            str(e),
-                            (graph_label, dimer_lst),
-                            perf_counter() - start,
-                            result_type,
-                        )
-        except Exception:
-            pass  # go to next next block, ...
+        elif allow_network_read:
+            try:
+                network = ReactionNetwork.from_config(
+                    config=config, remote_mode=True, restart=True
+                )
+                if network.contain_sysgraph(gas_key, "gas"):
+                    _gas_complete = True
+                    gas = network.read_sysgraph(gas_key, "gas")
+                elif str(allow_desorption).lower() == "input":
+                    raise NotImplementedError("Not implemented yet.")
+            except Exception:
+                pass  # go to next block, ...
         if not _gas_complete:
             try:
                 gas, _, cost_time = helper_optimization(
@@ -799,6 +792,7 @@ def helper_neb(
             nimages=int(nimages),
             max_steps=int(config.optimizer.steps),
             fmax=float(config.event.max_force),
+            calc_factory=lambda: hydra_parse(config.calculator, Calculator),  # type: ignore
             **kwargs,
         )
     except Exception as e:

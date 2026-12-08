@@ -1,8 +1,9 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any, Self, override
+from typing import TYPE_CHECKING, Any, Self, override
 
-import igraph
 import numpy as np
 from ase import Atoms
 from ase.units import _e, _hplanck, kB
@@ -13,6 +14,9 @@ from graphatoms.dataclasses import OurFrozenModel
 from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.utils.bytestool import hash_string
+
+if TYPE_CHECKING:
+    import igraph
 
 h = _hplanck / _e  # Planck constant in eV
 kB = kB  # Boltzmann constant in eV/K
@@ -213,7 +217,7 @@ class RTGP(OurFrozenModel):
             t_geom = self.T.positions[:n, :]
             rt_var = np.linalg.norm(r_geom - t_geom, axis=1) < min_distance
             tp_var = np.linalg.norm(t_geom - p_geom, axis=1) < min_distance
-            rp_var = rp_var | rt_var | tp_var  # logical or
+            rp_var = rp_var & rt_var & tp_var  # unmoved across R, T and P
         return set(i for i in range(n) if not rp_var[i])
 
     def analysis_moved_atoms_by_graph(self) -> set[int]:
@@ -271,14 +275,14 @@ class RTGP(OurFrozenModel):
 
         # while True:
         for _ in range(10):
-            rtgp, sub2 = self.__sub_rgtp(
+            rtgp, drop_idxs = self.__sub_rgtp(
                 nmax=nmax,
                 sub=sub,
                 gas_moved=gas_moved,
             )
-            if len(sub2) == 0:
+            if len(drop_idxs) == 0:
                 break
-            sub = np.setdiff1d(sub, sub[sub2])
+            sub = np.setdiff1d(sub, drop_idxs)
 
         r, t, g, p = rtgp  # type: ignore
         assert isinstance(r, SysGraph)
@@ -293,29 +297,31 @@ class RTGP(OurFrozenModel):
         sub: np.ndarray,
         gas_moved: list[int],
     ) -> tuple[list[SysGraph | None], np.ndarray]:
-        sub2 = np.array([], dtype=sub.dtype)
+        drop_idxs = np.array([], dtype=sub.dtype)
         result: list[SysGraph | None] = []
         for i in [self.R, self.T, self.G, self.P]:
             if i is None or isinstance(i, Gas):
                 result.append(i)
             elif isinstance(i, SysGraph):
                 if len(i) == nmax:
-                    sub = np.append(sub, gas_moved)
+                    sub_i = np.append(sub, gas_moved)
                 else:
-                    sub = np.setdiff1d(sub, gas_moved)
+                    sub_i = np.setdiff1d(sub, gas_moved)
                 item = Cluster.select2sysgraph(
                     i,
-                    sub_idxs=sub,
+                    sub_idxs=sub_i,
                     exclude_energetics=False,
                 )  # type: ignore
                 if not item.is_connected:
                     biggest = item.connected_components_biggest
                     arr = np.setdiff1d(np.arange(len(item)), biggest)
-                    sub2 = np.append(sub2, arr)
+                    # Map local disconnected indices back to original atom IDs
+                    # so indices beyond `len(sub)` (e.g. gas) cannot fail.
+                    drop_idxs = np.append(drop_idxs, sub_i[arr])
                 result.append(item)
             else:
                 raise TypeError(f"Unknown type: {type(i)}")
-        return result, np.unique(sub2)
+        return result, np.setdiff1d(np.unique(drop_idxs), gas_moved)
 
     @property
     def reversed(self) -> Self:
@@ -362,52 +368,56 @@ class EventBase(RTGP, MoveABC):
         )
         return self
 
-    def apply_once(
+    def _align_to_atoms(
         self,
         atoms: Atoms,
         matched_indxs: list[int] | np.ndarray,
-        info: dict[str, Any] = {},
-    ) -> tuple[Atoms, float]:
-        """Apply the event once to the system."""
-        matched_indxs = np.asarray(matched_indxs, dtype=int)
-        matched_indxs = matched_indxs.flatten()
-        assert len(matched_indxs) == len(atoms)
-        assert isinstance(atoms, Atoms)
-        atoms.info = {}
+    ) -> tuple[np.ndarray, Any, np.ndarray, np.ndarray, float]:
+        """Compute Kabsch alignment mapping `self.R` onto matched `atoms`.
 
-        # matched_indxs[j] is the R index of system atom j (-1 = unmatched).
+        Returns ``(_i, rot, centroid_r, centroid_sys, rmsd)`` where any point
+        ``X`` in the event frame transforms to the system frame as
+        ``rot.inv().apply(X - centroid_r) + centroid_sys``.
+        """
+        matched = np.asarray(matched_indxs, dtype=int).flatten()
+        assert len(matched) == len(atoms)
+        assert isinstance(atoms, Atoms)
+
+        # matched[j] is the R index of system atom j (-1 = unmatched).
         # Find the system atom of each R index in one pass instead of an
         # O(n) search per R atom; each R index must appear exactly once.
         n_r = len(self.R)
-        sel = (matched_indxs >= 0) & (matched_indxs < n_r)
-        if (
-            np.count_nonzero(sel) != n_r
-            or len(np.unique(matched_indxs[sel])) != n_r
-        ):
+        sel = (matched >= 0) & (matched < n_r)
+        if np.count_nonzero(sel) != n_r or len(np.unique(matched[sel])) != n_r:
             raise ValueError(
                 "Each reactant atom must be matched to exactly one atom."
             )
         _i = np.empty(n_r, dtype=int)
-        _i[matched_indxs[sel]] = np.flatnonzero(sel)
-        rot, t, rmsd = kabsch(
-            A=self.R.positions,
-            B=atoms.positions[_i, :],
-        )  # A = rotate(B) + t
-        rot_inv, t_inv = rot.inv(), -t
+        _i[matched[sel]] = np.flatnonzero(sel)
+        pos_r = self.R.positions
+        pos_sys = atoms.positions[_i, :]
+        rot, _, rmsd = kabsch(A=pos_r, B=pos_sys)
+        centroid_r = np.mean(pos_r, axis=0)
+        centroid_sys = np.mean(pos_sys, axis=0)
+        return _i, rot, centroid_r, centroid_sys, float(rmsd)
 
-        # Old Usage: original atoms will be rotated.
-        # # 1. geom --> geom reactant
-        # geom = rot.apply(atoms.positions) + t
-        # # 2. geom reactant --> geom product
-        # geom[_i, :] += self.P.positions - self.R.positions
-        # # 3. geom product --> result
-        # geom = rot_inv.apply(geom) + t_inv
+    def apply_once(
+        self,
+        atoms: Atoms,
+        matched_indxs: list[int] | np.ndarray,
+        info: dict[str, Any] | None = None,
+    ) -> tuple[Atoms, float]:
+        """Apply the event once to the system."""
+        if info is None:
+            info = {}
+        _i, rot, _, _, rmsd = self._align_to_atoms(atoms, matched_indxs)
+        atoms.info = {}
+        rot_inv = rot.inv()
 
-        # New Usage: original atoms will not be rotated.
+        # Apply relative displacements in the system's frame without rotating
+        # the original atoms.
         n = min(len(self.R), len(self.P), len(_i))
-        pos_r = rot_inv.apply(self.R.positions) + t_inv
-        pos_p = rot_inv.apply(self.P.positions) + t_inv
-        pos_diff = pos_p[:n] - pos_r[:n]
+        pos_diff = rot_inv.apply(self.P.positions[:n] - self.R.positions[:n])
         geom = atoms.positions.copy()
         geom[_i[:n], :] += pos_diff
 
@@ -416,7 +426,7 @@ class EventBase(RTGP, MoveABC):
             positions=geom,
             cell=atoms.cell,
             pbc=atoms.pbc,
-            info=info,
+            info=info.copy(),
         ), rmsd
 
     @override
@@ -433,7 +443,7 @@ class EventBase(RTGP, MoveABC):
                 + "when `matched_indxs` is None."
             )
             matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
-        assert isinstance(matched_indxs, np.ndarray) and matched_indxs.ndim == 2
+        matched_indxs = np.asarray(matched_indxs, dtype=int)
 
         if not isinstance(atoms, Atoms):
             atoms = atoms.to_ase(
@@ -443,7 +453,6 @@ class EventBase(RTGP, MoveABC):
         assert isinstance(atoms, Atoms)
         info: dict = atoms.info.copy()
         info.pop("is_outer", None)
-        matched_indxs = np.asarray(matched_indxs, dtype=int)
 
         if matched_indxs.ndim == 1:
             return self.apply_once(
@@ -462,7 +471,7 @@ class EventBase(RTGP, MoveABC):
                 )
                 res_lst.append(res)
                 rmsd_lst.append(rmsd)
-            i = np.argmin(rmsd_lst)
+            i = int(np.argmin(rmsd_lst))
             return res_lst[i], rmsd_lst[i]
         else:
             raise ValueError(

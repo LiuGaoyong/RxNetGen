@@ -73,3 +73,27 @@ def test_actor_can_be_reopened_from_persistence(ray_cluster, config) -> None:
         assert basic.gas_sticking == {"O2": 0.5}
     finally:
         ray.kill(actor, no_restart=True)
+
+
+def test_actor_persists_bulk_candidates(ray_cluster, config) -> None:
+    actor = create_network_actor(config)
+    try:
+        assert actor_call(
+            actor, "filter_bulk_candidates", "Cu10-a", ["k1", "k2"]
+        ) == ["k1", "k2"]
+        actor_call(actor, "add_bulk", "Cu10-a@k1")
+        assert actor_call(
+            actor, "filter_bulk_candidates", "Cu10-a", ["k1", "k2"]
+        ) == ["k2"]
+        actor_call(actor, "persistence")
+    finally:
+        ray.kill(actor, no_restart=True)
+
+    config.restart = True
+    actor2 = create_network_actor(config)
+    try:
+        assert actor_call(
+            actor2, "filter_bulk_candidates", "Cu10-a", ["k1", "k2"]
+        ) == ["k2"]
+    finally:
+        ray.kill(actor2, no_restart=True)

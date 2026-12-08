@@ -6,6 +6,7 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
+from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.runner.common._helper import get_calculator
 from rxnetgen.runner.common import (
     RunnerABC,
@@ -252,7 +253,10 @@ class ExplorationBase(RunnerABC):
                     thetacutoff=thetacutoff,
                 )
                 if can_be_skip:
-                    self.network.recorder.cluster[cluster_key].found_skip()
+                    self.network.recorder.cluster.setdefault(
+                        cluster_key,
+                        OldNewRecorder4Confidence(),
+                    ).found_skip()
                     msg = "Skip to submit dimer task for "
                 else:
                     msg = "Submit dimer task for "
@@ -321,6 +325,7 @@ class ExplorationBase(RunnerABC):
         cluster: Cluster,
         *args,
         helper_adsorption_func: Callable = helper_adsorption,
+        for_system: str = "",
         **kwargs,
     ) -> list[Any]:
         """The second step for the on-the-fly KMC simulation."""
@@ -374,16 +379,21 @@ class ExplorationBase(RunnerABC):
         np.random.shuffle(lst)
         lst = np.append([0], lst)
         for irun in lst:
+            submit_kwargs: dict[str, Any] = dict(
+                config=self.config,
+                graph=cluster,
+                gas=gas,
+                initial_atoms=adsorption_helper.__call__(irun=irun).copy(),
+                graph_label=graph_label,
+                raise_when_fail=False,
+                deep_copy=True,
+            )
+            if for_system:
+                submit_kwargs["for_system"] = for_system
             futures.append(
                 self.executor.submit(
                     helper_adsorption_func,
-                    config=self.config,
-                    graph=cluster,
-                    gas=gas,
-                    initial_atoms=adsorption_helper.__call__(irun=irun).copy(),
-                    graph_label=graph_label,
-                    raise_when_fail=False,
-                    deep_copy=True,
+                    **submit_kwargs,
                 )
             )
         self.logger.info(
