@@ -15,7 +15,7 @@ from ase.io.extxyz import write_xyz as write_extxyz
 
 from rxnetgen.config import Config
 from rxnetgen.network import ReactionNetwork
-from rxnetgen.reaction import Adsorption, Desorption, Reaction
+from rxnetgen.reaction import Adsorption, Desorption, EventBase, Reaction
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.system.atoms import Structure
 from rxnetgen.utils import asetools
@@ -24,6 +24,26 @@ from graphatoms.utils.bytestool import atomic_write
 from graphatoms.utils.parser import hydra_parse
 
 from ._errors import CheckVibrationFailed, HelperException, OptimizationFailed
+
+_CALCULATOR_CACHE: dict[str, Calculator] = {}
+
+
+def get_calculator(config: Config) -> Calculator:
+    """Return this process's calculator for `config.calculator`.
+
+    Building a calculator can be expensive (e.g. loading a NequIP model), and
+    every helper builds one per call. All `asetools.call_*` functions call
+    `calc.reset()` before use (NEB deep-copies it), so reusing one instance
+    per process and per calculator config does not change results.
+    """
+    from omegaconf import OmegaConf
+
+    key = OmegaConf.to_yaml(config.calculator, resolve=True)  # type: ignore
+    calc = _CALCULATOR_CACHE.get(key)
+    if calc is None:
+        calc = hydra_parse(config.calculator, Calculator)  # type: ignore
+        _CALCULATOR_CACHE[key] = calc
+    return calc
 
 
 def __helper_vibration(
@@ -47,10 +67,7 @@ def __helper_vibration(
     else:
         result_atoms = result_atoms.copy()
     assert isinstance(result_atoms, Atoms)
-    calc: Calculator = hydra_parse(
-        config.calculator,  # type: ignore
-        Calculator,
-    )
+    calc: Calculator = get_calculator(config)
 
     if check_ts and check_minima:
         raise ValueError("check_ts and check_minima cannot be both True")
@@ -60,7 +77,10 @@ def __helper_vibration(
         fqmin = float(config.event.min_frequency)
     else:
         fqmin = 1.0
-    freq, modes = asetools.call_vib(result_atoms, calc, ignore_fqmin=fqmin)
+    try:
+        freq, modes = asetools.call_vib(result_atoms, calc, ignore_fqmin=fqmin)
+    except Exception as e:
+        raise RuntimeError(f"Failed to run vibration calculation: {e}")
     f: np.ndarray = result_atoms.get_forces(apply_constraint=True)
     result = result.update_energetics(
         energy=result_atoms.get_potential_energy(),
@@ -127,24 +147,31 @@ def helper_optimization(
     start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
-    calc: Calculator = hydra_parse(
-        config.calculator,  # type: ignore
-        Calculator,
-    )
+    calc: Calculator = get_calculator(config)
 
     # ---------------------------------------------
     #       call optimization
     # ---------------------------------------------
-    lst, coveraged = asetools.call_optimization(
-        atoms=graph.to_ase(
-            exclude_bond_attibutes=True,
-            exclude_energy=True,
-        ).copy(),
-        calc=calc,
-        method=str(config.optimizer.method).upper(),
-        max_steps=int(config.optimizer.steps),
-        fmax=float(config.optimizer.fmax),
-    )
+    try:
+        lst, coveraged = asetools.call_optimization(
+            atoms=graph.to_ase(
+                exclude_bond_attibutes=True,
+                exclude_energy=True,
+            ).copy(),
+            calc=calc,
+            method=str(config.optimizer.method).upper(),
+            max_steps=int(config.optimizer.steps),
+            fmax=float(config.optimizer.fmax),
+        )
+    except Exception as e:
+        msg = f"Failed to run optimization: {e}"
+        if raise_when_fail:
+            raise HelperException(msg)
+        return (
+            msg,
+            (graph_label, []),
+            perf_counter() - start,
+        )
     last_pos: np.ndarray = lst[-1].get_positions()
     if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
         e = ValueError("Optimization failed, positions contain inf/nan.")
@@ -301,10 +328,7 @@ def helper_dimer(
     start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
-    calc: Calculator = hydra_parse(
-        config.calculator,  # type: ignore
-        Calculator,
-    )
+    calc: Calculator = get_calculator(config)
 
     # -----------------------------------------
     #       call dimer for TS search
@@ -313,25 +337,36 @@ def helper_dimer(
     if len(graph.idx_fix) != 0:  # patch for the fixed bonds
         graph_dist = graph.get_hop_distance(graph.idx_fix)
         mask[graph_dist <= 1] = False
-    dimer_lst, coveraged = asetools.call_dimer(
-        atoms=graph.to_ase(
-            exclude_bond_attibutes=True,
-            exclude_energetics=True,
-        ).copy(),
-        calc=calc,
-        # logfile="-",
-        # trajectory="dimer.traj",
-        append_trajectory=False,
-        parse_mask_from_atoms=True,
-        max_steps=int(config.optimizer.steps * 1.5),
-        fmax=float(config.event.max_force) * 0.5,
-        # Eecause dimer use projected force as
-        # criterion, so we use smaller force
-        # threshold to ensure check TS good.
-        displacement=displacement,
-        mask=mask,
-        **kwargs,
-    )
+    try:
+        dimer_lst, coveraged = asetools.call_dimer(
+            atoms=graph.to_ase(
+                exclude_bond_attibutes=True,
+                exclude_energetics=True,
+            ).copy(),
+            calc=calc,
+            # logfile="-",
+            # trajectory="dimer.traj",
+            append_trajectory=False,
+            parse_mask_from_atoms=True,
+            max_steps=int(config.optimizer.steps * 1.5),
+            fmax=float(config.event.max_force) * 0.5,
+            # Eecause dimer use projected force as
+            # criterion, so we use smaller force
+            # threshold to ensure check TS good.
+            displacement=displacement,
+            mask=mask,
+            **kwargs,
+        )
+    except Exception as e:
+        if raise_when_fail:
+            raise e
+        else:
+            return (
+                str(e),
+                (graph_label, []),
+                perf_counter() - start,
+                result_type,
+            )
     last_pos: np.ndarray = dimer_lst[-1].get_positions()
     if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
         e = ValueError("Optimization failed, positions contain inf/nan.")
@@ -428,15 +463,18 @@ def helper_dimer(
         atoms = dimer_lst[-1].copy()
         atoms.info.pop("hashes", None)
         atoms.positions += sign * mode
-        opt_lst, coveraged = asetools.call_optimization(
-            atoms=atoms,
-            calc=calc,
-            method=str(config.optimizer.method).upper(),
-            max_steps=int(config.optimizer.steps),
-            fmax=float(config.optimizer.fmax),
-            # trajectory=f"opt_{sign}.traj",
-            # logfile="-",
-        )
+        try:
+            opt_lst, coveraged = asetools.call_optimization(
+                atoms=atoms,
+                calc=calc,
+                method=str(config.optimizer.method).upper(),
+                max_steps=int(config.optimizer.steps),
+                fmax=float(config.optimizer.fmax),
+                # trajectory=f"opt_{sign}.traj",
+                # logfile="-",
+            )
+        except Exception:
+            coveraged = False
         if coveraged:
             product_result = graph.update_geometry(
                 opt_lst[-1].positions,
@@ -681,6 +719,196 @@ def helper_dimer(
             )
 
 
+def helper_neb(
+    config: Config,
+    graph: Cluster,
+    intermediate_atoms: Atoms,
+    final_atoms: Atoms,
+    *,
+    graph_label: Any | None = None,
+    allow_fixed_bonds_change: bool = False,
+    nimages: int = 5,
+    raise_when_fail: bool = False,
+    deep_copy: bool = True,
+    **kwargs,
+) -> tuple[Reaction | str, tuple[Any, list[Atoms]], float, str]:
+    """NEB search for transition state of a bulk candidate path.
+
+    The candidate path comes from
+    `rxnetgen.utils.aseqhull.get_voronoi_candidates`: the initial state is
+    the input `graph`, while the `intermediate_atoms` and the `final_atoms`
+    are the two states of one Voronoi edge.  The band therefore goes
+    `graph -> intermediate -> final`, and the intermediate state is used as
+    the (unrelaxed) waypoint of the band.
+
+    Parameters:
+        config: The configuration object.
+        graph: The graph which the candidate path belongs to
+            (i.e. the initial state of the path).
+        intermediate_atoms: The intermediate state of the band.
+        final_atoms: The final state of the band.
+        graph_label: The label of the graph.
+        allow_fixed_bonds_change: Whether to
+            allow the fixed bonds change after NEB.
+        nimages: The number of images of the NEB band (must be >= 3).
+        raise_when_fail: Whether to raise exception when failed.
+        deep_copy: Whether to deep copy the optimized graph.
+
+    Raises:
+        OptimizationFailed: If the NEB failed.
+        CheckVibrationFailed: If the check of vibration failed.
+        HelperException: If the reactant/product is invalid.
+
+    Returns:
+        the reaction object,
+        tuple of (graph_id and NEB trajectory),
+        the time cost in seconds,
+        and the result type.
+    """
+    result_type: str = "neb"
+    start = perf_counter()
+    if graph_label is None:
+        graph_label = graph.get_key_for_metadata()
+    calc: Calculator = get_calculator(config)
+    # the initial state is the input graph itself
+    initial_atoms: Atoms = graph.to_ase(
+        exclude_bond_attibutes=True,
+        exclude_energetics=True,
+    ).copy()
+
+    def fail(e: Exception) -> tuple[str, tuple[Any, list[Atoms]], float, str]:
+        if raise_when_fail:
+            raise e
+        return (
+            str(e),
+            (graph_label, neb_lst),
+            perf_counter() - start,
+            result_type,
+        )
+
+    # -----------------------------------------
+    #       call NEB for TS search
+    # -----------------------------------------
+    neb_lst: list[Atoms] = []
+    try:
+        neb_lst, coveraged = asetools.call_neb(
+            atoms=initial_atoms,
+            calc=calc,
+            final_atoms=final_atoms.copy(),
+            intermediate_atoms=intermediate_atoms.copy(),
+            nimages=int(nimages),
+            max_steps=int(config.optimizer.steps),
+            fmax=float(config.event.max_force),
+            **kwargs,
+        )
+    except Exception as e:
+        return fail(e)
+
+    # one band (i.e. `nimages` atoms objects) is recorded per NEB step,
+    # so the last `nimages` records are the converged band.
+    band: list[Atoms] = neb_lst[-int(nimages) :]
+    if len(band) != int(nimages):
+        e = HelperException(msg="the NEB band is incomplete", label=graph_label)
+        return fail(e)
+    last_pos: np.ndarray = band[-1].get_positions()
+    if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
+        return fail(ValueError("NEB failed, positions contain inf/nan."))
+    if not coveraged:
+        e = OptimizationFailed(
+            type="neb",
+            max_steps=max(int(config.optimizer.steps), len(neb_lst)),
+            label=graph_label,
+        )
+        return fail(e)
+
+    # -----------------------------------------
+    #    get the reactant, transition state & product
+    # -----------------------------------------
+    # the highest-energy interior image is taken as the transition state
+    energies: np.ndarray = np.asarray([i.get_potential_energy() for i in band])
+    idx_ts: int = int(np.argmax(energies[1:-1])) + 1
+    try:
+        # the initial state of the band is the input graph, so the (already
+        # checked) graph is used as the reactant for free.
+        reactant: Cluster = graph
+        ts = graph.update_geometry(
+            new_positions=band[idx_ts].positions,
+            parse_bonds=config.bonds,  # type: ignore
+            deep=deep_copy,
+        )
+        product = graph.update_geometry(
+            new_positions=band[-1].positions,
+            parse_bonds=config.bonds,  # type: ignore
+            deep=deep_copy,
+        )
+    except Exception as e:
+        return fail(e)
+
+    # -----------------------------------------
+    #    check the reactant/product & fixed bonds
+    # -----------------------------------------
+    if reactant.hash == product.hash:
+        key_r = reactant.get_key_for_metadata(use_positions_uuid=True)
+        key_p = product.get_key_for_metadata(use_positions_uuid=True)
+        if key_r == key_p:
+            e = HelperException(
+                msg="product uuid is same as reactant",
+                label=graph_label,
+            )
+            return fail(e)
+    if not allow_fixed_bonds_change:
+        break_bonds, make_bonds = graph.bond_difference(product)
+        diff_bonds = np.asarray(break_bonds + make_bonds)
+        if np.any(np.isin(diff_bonds, graph.idx_fix)):
+            kp = product.get_key_for_metadata()
+            e = HelperException(
+                msg="fixed bonds modified for product",
+                label=f"{graph_label}, P={kp}",
+            )
+            return fail(e)
+
+    # -----------------------------------------
+    #       analyze frequencies & check
+    # -----------------------------------------
+    try:
+        ts, _ = __helper_vibration(
+            result_atoms=band[idx_ts].copy(),
+            result_label=graph_label,
+            deep_copy=deep_copy,
+            check_minima=False,
+            check_ts=True,
+            config=config,
+            start=start,
+            result=ts,
+        )
+    except Exception as e:
+        return fail(e)
+    try:
+        product, _ = __helper_vibration(
+            result_atoms=band[-1].copy(),
+            result_label=graph_label,
+            result=product,
+            deep_copy=deep_copy,
+            check_minima=True,
+            check_ts=False,
+            config=config,
+            start=start,
+        )
+    except Exception as e:
+        return fail(e)
+
+    try:
+        rxn = Reaction(R=reactant, P=product, T=ts)
+    except Exception as e:
+        return fail(e)
+    return (
+        rxn,
+        (graph_label, neb_lst),
+        perf_counter() - start,
+        result_type,
+    )
+
+
 def helper_adsorption(
     gas: Gas,
     config: Config,
@@ -785,6 +1013,145 @@ def helper_adsorption(
     return rxn, (graph_label, lst), cost_time, "adsorption"
 
 
+def _geometry_settings(config: Config) -> tuple[float, bool, int]:
+    geometry = config.geometry
+    return (
+        float(geometry.tolerance),
+        bool(geometry.allow_reflection),
+        int(geometry.max_branches),
+    )
+
+
+def _tolerance_for_cluster(
+    config: Config,
+    network: ReactionNetwork,
+    cluster_key: str,
+) -> float:
+    tolerance, _, _ = _geometry_settings(config)
+    if tolerance <= 0:
+        return 0.0
+    return min(
+        tolerance,
+        network.equivalence.get_delta(cluster_key, default=tolerance),
+    )
+
+
+def record_reconstruction(
+    config: Config,
+    network: ReactionNetwork,
+    for_cluster: str,
+    rmsd: float,
+    n_atoms: int,
+) -> tuple[bool, float, float]:
+    """Record an L3a reconstruction check and optionally halve delta.
+
+    Returns:
+        ``(success, delta, limit)``.  When tolerance is disabled or the
+        check is turned off, returns ``(True, 0.0, inf)``.
+    """
+    geometry = config.geometry
+    if not bool(geometry.reconstruction_check):
+        return True, 0.0, float("inf")
+    tolerance = float(geometry.tolerance)
+    if tolerance <= 0:
+        return True, 0.0, float("inf")
+    delta = min(
+        tolerance,
+        network.equivalence.get_delta(for_cluster, default=tolerance),
+    )
+    limit = delta / float(np.sqrt(max(int(n_atoms), 1)))
+    if rmsd > limit:
+        network.equivalence.record_failure(for_cluster, default=tolerance)
+        if bool(geometry.delta_halving):
+            network.equivalence.halve(for_cluster, default=tolerance)
+        network.persistence_equivalence()
+        return False, delta, limit
+    network.equivalence.record_attempt(for_cluster, default=tolerance)
+    network.persistence_equivalence()
+    return True, delta, limit
+
+
+def compute_match(
+    config: Config,
+    system: System,
+    rxn_is_forward: bool,
+    rxn_key: str,
+    pattern: SysGraph,
+    tolerance: float = 0.0,
+) -> tuple[str, bool, np.ndarray | None]:
+    """Match a system against a pre-read reaction pattern.
+
+    `tolerance` is the per-cluster ITLEE delta (0 disables tolerant
+    matching); callers resolve it so that local and Ray paths agree.
+    """
+    _, allow_reflection, max_branches = _geometry_settings(config)
+    result = system.get_match_mode(  # type: ignore
+        pattern=pattern,
+        algorithm="lad",
+        return_match_target=True,
+        only_number_color=False,
+        only_count=False,
+        tolerance=tolerance if tolerance > 0 else None,
+        other_tolerance=tolerance if tolerance > 0 else None,
+        allow_reflection=allow_reflection,
+        max_branches=max_branches,
+    )
+    assert not isinstance(result, int)
+    return rxn_key, rxn_is_forward, result
+
+
+def compute_apply(
+    config: Config,
+    system: System | Atoms,
+    rxn_key: str,
+    forward: bool,
+    match_mode: np.ndarray | None,
+    rxn: EventBase,
+    raise_when_fail: bool = True,
+    tolerance: float = 0.0,
+) -> tuple[str, bool, Atoms | str, float]:
+    """Apply a pre-read reaction to a system.
+
+    When `match_mode` is None and `tolerance > 0`, a tolerant graph match
+    is performed first; see `compute_match` for `tolerance`.
+    """
+    if not forward:
+        rxn = rxn.reversed
+    try:
+        if match_mode is None:
+            if tolerance > 0:
+                assert isinstance(system, System)
+                _, allow_reflection, max_branches = _geometry_settings(config)
+                match_mode = system.get_match_mode(  # type: ignore
+                    pattern=rxn.R,
+                    algorithm="lad",
+                    return_match_target=True,
+                    only_number_color=False,
+                    only_count=False,
+                    tolerance=tolerance,
+                    other_tolerance=tolerance,
+                    allow_reflection=allow_reflection,
+                    max_branches=max_branches,
+                )
+                if match_mode is None:
+                    return (
+                        rxn_key,
+                        forward,
+                        "no tolerant graph match",
+                        np.inf,
+                    )
+            else:
+                atoms, rmsd = rxn.apply(system)
+                return rxn_key, forward, atoms, rmsd
+        atoms, rmsd = rxn.apply(system, matched_indxs=match_mode)
+        return rxn_key, forward, atoms, rmsd
+    except Exception as e:
+        if raise_when_fail:
+            raise e
+        else:
+            return rxn_key, forward, str(e), np.inf
+
+
 def helper_match(
     config: Config,
     system: System,
@@ -803,45 +1170,41 @@ def helper_match(
         config=config, restart=True, remote_mode=True
     )
     info = network.read_event_info(rxn_key)
-    if rxn_is_forward:
-        result = system.get_match_mode(  # type: ignore
-            pattern=network.read_sysgraph(info.key_r, "minima", True),
-            algorithm="lad",
-            return_match_target=True,
-            only_number_color=False,
-            only_count=False,
-        )
-    else:
-        result = system.get_match_mode(  # type: ignore
-            pattern=network.read_sysgraph(info.key_p, "minima", True),
-            algorithm="lad",
-            return_match_target=True,
-            only_number_color=False,
-            only_count=False,
-        )
-    assert not isinstance(result, int)
-    return rxn_key, rxn_is_forward, result
+    pattern = network.read_sysgraph(
+        info.key_r if rxn_is_forward else info.key_p,
+        "minima",
+        True,
+    )
+    return compute_match(
+        config,
+        system,
+        rxn_is_forward,
+        rxn_key,
+        pattern,
+        tolerance=_tolerance_for_cluster(config, network, info.for_cluster),
+    )
 
 
 def helper_apply(
     rxn_key: str,
     config: Config,
     system: System | Atoms,
-    match_mode: np.ndarray,
+    match_mode: np.ndarray | None,
     raise_when_fail: bool = True,
     forward: bool = True,
 ) -> tuple[str, bool, Atoms | str, float]:
     network = ReactionNetwork.from_config(
         config=config, restart=True, remote_mode=True
     )
+    info = network.read_event_info(rxn_key)
     _, rxn = network.read_event(rxn_key)
-    if not forward:
-        rxn = rxn.reversed
-    try:
-        atoms, rmsd = rxn.apply(system, matched_indxs=match_mode)
-        return rxn_key, forward, atoms, rmsd
-    except Exception as e:
-        if raise_when_fail:
-            raise e
-        else:
-            return rxn_key, forward, str(e), np.inf
+    return compute_apply(
+        config=config,
+        system=system,
+        rxn_key=rxn_key,
+        forward=forward,
+        match_mode=match_mode,
+        rxn=rxn,
+        raise_when_fail=raise_when_fail,
+        tolerance=_tolerance_for_cluster(config, network, info.for_cluster),
+    )

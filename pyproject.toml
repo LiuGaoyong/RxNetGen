@@ -16,7 +16,7 @@ version = "0.0.1"
 readme = "README.md"
 description = "The Reaction Network for KMC Simulation."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
-license-files = ["src/LICENSE"]
+license-files = ["LICENSE"]
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 keywords = [
@@ -33,26 +33,32 @@ classifiers = [
 ]
 dependencies = [
     "ase>=3.0",
-    "arrayff>=0.0",
     "graphatoms>=3.0",
     "hydra-core",
     "loguru",
+    "numpy",
     "omegaconf",
-    "ray[default]>=2.52",
-    "sqlalchemy",
-    "sqlmodel",
+    "pandas",
+    "pydantic",
+    "scipy",
     "typer",
-    "typing-extensions",
 ]
+
+[project.optional-dependencies]
+ray = ["ray[default]>=2.52"]
+nequip = ["nequip"]
+
 [dependency-groups]
 dev = [
+    "rxnetgen[ray]",
     "ruff>=0.11",
     "pytest>=8.3",
     "pytest-xdist",
+]
+notebook = [
     "jupyterlab",
     "chemiscope",
     "nglview",
-    "grpcio",
 ]
 
 # uv config
@@ -83,7 +89,7 @@ filterwarnings = [
 
 ]
 addopts = "--maxfail=1 -rf" # exit after 1 failures, report fail info
-testpaths = ["src/tests"]
+testpaths = ["tests/unit"]
 
 # ruff config
 [tool.ruff]
@@ -111,7 +117,8 @@ rxnetgen = { path = ".", editable = true }
 
 [tool.pixi.environments]
 default = { solve-group = "default" }
-dev = { features = ["dev"], solve-group = "default" }
+dev = { features = ["ray", "dev"], solve-group = "default" }
+notebook = { features = ["ray", "dev", "notebook"], solve-group = "default" }
 
 [tool.pixi.tasks]
 test = "pytest -s -vv"
@@ -119,20 +126,26 @@ test = "pytest -s -vv"
 [tool.pixi.dependencies]
 python = ">=3.12"
 ase = ">=3.0"
-arrayff = ">=0.0"
 graphatoms = ">=3.0"
 hydra-core = ">=1.3.0"
 loguru = ">=0.7.3"
+numpy = "*"
 omegaconf = ">=2.3.1"
-ray-default = ">=2.52"
-sqlalchemy = ">=1"
-sqlmodel = ">=0"
+pandas = "*"
+pydantic = "*"
+scipy = "*"
 typer = ">=0.20"
-typing-extensions = ">=4.12"
-ruff = ">=0.11"
+
+[tool.pixi.feature.ray.dependencies]
+ray-default = ">=2.52"
+
+# pixi also maps `[dependency-groups].dev` onto this feature; keep ruff on
+# the PyPI side only to avoid a duplicate conda + wheel install.
+[tool.pixi.feature.dev.dependencies]
 pytest = ">=8.3"
 pytest-xdist = ">=3.8.0"
+
+[tool.pixi.feature.notebook.dependencies]
 jupyterlab = ">=4.5.8"
 chemiscope = ">=0.1.0"
 nglview = ">=0.14.0"
-grpcio = ">=1.52.0"

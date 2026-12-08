@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 ###############################################################################
 # NOTE: `from __future__ import annotations` above is required, *not* optional.
-# `ray` is an optional dependency (it is only a dev dependency in
-# pyproject.toml), so when it is absent this module sets `ray = None`.  Without
+# `ray` is an optional dependency (the `rxnetgen[ray]` extra), so when it
+# is absent this module sets `ray = None`.  Without
 # postponed evaluation the `-> ray.ObjectRef` annotations below would be
 # evaluated eagerly at class-definition time and raise
 # `AttributeError: 'NoneType' object has no attribute 'ObjectRef'`, which makes
@@ -46,7 +46,8 @@ class RayExecutor(ParallelExecutorABC):
         self._remote_fn_cache: dict[int, tuple[weakref.ref, Any]] = {}
         if not _RAY_AVAILABLE:
             raise ImportError(
-                "ray is not installed. Install it with: pip install ray"
+                "ray is not installed. Install it with: "
+                "pip install 'rxnetgen[ray]'"
             )
         if not ray.is_initialized():  # type: ignore
             ray.init(  # type: ignore

@@ -245,6 +245,13 @@ class RTGP(OurFrozenModel):
         nmin = min(len(self.R), len(self.P))
         gas_moved = list(range(nmin, nmax))
         moved = np.setdiff1d(moved, gas_moved)
+        if len(moved) == 0:
+            # Without a moved atom there is no centre for the environment;
+            # fail explicitly instead of on an empty `min` below.
+            raise ValueError(
+                "Cannot simplify the event: no non-gas atom changes its "
+                "bonding between R and P."
+            )
 
         # get the neighbors of the moved atoms by graph theory
         sub1_r = self.R._get_neighbor_igraph(moved, hop=env_hop)
@@ -368,9 +375,20 @@ class EventBase(RTGP, MoveABC):
         assert isinstance(atoms, Atoms)
         atoms.info = {}
 
-        _i = np.vectorize(lambda x: np.argwhere(matched_indxs == x).item())(
-            np.arange(len(self.R))
-        )
+        # matched_indxs[j] is the R index of system atom j (-1 = unmatched).
+        # Find the system atom of each R index in one pass instead of an
+        # O(n) search per R atom; each R index must appear exactly once.
+        n_r = len(self.R)
+        sel = (matched_indxs >= 0) & (matched_indxs < n_r)
+        if (
+            np.count_nonzero(sel) != n_r
+            or len(np.unique(matched_indxs[sel])) != n_r
+        ):
+            raise ValueError(
+                "Each reactant atom must be matched to exactly one atom."
+            )
+        _i = np.empty(n_r, dtype=int)
+        _i[matched_indxs[sel]] = np.flatnonzero(sel)
         rot, t, rmsd = kabsch(
             A=self.R.positions,
             B=atoms.positions[_i, :],

@@ -49,8 +49,14 @@ class Scheduler(BaseModel):
         with np.load(filename) as npz:
             dct: Mapping[str, NDArray] = npz
             for k, v in dct.items():
-                k2, k1 = k.rsplit("_", 1)
-                data[k1][k2] = v
+                # Split on the known suffix: `rsplit("_", 1)` would turn
+                # "<key>_is_fixed" into ("<key>_is", "fixed").
+                for field in ("is_fixed", "dR"):
+                    if k.endswith(f"_{field}"):
+                        data[field][k.removesuffix(f"_{field}")] = v
+                        break
+                else:
+                    raise KeyError(f"Unknown scheduler entry: {k}")
         return cls(**data)
 
     def can_be_skip(

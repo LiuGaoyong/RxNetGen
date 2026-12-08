@@ -5,7 +5,7 @@ from typing import Any, Self, Union, get_args, get_origin, override
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, NonNegativeFloat, model_validator
+from pydantic import BaseModel, NonNegativeFloat, PrivateAttr, model_validator
 
 from graphatoms.dataclasses import OurBaseModel
 from rxnetgen.config import Config, EventConfig
@@ -89,6 +89,7 @@ class _MetaDataTable(BaseModel):
     for_system: list[str] = []
     count: list[int] = []
     dE: list[float] = []
+    _key_index: dict[str, int] | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -107,6 +108,38 @@ class _MetaDataTable(BaseModel):
     def __len__(self) -> int:
         self._check_length_same()
         return len(self.key_rxn)
+
+    def index_of(self, key: str) -> int:
+        """Return the row of `key` (raises ValueError like `list.index`).
+
+        Rows are only ever appended, so a cached key -> row dict is rebuilt
+        only when its size no longer matches `key_rxn`.
+        """
+        idx = self.__key_index()
+        if key not in idx:
+            raise ValueError(f"{key!r} is not in the metadata table")
+        return idx[key]
+
+    def contains(self, key: str) -> bool:
+        """Return whether `key` is a row of the table."""
+        return key in self.__key_index()
+
+    def __key_index(self) -> dict[str, int]:
+        cache = self._key_index
+        keys = self.key_rxn
+        if (
+            cache is None
+            or len(cache) != len(keys)
+            or (len(keys) > 0 and cache.get(keys[-1]) != len(keys) - 1)
+        ):
+            # First occurrence wins, matching `list.index`.
+            cache = {}
+            for i, k in enumerate(self.key_rxn):
+                cache.setdefault(k, i)
+            # Duplicate keys would make the size check unreliable; then
+            # keep rebuilding instead of caching a stale view.
+            self._key_index = cache if len(cache) == len(self.key_rxn) else None
+        return cache
 
     def _check_length_same(self) -> None:
         msg = "The length of each field must be the same."
@@ -152,7 +185,7 @@ class _MetaDataTable(BaseModel):
             idxs = list(range(len(other)))
         for i in idxs:
             k = other.key_rxn[i]
-            if k not in self.key_rxn:
+            if not self.contains(k):
                 self.key_rxn.append(k)
                 self.key_r.append(other.key_r[i])
                 self.key_g.append(other.key_g[i])
@@ -167,7 +200,7 @@ class _MetaDataTable(BaseModel):
                 self.count.append(other.count[i])
                 self.dE.append(other.dE[i])
             else:
-                idx = self.key_rxn.index(k)
+                idx = self.index_of(k)
                 self.count[idx] += other.count[i]
                 len(self.key_r[idx])
                 print(
@@ -263,7 +296,7 @@ class MetaData(BaseModel):
         lst: list[tuple[str, bool, int, float]] = []
         names = ["rxn_key", "is_forward", "nmatched", "rate"]
         for (rxn_key, is_forward), single_match_res in matching_dct.items():
-            i: int = self.table.key_rxn.index(rxn_key)
+            i: int = self.table.index_of(rxn_key)
             # Eliminate the overestimation caused by permutation symmetry.
             nmatched = matchmode2nmatch(single_match_res)
             if is_forward:
@@ -303,7 +336,7 @@ class MetaData(BaseModel):
         """
         if isinstance(value, EventBase):
             value = value.hash
-        index = self.table.key_rxn.index(value)
+        index = self.table.index_of(value)
         self.table.count[index] += 1
 
     def read(self, value: str | int) -> EventInfo:
@@ -319,7 +352,7 @@ class MetaData(BaseModel):
             )
             index = int(value)
         elif isinstance(value, str):
-            index = self.table.key_rxn.index(value)
+            index = self.table.index_of(value)
         else:
             raise ValueError(f"Unknown event type: {type(value)}")
         return EventInfo(
@@ -344,9 +377,9 @@ class MetaData(BaseModel):
             bool: True if the event is in the Table, False otherwise.
         """
         if isinstance(event, str):
-            return event in self.table.key_rxn
+            return self.table.contains(event)
         elif isinstance(event, EventBase):
-            return event.hash in self.table.key_rxn
+            return self.table.contains(event.hash)
         else:
             raise ValueError(f"Unknown event type: {type(event)}")
 

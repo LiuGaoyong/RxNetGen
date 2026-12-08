@@ -24,6 +24,7 @@ from omegaconf import DictConfig, OmegaConf
 from rxnetgen.config import Config
 from rxnetgen.config.atoms import AseReadAtomsConfig
 from rxnetgen.network import ReactionNetwork
+from rxnetgen.network._equivalence import EquivalenceRegistry
 from rxnetgen.parallel import get_executor
 from graphatoms.system import Cluster, Gas, System
 from graphatoms.utils.bytestool import atomic_write_text
@@ -34,6 +35,218 @@ from ._helper import helper_optimization
 _kB_in_JperK = _boltzmann_constant * _electron_charge
 LOGURU_FORMAT = os.environ["LOGURU_FORMAT"]
 LOGURU_FORMAT_LENGTH = 37
+
+
+def _unique_clusters_by_itlee(
+    values: list[Cluster],
+    keys: list[tuple[bool, int, str]],
+    candidates: np.ndarray,
+    tolerance: float,
+    equivalence: EquivalenceRegistry,
+    *,
+    allow_reflection: bool = False,
+    use_hash_bucket: bool = False,
+    max_branches: int = 200_000,
+    max_compare_per_bucket: int = 1000,
+) -> np.ndarray:
+    """Merge local environments that are ITLEE-equivalent.
+
+    Exact graph hashes are still used as a fast first pass by the caller.
+    This second pass deliberately bypasses the hash veto: the WL hash used
+    by GraphAtoms is not a canonical form, and using it as a veto would
+    turn thermal/coordination fluctuations into false-new environments.
+    """
+    representatives: list[int] = []
+    buckets: dict[tuple[bool, int, int, tuple], list[int]] = {}
+    fields = ("numbers", "is_core", "is_fix", "is_adsorbate")
+    for raw_idx in candidates:
+        idx = int(raw_idx)
+        cluster = values[idx]
+        surface, ncore, cluster_key = keys[idx]
+        bucket = (
+            surface,
+            ncore,
+            cluster.natoms,
+            tuple(np.sort(cluster.numbers).tolist()),
+        )
+        members = buckets.setdefault(bucket, [])
+        merged = False
+        for rep_idx in members[:max_compare_per_bucket]:
+            rep = values[rep_idx]
+            rep_key = keys[rep_idx][2]
+            delta = min(
+                equivalence.get_delta(cluster_key, default=tolerance),
+                equivalence.get_delta(rep_key, default=tolerance),
+            )
+            if cluster.is_equivalent(
+                rep,
+                method="itlee",
+                tolerance=delta,
+                use_hash_bucket=use_hash_bucket,
+                fields=fields,
+                allow_reflection=allow_reflection,
+                max_branches=max_branches,
+            ):
+                merged = True
+                break
+        if merged:
+            continue
+        if cluster_key not in equivalence.clusters:
+            equivalence.set_delta(cluster_key, tolerance)
+        if len(members) < max_compare_per_bucket:
+            members.append(idx)
+        representatives.append(idx)
+    return np.asarray(representatives, dtype=int)
+
+
+def create_logger(config: Config, path: Path) -> Logger:
+    """Create the runner logger for the given output directory."""
+    loglevel = str(config.loglevel).upper()
+    logger = Logger(
+        core=Core(),
+        exception=None,
+        depth=0,
+        record=False,
+        lazy=False,
+        colors=False,
+        raw=False,
+        capture=True,
+        patchers=[],
+        extra={},
+    )
+    logger.add(sys.stderr, level=loglevel, format=LOGURU_FORMAT)
+    outlogfile = config.logfile
+    assert outlogfile is not None
+    logname = Path(str(outlogfile)).name
+    if logname != "-":
+        logger.add(
+            path.joinpath(logname),
+            level=loglevel,
+            format=LOGURU_FORMAT,
+        )
+    return logger
+
+
+def parse_system(
+    config: Config,
+    inp: Atoms | None,
+    logger: Logger,
+) -> System:
+    """Parse a system from the configuration or from an ``Atoms`` object."""
+    if inp is None:
+        try:
+            result: System = hydra_parse(config.system, System)
+        except Exception:
+            atoms = hydra_parse(config.system, Atoms)
+            result = System.from_ase(
+                atoms=atoms,
+                parse_bonds=config.bonds,  # type: ignore
+                parse_atoms_is_outer_or_not=True,
+            )
+        if config.system.get("attach_is_adsorbate", True):
+            result = result.model_copy(
+                update=dict(
+                    is_adsorbate=np.zeros_like(result.is_outer, dtype=bool)
+                ),
+                deep=False,
+            )
+    elif isinstance(inp, Atoms):
+        result = System.from_ase(
+            atoms=inp,
+            parse_bonds=config.bonds,  # type: ignore
+            parse_atoms_is_outer_or_not=True,
+        )
+    else:
+        msg = f"Unknown type of input: {type(inp)}"
+        logger.error(msg)
+        raise ValueError(msg)
+
+    assert isinstance(result, System)
+    assert result.pair is not None
+    assert result.is_outer is not None
+    logger.info(f"Read the system: {result}")
+    return result
+
+
+def find_clusters(
+    config: Config,
+    system: System,
+    gas_lst: list[Gas],
+    logger: Logger | None = None,
+    equivalence: EquivalenceRegistry | None = None,
+) -> tuple[dict[tuple[bool, int, str], Cluster], float]:
+    """Enumerate the unique clusters of a system for exploration.
+
+    Exact graph hashes are deduplicated first. When
+    `config.geometry.tolerance > 0` and `equivalence` is given, an ITLEE
+    pass then merges geometrically equivalent local environments.
+    """
+    oesc = bool(config.exploration.surface_only_explore_single_core)
+    if oesc and len(gas_lst) == 0:
+        max_ncore = 1
+    else:
+        max_ncore = int(config.exploration.max_ncore_for_surface)
+
+    values: list[Cluster] = []
+    keys: list[tuple[bool, int, str]] = []
+    for core in system.get_site_core(max_ncore=max_ncore):  # type: ignore
+        idx_core = np.unique(np.where(core)).astype(int)  # type: ignore
+        values.append(
+            Cluster.from_select(
+                system,
+                idx_core,
+                env_threshold=config.site.env_threshold,
+                max_moved_threshold=config.site.max_moved_threshold,
+                method=config.site.method,
+            )
+        )
+        keys.append((True, len(idx_core), values[-1].hash))
+    if bool(config.exploration.allow_explore_bulk):
+        if system.is_outer is None:
+            msg = "System.is_outer is None."
+            raise ValueError(msg)
+        if system.is_fix is None:
+            is_moved = np.ones_like(system.is_outer, dtype=bool)
+        else:
+            is_moved = np.logical_not(system.is_fix)
+        is_inner = np.logical_not(system.is_outer)
+        mask = np.logical_and(is_inner, is_moved)
+        for idx in np.unique(np.where(mask)).astype(int):
+            values.append(
+                Cluster.from_select(
+                    system,
+                    np.array([idx]),
+                    env_threshold=config.site.env_threshold,
+                    max_moved_threshold=config.site.max_moved_threshold,
+                    method=config.site.method,
+                )
+            )
+            keys.append((False, 1, values[-1].hash))
+
+    _, idxs = np.unique([i.hash for i in values], return_index=True)
+    n_exact = len(idxs)
+    geometry = config.geometry
+    tolerance = float(geometry.tolerance)
+    if tolerance > 0 and equivalence is not None:
+        idxs = _unique_clusters_by_itlee(
+            values=values,
+            keys=keys,
+            candidates=idxs,
+            tolerance=tolerance,
+            equivalence=equivalence,
+            allow_reflection=bool(geometry.allow_reflection),
+            use_hash_bucket=bool(geometry.use_hash_bucket),
+            max_branches=int(geometry.max_branches),
+        )
+    if logger is not None:
+        logger.info(
+            f"Find {len(values)} cluster for system="
+            f"{system.hash}. And {n_exact} exact-unique, "
+            f"{len(idxs)} ITLEE-unique cluster."
+        )
+    result = {keys[int(id)]: values[int(id)] for id in idxs}
+    energy = np.nan if system.energy is None else system.energy
+    return result, energy
 
 
 class RunnerABC:
@@ -62,23 +275,7 @@ class RunnerABC:
         outlogfile = str(outlogfile)
 
         # Logger Setting
-        self.logger = log = Logger(
-            core=Core(),
-            exception=None,
-            depth=0,
-            record=False,
-            lazy=False,
-            colors=False,
-            raw=False,
-            capture=True,
-            patchers=[],
-            extra={},
-        )
-        log.add(sys.stderr, level=loglevel, format=LOGURU_FORMAT)
-        logname = Path(outlogfile).name
-        if logname != "-":
-            logfile = self.path.joinpath(logname)
-            log.add(logfile, level=loglevel, format=LOGURU_FORMAT)
+        self.logger = log = create_logger(config, self.path)
 
         # logging directory configuration
         if hydracfg is not None:
@@ -112,12 +309,10 @@ class RunnerABC:
             "serial",
             "multiprocessing",
             "ray",
-            "dask",
-            "executorlib",
         ]:
             msg = (
                 f"Invalid parallel mode: {parallel}. Please choose one from "
-                "'serial', 'multiprocessing', 'ray', 'dask', 'executorlib'."
+                "'serial', 'multiprocessing', 'ray'."
             )
             self.logger.error(self._reformat_message(msg))
             raise ValueError(msg)
@@ -180,7 +375,10 @@ class RunnerABC:
                 p = self.config.initial_gas_pressure.get(gas_name, 0.0)
                 V, kBT = self.__gas_box_volume, self.__kBT_in_J
                 self.gas_number_dct[gas_k] = p * V / kBT
-                new_gas_sticking_dct[gas.smiles] = float(s)
+                # Same None -> 1.0 default as the Gas construction above.
+                new_gas_sticking_dct[gas.smiles] = (
+                    float(s) if s is not None else 1.0
+                )
             else:
                 msg = f"Failed to optimize gas({gas_name})."
                 self.logger.error(self._reformat_message(msg))
@@ -279,43 +477,7 @@ class RunnerABC:
         Returns:
             System: the system object for exploration.
         """
-        if inp is None:
-            # parse system for first step
-            try:
-                result: System = hydra_parse(self.config.system, System)
-            except Exception:
-                atoms = hydra_parse(self.config.system, Atoms)
-                result: System = System.from_ase(
-                    atoms=atoms,
-                    parse_bonds=self.config.bonds,  # type: ignore
-                    parse_atoms_is_outer_or_not=True,
-                )
-            if self.config.system.get("attach_is_adsorbate", True):
-                result = result.model_copy(
-                    update=dict(
-                        is_adsorbate=np.zeros_like(
-                            result.is_outer,
-                            dtype=bool,
-                        )
-                    ),
-                    deep=False,
-                )
-        elif isinstance(inp, Atoms):
-            result: System = System.from_ase(
-                atoms=inp,
-                parse_bonds=self.config.bonds,  # type: ignore
-                parse_atoms_is_outer_or_not=True,
-            )
-        else:
-            msg = f"Unknown type of input: {type(inp)}"
-            self.logger.error(self._reformat_message(msg))
-            raise ValueError(msg)
-
-        assert isinstance(result, System)
-        assert result.pair is not None
-        assert result.is_outer is not None
-        self.logger.info(self._reformat_message(f"Read the system: {result}"))
-        return result
+        return parse_system(self.config, inp, self.logger)
 
     def analysis(
         self,
@@ -370,57 +532,11 @@ class RunnerABC:
                     self.logger.info(self._reformat_message(msg))
                     self.network.write_sysgraph(system, "system")
 
-        oesc = bool(self.config.exploration.surface_only_explore_single_core)
-        if oesc and len(self.gas_lst) == 0:
-            max_ncore = 1
-        else:
-            max_ncore = int(self.config.exploration.max_ncore_for_surface)
-
-        values: list[Cluster] = []
-        keys: list[tuple[bool, int, str]] = []
-        for core in system.get_site_core(max_ncore=max_ncore):  # type: ignore
-            idx_core = np.unique(np.where(core)).astype(int)  # type: ignore
-            values.append(
-                Cluster.from_select(
-                    system,
-                    idx_core,
-                    env_threshold=self.config.site.env_threshold,
-                    max_moved_threshold=self.config.site.max_moved_threshold,
-                    method=self.config.site.method,
-                )
-            )
-            keys.append((True, len(idx_core), values[-1].hash))
-        if bool(self.config.exploration.allow_explore_bulk):
-            if system.is_outer is None:
-                msg = "System.is_outer is None."
-                self.logger.error(self._reformat_message(msg))
-                raise ValueError(msg)
-            if system.is_fix is None:
-                is_moved = np.ones_like(system.is_outer, dtype=bool)
-            else:
-                is_moved = np.logical_not(system.is_fix)
-            is_inner = np.logical_not(system.is_outer)
-            mask = np.logical_and(is_inner, is_moved)
-            for idx in np.unique(np.where(mask)).astype(int):
-                values.append(
-                    Cluster.from_select(
-                        system,
-                        np.array([idx]),
-                        env_threshold=self.config.site.env_threshold,
-                        max_moved_threshold=self.config.site.max_moved_threshold,
-                        method=self.config.site.method,
-                    )
-                )
-                keys.append((False, 1, values[-1].hash))
-
-        # remove duplicate cluster
-        _, idxs = np.unique([i.hash for i in values], return_index=True)
-        self.logger.info(
-            self._reformat_message(
-                f"Find {len(values)} cluster for system="
-                f"{system.hash}. And {len(idxs)} unique cluster."
-            )
+        result, energy = find_clusters(
+            self.config,
+            system,
+            self.gas_lst,
+            self.logger,
+            equivalence=self.network.equivalence,
         )
-        result = {keys[int(id)]: values[int(id)] for id in idxs}
-        energy = np.nan if system.energy is None else system.energy
         return result, system.get_key_for_metadata(False), energy

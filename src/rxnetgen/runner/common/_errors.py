@@ -1,5 +1,3 @@
-import pickle
-
 import numpy as np
 
 
@@ -13,6 +11,11 @@ class HelperException(Exception):
         cost = f"CostTime={cost_time:.2f}. " if cost_time is not None else ""
         label = f" for ({label})" if label is not None else ""
         super().__init__(cost + msg + label)
+
+    def __reduce__(self):
+        # Subclass __init__ signatures differ from `self.args`, so the default
+        # pickling (cls(*args)) rebuilds a wrong message across processes.
+        return _restore_helper_exception, (type(self), str(self))
 
 
 class OptimizationFailed(HelperException):
@@ -52,18 +55,10 @@ class CheckVibrationFailed(HelperException):
         )
 
 
-def test_helper_exception_picklable(exc):
-    for exc in [
-        HelperException(msg="test"),
-        HelperException(msg="test", cost_time=1.23, label="dimer"),
-    ]:
-        restored = pickle.loads(pickle.dumps(exc))
-        assert type(restored) is type(exc)
-        # assert restored.msg == exc.msg
-        # assert restored.cost_time == exc.cost_time
-        # assert restored.label == exc.label
-
-
-if __name__ == "__main__":
-    import pytest
-    pytest.main([__file__, "-v", "-s"])
+def _restore_helper_exception(
+    cls: type[HelperException], message: str
+) -> HelperException:
+    """Rebuild a pickled helper exception with its final message."""
+    exc = Exception.__new__(cls)
+    Exception.__init__(exc, message)
+    return exc

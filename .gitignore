@@ -1,3 +1,9 @@
+test.**
+**/.DS_Store
+.roundtable/**
+roundtable**
+docs/**
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

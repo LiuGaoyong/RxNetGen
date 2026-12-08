@@ -8,8 +8,6 @@ from rxnetgen.parallel._base import (
     ParallelExecutorABC,
     SerialExecutor,
 )
-from rxnetgen.parallel._dask import DaskExecutor
-from rxnetgen.parallel._executorlib import ExecutorLibExecutor
 from rxnetgen.parallel._ray import RayExecutor, ray
 
 __all__ = [
@@ -22,8 +20,6 @@ BACKENDS = [
     "serial",
     "multiprocessing",
     "ray",
-    "dask",
-    "executorlib",
     "joblib",
 ]
 
@@ -37,8 +33,7 @@ def get_executor(
     """Create an executor by backend backend.
 
     Args:
-        backend: Backend backend. One of 'serial', 'multiprocessing', 'ray',
-            'dask', 'executorlib'.
+        backend: One of 'serial', 'multiprocessing', 'ray'.
         nworkers: Maximum number of workers.
         **kwargs: Backend-specific arguments.
 
@@ -52,13 +47,7 @@ def get_executor(
     # it unconditionally, so drop it for the other backends instead of
     # forwarding it to `ProcessPoolExecutor`.
     kwargs.pop("ncpus_for_tasks", None)
-    if backend in ("dask",):
-        return DaskExecutor(nworkers=nworkers, **kwargs)  # type: ignore[arg-type]
-    elif backend in ("executorlib",):
-        return ExecutorLibExecutor(  # type: ignore[arg-type]
-            max_workers=nworkers, **kwargs
-        )
-    elif backend in ("serial",):
+    if backend in ("serial",):
         return SerialExecutor(**kwargs)  # type: ignore[call-arg]
     elif backend in ("multiprocessing",):
         if nworkers is None or nworkers <= 0:
@@ -97,12 +86,9 @@ def executor_map(
     futures = [executor.submit(fn, **d) for d in fn_params]
     if only_submit:
         return futures
-    else:
-        results = []
-        while len(futures) > 0:
-            result, futures = executor.wait(futures)
-            results.append(result)
-        return results
+    # Keep `map` semantics: results follow the order of `fn_params`
+    # (`executor.wait` would return them in completion order).
+    return [executor.get(f) for f in futures]
 
 
 def get_executor_map(

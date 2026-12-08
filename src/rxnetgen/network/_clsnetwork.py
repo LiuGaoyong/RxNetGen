@@ -8,6 +8,7 @@ import numpy as np
 from ase import Atoms
 
 from rxnetgen.config import Config, EventConfig
+from rxnetgen.network._equivalence import EquivalenceRegistry
 from rxnetgen.network._metadata import MetaData
 from rxnetgen.network._metadata import (
     _MetaDataBasic as MetaDataBasic,
@@ -102,6 +103,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             else:
                 self.__metadata = MetaData()
         self.__format = format
+        self.__equivalence = EquivalenceRegistry.read_json(
+            path / "equivalence.json"
+        )
 
         # initialize the databases
         (
@@ -192,7 +196,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             format=new_format,
         )
         result.metadata.basic.db_format = new_format
-        for network in networks[1:]:
+        # `result` only copies the basic metadata of networks[0]; its
+        # databases and event table still have to be merged like the rest.
+        for network in networks:
             try:
                 network.metadata.basic.check_consistency(
                     result.metadata.basic,
@@ -214,13 +220,14 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                     f"Failed to merge the networks because "
                     f"of check consistency failed: {e}"
                 )
-            for k, use_pos_uuid in cls.DB_USE_POSITION_UUID_DICT.items():
+            for k in cls.DB_USE_POSITION_UUID_DICT:
                 db_res: DatabaseABC = getattr(result, f"db_{k}")
                 db: DatabaseABC = getattr(network, f"db_{k}")
-                for _, v in db.items():
-                    graph = SysGraph.from_ase(v)
-                    graph_key = graph.get_key_for_metadata(use_pos_uuid)
+                # Keep the stored key: the event table refers to it, and a
+                # key recomputed after an Atoms round trip can differ.
+                for graph_key in db:
                     if graph_key not in db_res:
+                        graph = SysGraph.from_ase(db[graph_key])
                         db_res._save(graph_key, graph)
             for i, rxn in enumerate(network.metadata.table.key_rxn):
                 if rxn not in result.metadata.table.key_rxn:
@@ -418,6 +425,11 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         msg += f"Configuration  :{self.__metadata.basic.to_str(indent=4)}\n"
         return msg
 
+    @property
+    def equivalence(self) -> EquivalenceRegistry:
+        """Return the per-LE tolerance registry."""
+        return self.__equivalence
+
     def persistence(self) -> None:
         """Persist the reaction network to local storage."""
         if self.__remote_mode is True:
@@ -425,6 +437,13 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__recorder.write_json(self.__path / "recorder.json")
         self.__scheduler.write_npz(self.__path / "scheduler.npz")
         self.__metadata.persistence(self.__path)
+        self.persistence_equivalence()
+
+    def persistence_equivalence(self) -> None:
+        """Persist only the per-LE tolerance registry."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        self.__equivalence.write_json(self.__path / "equivalence.json")
 
     def get_use_position_uuid(self, k: str | System | Gas | Cluster) -> bool:
         """Return the `use_positions_uuid` of the database."""

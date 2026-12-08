@@ -64,7 +64,9 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
             The confidence value.
         """
         m = self.continuous_nonnew
-        factor = min_found / self.total
+        # No search recorded yet: report the lower bound instead of
+        # raising ZeroDivisionError.
+        factor = min_found / self.total if self.total > 0 else 0.0
         factor2 = 1 / (1 + factor)
         value = 1 / (1 + factor2**m)
         return value

@@ -35,23 +35,32 @@ pixi install
 
 ```
 src/rxnetgen/
-├── config/     # Hydra/OmegaConf configuration (atoms, bonds, calculator)
-├── network/    # Reaction network: scheduler, recorder, metadata, commands
-├── parallel/   # Pluggable executors (serial, multiprocessing, joblib, ray, dask, executorlib)
-├── reaction/   # Reaction classes and KMC events
-├── runner/     # Runners (otfkmc, rxngen) and helpers
-└── utils/      # Vendored copy of graphatoms.utils (app-level helpers)
+├── config/       # Hydra/OmegaConf configuration (atoms, bonds, calculator)
+├── network/      # Reaction network: scheduler, recorder, metadata, ITLEE registry
+├── parallel/     # Executors (serial, multiprocessing, joblib, ray)
+├── reaction/     # Reaction classes and KMC events
+├── runner/
+│   ├── common/   # Runner base class and the task helpers run by workers
+│   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
+│   ├── exploration.py, otfkmc.py, rxngen.py   # The runners used by `rxnetgen-run`
+│   └── ray/      # Ray-native runners (needs the `ray` extra)
+└── utils/        # ASE helpers, adsorption sites, Voronoi candidates
+tests/
+├── unit/         # pytest suite (default `testpaths`)
+├── benchmark/    # Slow, manual benchmark / debug scripts
+└── data/         # Test datasets
 ```
 
-> **Note**: `rxnetgen.utils` is a vendored copy of `graphatoms.utils` kept so
-> that the application layer can evolve independently.  Changes made upstream
-> in `graphatoms.utils` must be synchronized here when they affect the
-> migrated modules.
+`rxnetgen.runner.v2.*` and `rxnetgen.runner.general.*` still import, as
+deprecated aliases of the new paths.
 
 ## Running tests
 
 ```bash
-pytest src/tests -v
+uv sync
+uv run pytest
 ```
 
-The tests use the datasets under `src/tests-datasets/`.
+Install optional backends with `uv sync --extra nequip` (NequIP calculator,
+pulls in torch). Ray comes with the `dev` group; for a runtime install use
+`pip install 'rxnetgen[ray]'`.

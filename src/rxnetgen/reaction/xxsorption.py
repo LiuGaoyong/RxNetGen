@@ -152,8 +152,14 @@ class Desorption(EventBase):
         """Apply the event once to the system."""
         assert self.G is not None, "The gas must be not None."
         result, rmsd = super().apply_once(atoms, matched_indxs, info=info)
-        mask_4_delete = np.zeros(len(atoms), dtype=bool)
-        mask_4_delete[-len(self.G) :] = True
+        # R = P + G, so the gas is R[len(P):]. Delete the system atoms that
+        # are matched to those R positions, wherever they sit in `atoms`.
+        # (`matched_indxs[j]` is the R index of system atom j.)
+        matched = np.asarray(matched_indxs, dtype=int).flatten()
+        mask_4_delete = (matched >= len(self.P)) & (matched < len(self.R))
+        assert int(mask_4_delete.sum()) == len(self.G), (
+            "The matched gas atoms do not agree with the gas molecule."
+        )
         del result[mask_4_delete]
         for k, v in result.info.items():
             if k.startswith("is_") and isinstance(v, np.ndarray):
