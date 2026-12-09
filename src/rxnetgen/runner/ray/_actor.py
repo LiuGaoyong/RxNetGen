@@ -226,11 +226,13 @@ class _RayNetworkActor:
         finished_clusters: set[str] = set()
         cluster_next_dir_ids: dict[str, int] = {}
         cluster_ip_sps_disabled: dict[str, bool] = {}
+        cluster_pre_ts_vib_disabled: dict[str, bool] = {}
         for ck in keys_to_check:
             rec = self._network.recorder.cluster.get(ck)
             if rec is not None:
                 cluster_next_dir_ids[ck] = int(rec.next_dir_id)
                 cluster_ip_sps_disabled[ck] = bool(rec.ip_sps_disabled)
+                cluster_pre_ts_vib_disabled[ck] = bool(rec.pre_ts_vib_disabled)
                 if self._network.exploration_can_be_finished(
                     confidence=confidence,
                     cluster_key=ck,
@@ -240,6 +242,7 @@ class _RayNetworkActor:
             else:
                 cluster_next_dir_ids[ck] = 0
                 cluster_ip_sps_disabled[ck] = False
+                cluster_pre_ts_vib_disabled[ck] = False
         gas_cache: dict[str, Gas] = {
             gk: Gas.from_ase(self._network.db_gas[gk])
             for gk in self._network.db_gas
@@ -248,10 +251,12 @@ class _RayNetworkActor:
             "finished_clusters": finished_clusters,
             "cluster_next_dir_ids": cluster_next_dir_ids,
             "cluster_ip_sps_disabled": cluster_ip_sps_disabled,
+            "cluster_pre_ts_vib_disabled": cluster_pre_ts_vib_disabled,
             "finished_adsorptions": set(self._network.recorder.adsorption),
             "explored_bulk": set(self._network.recorder.bulk),
             "known_events": self._network.get_known_event_fingerprints(),
             "known_sps": self._network.scheduler.export_all_known_sps(),
+            "soft_modes": self._network.scheduler.export_all_soft_modes(),
             "gas_cache": gas_cache,
         }
 
@@ -278,6 +283,16 @@ class _RayNetworkActor:
                 is_new = self._network.write_sysgraph(
                     item["graph"], item["type"]
                 )
+                if (
+                    item["type"] == "cluster"
+                    and item.get("soft_modes") is not None
+                ):
+                    ck_sm = item.get("cluster_key") or (
+                        item["graph"].get_key_for_metadata(False)
+                    )
+                    self._network.set_cluster_soft_modes(
+                        ck_sm, item["soft_modes"], persist=False
+                    )
                 acks.append({"op": op, "is_new": is_new})
             elif op == "audit_only":
                 self._network.record_audit(item["audit"])
@@ -309,6 +324,33 @@ class _RayNetworkActor:
                     )
                     continue
                 disabled = self._network.record_ip_sps_audit(
+                    ck,
+                    is_false_positive=bool(item["is_false_positive"]),
+                    persist=False,
+                )
+                acks.append(
+                    {
+                        "op": op,
+                        "cluster_key": ck,
+                        "disabled": disabled,
+                    }
+                )
+            elif op == "pre_ts_vib_audit":
+                ck = item["cluster_key"]
+                item_dir = item.get("dir_id")
+                if ck in stopped_in_batch and (
+                    item_dir is None or stopped_in_batch[ck] != item_dir
+                ):
+                    acks.append(
+                        {
+                            "op": op,
+                            "cluster_key": ck,
+                            "disabled": False,
+                            "skipped": True,
+                        }
+                    )
+                    continue
+                disabled = self._network.record_pre_ts_vib_audit(
                     ck,
                     is_false_positive=bool(item["is_false_positive"]),
                     persist=False,
@@ -398,6 +440,7 @@ class _RayNetworkActor:
                     matched_event_hash=item.get("matched_event_hash"),
                     is_early=bool(item.get("is_early", False)),
                     is_pre_vib=bool(item.get("is_pre_vib", False)),
+                    is_pre_ts_vib=bool(item.get("is_pre_ts_vib", False)),
                     ts_disp_flat=item.get("ts_disp_flat"),
                     ts_mode_flat=item.get("ts_mode_flat"),
                     audit=item.get("audit"),
@@ -487,6 +530,75 @@ class _RayNetworkActor:
                     )
                 specs.append((rxn_key, is_forward, pat_key, tol))
         return specs, pattern_store
+
+    async def export_dedup_match_bundle(
+        self,
+        rxn_keys: list[str] | None = None,
+        cached_pat_keys: list[str] | None = None,
+    ) -> tuple[
+        list[tuple[str, float]],
+        dict[tuple[str, float], list[tuple[str, bool]]],
+        dict[str, SysGraph],
+    ]:
+        """Export pattern-deduplicated match specs and uncached patterns."""
+        keys = (
+            list(rxn_keys)
+            if rxn_keys is not None
+            else list(self._network.metadata.table.key_rxn)
+        )
+        cached_set = set(cached_pat_keys) if cached_pat_keys else set()
+        pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = {}
+        new_patterns: dict[str, SysGraph] = {}
+        use_tol = float(self._config.geometry.tolerance) > 0.0
+        for rxn_key in keys:
+            info = self._network.read_event_info(rxn_key)
+            tol = (
+                float(
+                    _tolerance_for_cluster(
+                        self._config, self._network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+            for is_forward, pat_key in (
+                (True, info.key_r),
+                (False, info.key_p),
+            ):
+                pair_k = (pat_key, tol)
+                pat_to_rxns.setdefault(pair_k, []).append((rxn_key, is_forward))
+                if pat_key not in cached_set and pat_key not in new_patterns:
+                    new_patterns[pat_key] = self._network.read_sysgraph(
+                        pat_key, "minima", True
+                    )
+        return list(pat_to_rxns.keys()), pat_to_rxns, new_patterns
+
+    async def export_apply_bundle_light(
+        self,
+        rxn_keys: list[str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """Export TS-free ``ApplyPayload`` objects and tolerances in 1 RPC."""
+        keys = (
+            list(rxn_keys)
+            if rxn_keys is not None
+            else list(self._network.metadata.table.key_rxn)
+        )
+        payload_store: dict[str, Any] = {}
+        tol_store: dict[str, float] = {}
+        use_tol = float(self._config.geometry.tolerance) > 0.0
+        for rxn_key in keys:
+            info, payload = self._network.read_event_for_apply(rxn_key)
+            payload_store[rxn_key] = payload
+            tol_store[rxn_key] = (
+                float(
+                    _tolerance_for_cluster(
+                        self._config, self._network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+        return payload_store, tol_store
 
     async def export_apply_bundle(
         self,

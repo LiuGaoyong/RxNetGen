@@ -104,6 +104,7 @@ class HelperResult:
 class HelperOptimizationResult(HelperResult):
     result: Cluster | Gas | System | None
     graph_label: str = ""
+    soft_modes: np.ndarray | None = None
 
 
 def helper_optimization(
@@ -226,9 +227,11 @@ class HelperDimerResult(HelperResult):
     for_system: str = ""
     matched_event_hash: str | None = None
     is_pre_vib_old: bool = False
+    is_pre_ts_vib_old: bool = False
     is_early_old: bool = False
     early_angle_deg: float | None = None
     audit_candidate_hash: str | None = None
+    pre_ts_vib_audit_candidate_hash: str | None = None
     already_simplified: bool = False
     dir_id: int | None = None
     batch_id: int | None = None
@@ -615,7 +618,7 @@ def compute_optimization(
 ) -> HelperOptimizationResult:
     """Optimize a graph without touching the reaction network."""
     _, logger = _new_helper_logger()
-    result, label, cost_time = funcs.helper_optimization(
+    detail = funcs.helper_optimization_detailed(
         graph=graph,
         config=config,
         graph_label=graph_label,
@@ -625,6 +628,9 @@ def compute_optimization(
         raise_when_fail=False,
         deep_copy=deep_copy,
     )
+    result = detail.graph_or_msg
+    cost_time = detail.cost_time
+    label = (detail.graph_label, detail.trajectory)
     if isinstance(result, Gas | Cluster | System):
         msg = f"CostTime={cost_time:.2f} for "
         msg += f"Optimization (success) for {label}({result})."
@@ -634,6 +640,7 @@ def compute_optimization(
             message=msg,
             cost_time=cost_time,
             graph_label=graph_label,
+            soft_modes=detail.soft_modes,
         )
     elif isinstance(result, str):
         msg = f"CostTime={cost_time:.2f} for optimization failure: {result}"
@@ -668,6 +675,7 @@ def compute_dimer(
     gas_cache: Mapping[str, Gas] | None = None,
     known_events: Mapping[str, KnownEventFingerprint] | None = None,
     known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    soft_modes: np.ndarray | None = None,
     attempt_spec: AttemptSpec | None = None,
     simplify_in_worker: bool = True,
     record_trajectory: bool | None = None,
@@ -727,6 +735,7 @@ def compute_dimer(
         allow_network_read=False,
         known_events=known_events,
         known_sps=known_sps,
+        soft_modes=soft_modes,
         attempt_spec=attempt_spec,
         simplify_in_worker=simplify_in_worker,
         record_trajectory=keep_traj,
@@ -761,9 +770,14 @@ def compute_dimer(
             n_force_calls=detail.n_force_calls,
         )
     if detail.is_pre_vib_old and detail.matched_event_hash is not None:
+        stage = (
+            "before TS & product vib"
+            if detail.is_pre_ts_vib_old
+            else "before product vib"
+        )
         msg = (
             f"Dimer search for {cluster_key} matched known event "
-            f"{detail.matched_event_hash} before product vib in "
+            f"{detail.matched_event_hash} {stage} in "
             f"{detail.cost_time:.2f} s."
         )
         logger.info(msg)
@@ -776,8 +790,12 @@ def compute_dimer(
             cost_time=detail.cost_time,
             matched_event_hash=detail.matched_event_hash,
             is_pre_vib_old=True,
+            is_pre_ts_vib_old=detail.is_pre_ts_vib_old,
             early_angle_deg=detail.early_angle_deg,
             audit_candidate_hash=detail.audit_candidate_hash,
+            pre_ts_vib_audit_candidate_hash=(
+                detail.pre_ts_vib_audit_candidate_hash
+            ),
             dir_id=dir_id,
             batch_id=batch_id,
             seed=seed,
@@ -803,6 +821,9 @@ def compute_dimer(
             cost_time=detail.cost_time,
             early_angle_deg=detail.early_angle_deg,
             audit_candidate_hash=detail.audit_candidate_hash,
+            pre_ts_vib_audit_candidate_hash=(
+                detail.pre_ts_vib_audit_candidate_hash
+            ),
             dir_id=dir_id,
             batch_id=batch_id,
             seed=seed,
@@ -822,6 +843,7 @@ def compute_dimer(
         cost_time=detail.cost_time,
         early_angle_deg=detail.early_angle_deg,
         audit_candidate_hash=detail.audit_candidate_hash,
+        pre_ts_vib_audit_candidate_hash=detail.pre_ts_vib_audit_candidate_hash,
         already_simplified=detail.already_simplified,
         dir_id=dir_id,
         batch_id=batch_id,

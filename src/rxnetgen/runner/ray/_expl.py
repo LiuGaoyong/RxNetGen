@@ -127,6 +127,9 @@ class RayExplorationMixin:
         cluster_ip_sps_disabled: dict[str, bool] = snapshot[
             "cluster_ip_sps_disabled"
         ]
+        cluster_pre_ts_vib_disabled: dict[str, bool] = snapshot.get(
+            "cluster_pre_ts_vib_disabled", {}
+        )
         finished_adsorptions: set[str] = snapshot["finished_adsorptions"]
         explored_bulk: set[str] = snapshot["explored_bulk"]
         known_events: dict[str, KnownEventFingerprint] = snapshot[
@@ -135,6 +138,7 @@ class RayExplorationMixin:
         known_sps: dict[
             str, tuple[list[str], np.ndarray, np.ndarray | None]
         ] = snapshot["known_sps"]
+        soft_modes_map: dict[str, np.ndarray] = snapshot.get("soft_modes", {})
         gas_cache: dict[str, Gas] = snapshot["gas_cache"]
         for g in self.gas_lst:
             gas_cache.setdefault(g.get_key_for_metadata(False), g)
@@ -143,6 +147,9 @@ class RayExplorationMixin:
         known_events_ref = ray.put(known_events)
         known_sps_refs: dict[str, Any] = {
             ck: ray.put(v) for ck, v in known_sps.items()
+        }
+        soft_modes_refs: dict[str, Any] = {
+            ck: ray.put(v) for ck, v in soft_modes_map.items()
         }
         gas_cache_ref = ray.put(gas_cache)
         gas_refs: dict[str, Any] = {
@@ -200,6 +207,9 @@ class RayExplorationMixin:
                         for_system=for_sys,
                         start_dir_id=cluster_next_dir_ids.get(ck, 0),
                         ip_sps_disabled=cluster_ip_sps_disabled.get(ck, False),
+                        pre_ts_vib_disabled=cluster_pre_ts_vib_disabled.get(
+                            ck, False
+                        ),
                     )
 
         pending_opt_meta: dict[
@@ -272,6 +282,7 @@ class RayExplorationMixin:
                 ck = item.cluster_key
                 c_ref = cluster_refs[ck]
                 sp_ref = known_sps_refs.get(ck)
+                sm_ref = soft_modes_refs.get(ck)
                 pool.submit(
                     "run_dimer",
                     c_ref,
@@ -280,6 +291,7 @@ class RayExplorationMixin:
                     attempt_spec=item.spec,
                     known_events=known_events_ref,
                     known_sps=sp_ref,
+                    soft_modes=sm_ref,
                     gas_cache=gas_cache_ref,
                     for_system=item.spec.for_system,
                     allow_metal_element_in_gas=False,
@@ -350,6 +362,8 @@ class RayExplorationMixin:
             late_outcome: AttemptOutcome
             if late_res.is_early_old:
                 late_outcome = "old_early"
+            elif late_res.is_pre_ts_vib_old:
+                late_outcome = "old_pre_ts_vib"
             elif late_res.is_pre_vib_old:
                 late_outcome = "old_pre_vib"
             elif late_res.result is not None:
@@ -401,8 +415,13 @@ class RayExplorationMixin:
                                 "op": "write_sysgraph",
                                 "graph": res.result,
                                 "type": "cluster",
+                                "cluster_key": ck,
+                                "soft_modes": res.soft_modes,
                             }
                         )
+                        if res.soft_modes is not None:
+                            soft_modes_map[ck] = res.soft_modes
+                            soft_modes_refs[ck] = ray.put(res.soft_modes)
                         opt_newly_ready.append((ck, res.result))
                     else:
                         pending_opt_meta.pop(ck, None)
@@ -448,8 +467,13 @@ class RayExplorationMixin:
                             and item.matched_event_hash is not None
                         ):
                             ev_hash = item.matched_event_hash
+                            pre_outcome: AttemptOutcome = (
+                                "old_pre_ts_vib"
+                                if item.is_pre_ts_vib_old
+                                else "old_pre_vib"
+                            )
                             audit = build_audit_record_for_dimer(
-                                item, outcome="old_pre_vib", event_hash=ev_hash
+                                item, outcome=pre_outcome, event_hash=ev_hash
                             )
                             actor_ops.append(
                                 {
@@ -461,6 +485,7 @@ class RayExplorationMixin:
                                     "for_system": item.for_system,
                                     "matched_event_hash": ev_hash,
                                     "is_pre_vib": True,
+                                    "is_pre_ts_vib": item.is_pre_ts_vib_old,
                                     "dir_id": item.dir_id,
                                     "check_finish": check_finish_on_item,
                                     "audit": audit,
@@ -521,6 +546,21 @@ class RayExplorationMixin:
                                     "dir_id": item.dir_id,
                                     "is_false_positive": (
                                         ev_hash != item.audit_candidate_hash
+                                    ),
+                                }
+                            )
+                        if (
+                            item.audit_no_ip_sps
+                            and item.pre_ts_vib_audit_candidate_hash
+                        ):
+                            actor_ops.append(
+                                {
+                                    "op": "pre_ts_vib_audit",
+                                    "cluster_key": ck,
+                                    "dir_id": item.dir_id,
+                                    "is_false_positive": (
+                                        ev_hash
+                                        != item.pre_ts_vib_audit_candidate_hash
                                     ),
                                 }
                             )
@@ -709,6 +749,15 @@ class RayExplorationMixin:
                             self.logger.warning(
                                 f"IP-SPS audit false-positive rate > 2% for "
                                 f"{ck}; disabling IP-SPS for this cluster."
+                            )
+                    elif op == "pre_ts_vib_audit" and ack.get("disabled"):
+                        ck = ack["cluster_key"]
+                        st = scheduler.dimer_states.get(ck)
+                        if st is not None and not st.pre_ts_vib_disabled:
+                            st.pre_ts_vib_disabled = True
+                            self.logger.warning(
+                                "Pre-TS-vib audit false-positive rate > 2% "
+                                f"for {ck}; disabling pre-TS-vib dedup."
                             )
                     elif op == "close_batch" and not ack.get("skipped"):
                         ck = ack["cluster_key"]

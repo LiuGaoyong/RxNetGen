@@ -1,6 +1,28 @@
 import concurrent.futures as cf
+import os
+import sys
 from abc import ABC, abstractmethod
 from typing import Any, override
+
+
+def pin_worker_threads(ncpus: int) -> None:
+    """Pin OpenMP, BLAS, and PyTorch intra-op threads to ``ncpus``."""
+    n = max(1, int(ncpus))
+    n_str = str(n)
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = n_str
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(n)
+        except Exception:
+            pass
 
 
 class ParallelExecutorABC(ABC):
@@ -88,8 +110,16 @@ class MultiprocessingExecutor(ParallelExecutorABC):
         self,
         *,
         nworkers: int | None = None,
+        worker_ncpus: int | None = None,
         **kwargs,
     ) -> None:
+        if (
+            worker_ncpus is not None
+            and int(worker_ncpus) > 0
+            and "initializer" not in kwargs
+        ):
+            kwargs["initializer"] = pin_worker_threads
+            kwargs["initargs"] = (int(worker_ncpus),)
         self.__executor = cf.ProcessPoolExecutor(
             max_workers=nworkers,
             **kwargs,

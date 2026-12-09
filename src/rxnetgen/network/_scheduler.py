@@ -31,6 +31,8 @@ class Scheduler(BaseModel):
     sp_hashes: dict[str, list[str]] = {}
     sp_dR: dict[str, NDArray] = {}
     sp_modes: dict[str, NDArray] = {}
+    # Cached L0 Hessian soft modes per cluster (shape: (K, 3 * n_free))
+    soft_modes: dict[str, NDArray] = {}
 
     @override
     def __str__(self) -> str:
@@ -45,6 +47,30 @@ class Scheduler(BaseModel):
         self.sp_hashes.clear()
         self.sp_dR.clear()
         self.sp_modes.clear()
+        self.soft_modes.clear()
+
+    def set_soft_modes(
+        self,
+        cluster_key: str,
+        modes: np.ndarray | None,
+    ) -> bool:
+        """Cache normalized L0 Hessian soft modes for ``cluster_key``."""
+        if modes is None:
+            return False
+        arr = np.asarray(modes, dtype=float)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            return False
+        self.soft_modes[cluster_key] = arr.copy()
+        return True
+
+    def get_soft_modes(self, cluster_key: str) -> np.ndarray | None:
+        """Return cached L0 soft modes for ``cluster_key``, or ``None``."""
+        arr = self.soft_modes.get(cluster_key)
+        return None if arr is None else arr.copy()
+
+    def export_all_soft_modes(self) -> dict[str, np.ndarray]:
+        """Return a snapshot dict of cached L0 soft modes for all clusters."""
+        return {ck: arr.copy() for ck, arr in self.soft_modes.items()}
 
     def add_known_sp(
         self,
@@ -135,6 +161,8 @@ class Scheduler(BaseModel):
             dct[f"{k}_sp_dR"] = v
         for k, v in self.sp_modes.items():
             dct[f"{k}_sp_modes"] = v
+        for k, v in self.soft_modes.items():
+            dct[f"{k}_soft_modes"] = v
         atomic_write(
             target=filename,
             writer=lambda p: save(p, allow_pickle=False, **dct),
@@ -146,7 +174,14 @@ class Scheduler(BaseModel):
     def read_npz(cls, filename: FilePath, *args, **kwargs) -> Self:
         data: dict[str, dict[str, Any]] = defaultdict(dict)
         # Match longer suffixes first so "<key>_sp_dR" is not parsed as "_dR".
-        suffixes = ("sp_hashes", "sp_modes", "sp_dR", "is_fixed", "dR")
+        suffixes = (
+            "soft_modes",
+            "sp_hashes",
+            "sp_modes",
+            "sp_dR",
+            "is_fixed",
+            "dR",
+        )
         with np.load(filename) as npz:
             dct: Mapping[str, NDArray] = npz
             for k, v in dct.items():

@@ -56,10 +56,16 @@ class ExplConfig:
     batch_size: int = 16
     plateau_batches: int = 2
     rng_seed: int | None = 42
-    seed_strategy: str = "gauss_seeded"
+    seed_strategy: str = "gauss_seeded"  # gauss_seeded, local_bank
     downhill_kick_step: float = 0.15  # Angstrom along normalized TS mode
     skip_product_vib_on_known: bool = True
+    skip_ts_vib_on_known_sp: bool = False  # aggressive pre-TS-vib dedup
+    pre_ts_vib_angle_deg: float = 5.0  # max dR angle (deg) for pre-TS dedup
+    pre_ts_vib_mode_cos: float = 0.95  # min |cos| with known SP eigenmode
     pre_vib_energy_tol: float = 0.05  # eV electronic energy tolerance
+    local_bank_soft_modes: int = 8  # L0 Hessian soft modes cached per cluster
+    local_bank_gauss_ratio: float = 0.25  # L3 Gaussian fallback fraction
+    local_bank_disp_std: float = 0.10  # Angstrom scale for local_bank seeds
     ip_sps_interval: int = 10
     ip_sps_min_disp: float = 0.2  # Angstrom min ||dR|| before IP-SPS check
     ip_sps_min_neg_steps: int = 2
@@ -81,6 +87,9 @@ class EventConfig:
     simplified_threshold: float = 7.0  # the simplified threshold for event
     gas_sticking: dict[str, float] = field(default_factory=dict)  # MISSING
     temperature: float = 300
+    # Cluster-consistent local vibration DOF pruning (default "all" = disabled)
+    vib_mode: str = "all"  # all, dimer_mask, radius
+    vib_radius: float = -1.0  # Angstrom around idx_core when vib_mode="radius"
 
 
 @dataclass
@@ -116,6 +125,7 @@ class Config:
     parallel_ngpus_for_tasks: float = 0.0  # fractional GPU per Ray worker
     ray_worker_mode: str = "actor_pool"  # actor_pool, stateless_tasks
     ray_match_chunk_size: int = 64  # reactions per batched match/apply task
+    pin_worker_threads: bool = True  # pin OMP/BLAS/PyTorch threads per worker
     parallel: str = "serial"  # serial, multiprocessing, ray
     loglevel: str = "info"  # Literal["debug", "info", "warning", "error"]
     logfile: str = "log.txt"

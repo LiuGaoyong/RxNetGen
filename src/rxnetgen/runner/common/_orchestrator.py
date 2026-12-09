@@ -119,6 +119,8 @@ class ClusterPrefixState:
         ip_sps_disabled: bool = False,
         ip_sps_audit_stride: int = 16,
         ip_sps_auto_halve: bool = False,
+        skip_ts_vib_on_known_sp: bool = False,
+        pre_ts_vib_disabled: bool = False,
         start_dir_id: int = 0,
     ) -> None:
         self.cluster_key = cluster_key
@@ -132,6 +134,8 @@ class ClusterPrefixState:
         self.ip_sps_disabled = bool(ip_sps_disabled)
         self.ip_sps_audit_stride = int(ip_sps_audit_stride)
         self.ip_sps_auto_halve = bool(ip_sps_auto_halve)
+        self.skip_ts_vib_on_known_sp = bool(skip_ts_vib_on_known_sp)
+        self.pre_ts_vib_disabled = bool(pre_ts_vib_disabled)
 
         self.next_issue_dir_id: int = max(0, int(start_dir_id))
         self.next_commit_dir_id: int = max(0, int(start_dir_id))
@@ -157,10 +161,13 @@ class ClusterPrefixState:
             and self.inflight >= max_inflight_per_cluster
         ):
             return False
-        # When IP-SPS is enabled, freeze Known-SPs per batch: wait for the
-        # current batch to finish committing before issuing the next batch so
-        # every attempt in batch b+1 sees the same frozen Known-SP snapshot.
-        if self.effective_thetacutoff > 0 and not self.ip_sps_disabled:
+        # When IP-SPS or pre-TS-vib dedup is enabled, freeze Known-SPs per
+        # batch: wait for the current batch to finish committing before issuing
+        # the next batch so serial and Ray runs stay strictly identical.
+        uses_frozen_sps = (
+            self.effective_thetacutoff > 0 and not self.ip_sps_disabled
+        ) or (self.skip_ts_vib_on_known_sp and not self.pre_ts_vib_disabled)
+        if uses_frozen_sps:
             if self.next_issue_dir_id >= self._current_commit_batch_end():
                 return False
         return True
@@ -189,6 +196,7 @@ class ClusterPrefixState:
             strategy=self.seed_strategy,
             audit_no_ip_sps=audit_no_ip_sps,
             effective_thetacutoff=eff_theta,
+            pre_ts_vib_disabled=self.pre_ts_vib_disabled,
             for_system=self.for_system,
         )
 
@@ -506,6 +514,7 @@ class GlobalExplorationScheduler:
         for_system: str,
         start_dir_id: int = 0,
         ip_sps_disabled: bool = False,
+        pre_ts_vib_disabled: bool = False,
     ) -> bool:
         """Register a surface cluster for dimer exploration (deduplicated)."""
         ck = cluster.get_key_for_metadata(False)
@@ -524,6 +533,10 @@ class GlobalExplorationScheduler:
             ip_sps_disabled=ip_sps_disabled,
             ip_sps_audit_stride=int(expl.ip_sps_audit_stride),
             ip_sps_auto_halve=bool(expl.ip_sps_auto_halve),
+            skip_ts_vib_on_known_sp=bool(
+                getattr(expl, "skip_ts_vib_on_known_sp", False)
+            ),
+            pre_ts_vib_disabled=pre_ts_vib_disabled,
             start_dir_id=start_dir_id,
         )
         self.dimer_states[ck] = state

@@ -1,9 +1,8 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 import dataclasses as dc
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import IO, Any
 import warnings
 
@@ -20,7 +19,7 @@ from ase.mep.dimer import DimerTranslate, MinModeTranslate
 from ase.mep.neb import NEB, BaseNEB, DyNEB
 from ase.optimize.optimize import Dynamics, Optimizer
 from ase.units import invcm
-from ase.vibrations import Vibrations, VibrationsData
+from ase.vibrations import VibrationsData
 
 _ERR_MSG = "Optimization failed because of infinite position."
 OPTIMIZE_METHODS: dict[str, type[Optimizer]] = {}
@@ -30,41 +29,110 @@ for k in ase.optimize.__all__:
         OPTIMIZE_METHODS[k] = v
 
 
+def _resolve_vib_indices(
+    atoms: Atoms,
+    indices: Sequence[int] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Resolve atom indices to vibrate, matching ASE ``Vibrations``."""
+    if indices is None:
+        fixed_indices: list[int] = []
+        for constr in atoms.constraints:
+            if isinstance(constr, FixAtoms):
+                fixed_indices.extend(int(i) for i in constr.get_indices())
+        fixed_set = set(fixed_indices)
+        return np.asarray(
+            [i for i in range(len(atoms)) if i not in fixed_set],
+            dtype=int,
+        )
+    idx = np.asarray(indices, dtype=int).reshape(-1)
+    if len(idx) != len(set(idx.tolist())):
+        raise ValueError("one (or more) indices included more than once")
+    return idx
+
+
 def call_vib(
     atoms: Atoms,
-    calc: Calculator,
+    calc: Calculator | None,
     *,
     ignore_fqmin: float = 10.0,
+    indices: Sequence[int] | np.ndarray | None = None,
+    delta: float = 0.01,
+    nfree: int = 2,
     **kwargs,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vibration atoms (frequencies in cm^-1 & harmonic modes).
+    """Compute harmonic frequencies (cm^-1) & modes via in-memory central FD.
+
+    Reproduces ``ase.vibrations.Vibrations(atoms, delta=delta, nfree=nfree)``
+    bit-for-bit without creating ``1 + 6 * N_free`` temporary JSON cache files
+    on disk, and without destroying any cached ``SinglePointCalculator`` results
+    attached to ``atoms``.
 
     Parameters
     ----------
     atoms : Atoms
         The atoms to analyze.
-    calc : Calculator
-        The calculator to use.
+    calc : Calculator | None
+        The calculator to use (defaults to ``atoms.calc`` if ``None``).
     ignore_fqmin : float, optional
         The minimum frequency to ignore. Defaults to 10.0.
         Effect: the element frequency will be set to 1e-5 if the
           absolute value of element frequency is smaller than this value.
+    indices : Sequence[int] | np.ndarray | None, optional
+        Subset of atom indices to displace. ``None`` uses all non-fixed atoms.
+    delta : float, optional
+        Finite-difference step in Angstrom. Defaults to 0.01.
+    nfree : int, optional
+        Number of displacements per coordinate (2 or 4). Defaults to 2.
 
     Returns
     -------
     tuple[np.ndarray, np.ndarray]
         The frequencies in cm^-1 and the harmonic modes.
     """
-    if calc is not None:
-        atoms.calc = calc
-    assert atoms.calc is not None, "Please set calculator."
-    atoms.calc.reset()
+    assert nfree in (2, 4), f"nfree must be 2 or 4, got {nfree}"
+    eff_calc = calc if calc is not None else atoms.calc
+    assert eff_calc is not None, "Please set calculator."
+    eff_calc.reset()
 
-    with TemporaryDirectory() as tmpdir:
-        vib = Vibrations(atoms, name=tmpdir)
-        # print(f"Vib(id): {vib.indices}")
-        vib.run()
-        vibdata: VibrationsData = vib.get_vibrations()
+    idx = _resolve_vib_indices(atoms, indices=indices)
+    masses = atoms.get_masses()
+    if np.any(masses[idx] == 0):
+        raise RuntimeError(
+            "Zero mass encountered in one or more of the vibrated atoms."
+        )
+
+    work = atoms.copy()
+    work.calc = eff_calc
+    pos0 = atoms.get_positions().copy()
+    n_dof = 3 * len(idx)
+    hessian = np.empty((n_dof, n_dof), dtype=float)
+    step = float(delta)
+
+    row = 0
+    for atom_i in idx:
+        a = int(atom_i)
+        for coord in range(3):
+            work.positions[a, coord] = pos0[a, coord] - step
+            f_minus = eff_calc.get_forces(work)
+            work.positions[a, coord] = pos0[a, coord] + step
+            f_plus = eff_calc.get_forces(work)
+            if nfree == 2:
+                hessian[row] = (
+                    0.5 * (f_minus - f_plus)[idx].ravel() / (2.0 * step)
+                )
+            else:
+                work.positions[a, coord] = pos0[a, coord] - 2.0 * step
+                f_mm = eff_calc.get_forces(work)
+                work.positions[a, coord] = pos0[a, coord] + 2.0 * step
+                f_pp = eff_calc.get_forces(work)
+                hessian[row] = (-f_mm + 8.0 * f_minus - 8.0 * f_plus + f_pp)[
+                    idx
+                ].ravel() / (12.0 * 2.0 * step)
+            work.positions[a, coord] = pos0[a, coord]
+            row += 1
+
+    hessian += hessian.copy().T
+    vibdata = VibrationsData.from_2d(atoms, hessian, indices=idx)
     eng, modes = vibdata.get_energies_and_modes(all_atoms=True)
     freq = np.asarray(eng / invcm, dtype=complex)
     freq = np.real(freq) - np.imag(freq)  # complex to real
@@ -82,6 +150,7 @@ def call_optimization(
     append_trajectory: bool = False,
     max_steps: int = 100,
     fmax: float = 0.01,
+    record_trajectory: bool = True,
 ) -> tuple[list[Atoms], bool]:
     """Optimize the `ase.Atoms`.
 
@@ -97,6 +166,9 @@ def call_optimization(
         The maximum number of steps. Defaults to 100.
     fmax : float, optional
         The maximum force. Defaults to 1e-4.
+    record_trajectory : bool, optional
+        When False, skip per-step ``Atoms.copy()`` snapshots and return only
+        the final frame (or final NEB band). Defaults to True.
 
     Returns:
     -------
@@ -123,12 +195,13 @@ def call_optimization(
         append_trajectory=append_trajectory,
         logfile=logfile,
     )
-    optimizer.attach(
-        _trajectory_record,
-        container=result_lst,
-        object=optimizer,
-        interval=1,
-    )
+    if record_trajectory:
+        optimizer.attach(
+            _trajectory_record,
+            container=result_lst,
+            object=optimizer,
+            interval=1,
+        )
     try:
         for _ in range(max_steps):
             converged = optimizer.run(steps=1, fmax=fmax)
@@ -142,6 +215,8 @@ def call_optimization(
     except RuntimeError as e:
         converged = False
         raise e
+    if not record_trajectory or len(result_lst) == 0:
+        _trajectory_record(container=result_lst, object=optimizer)
     return result_lst, converged
 
 
@@ -517,6 +592,7 @@ def build_neb_images(
     method4opt: str = "FIRE",
     max_steps: int = 100,
     fmax: float = 0.05,
+    initial_optimized: bool = False,
 ) -> list[Atoms]:
     """Build the images of the NEB band.
 
@@ -557,7 +633,12 @@ def build_neb_images(
     """
     assert nimages >= 3, "nimages must be at least 3."
     images: list[Atoms] = []
-    for k, at in zip(["initial", "final"], [atoms, final_atoms]):
+    if initial_optimized:
+        images.append(atoms.copy())
+        endpoints = [("final", final_atoms)]
+    else:
+        endpoints = [("initial", atoms), ("final", final_atoms)]
+    for k, at in endpoints:
         lst, converged = call_optimization(
             at.copy(),
             calc,
@@ -566,6 +647,7 @@ def build_neb_images(
             trajectory=None,
             logfile=None,
             fmax=fmax,
+            record_trajectory=False,
         )
         if not converged:
             raise RuntimeError(f"Optimization did not converge for {k} image.")
@@ -641,6 +723,8 @@ def run_neb(
     max_steps: int = 100,
     fmax: float = 0.05,
     calc_factory: Callable[[], Calculator] | None = None,
+    calculators: Sequence[Calculator] | None = None,
+    record_trajectory: bool = True,
 ) -> tuple[list[Atoms], bool]:
     """Run the NEB optimization on the given images.
 
@@ -676,8 +760,13 @@ def run_neb(
         The optimized atoms trajectory and whether the optimization converged.
     """
     assert len(images) >= 3, "The NEB band must have at least 3 images."
-    for at in images:
-        at.calc = _clone_calculator(calc, calc_factory=calc_factory)
+    use_pool = calculators is not None and len(calculators) == len(images)
+    for idx_img, at in enumerate(images):
+        at.calc = (
+            calculators[idx_img]
+            if use_pool and calculators is not None
+            else _clone_calculator(calc, calc_factory=calc_factory)
+        )
         at.calc.reset()
         at.get_potential_energy()
     neb = DyNEB(
@@ -699,6 +788,7 @@ def run_neb(
         append_trajectory=append_trajectory,
         logfile=logfile,
         fmax=fmax,
+        record_trajectory=record_trajectory,
     )
 
 
@@ -721,6 +811,9 @@ def call_neb(
     max_steps: int = 100,
     fmax: float = 0.05,
     calc_factory: Callable[[], Calculator] | None = None,
+    calculators: Sequence[Calculator] | None = None,
+    initial_optimized: bool = False,
+    record_trajectory: bool = True,
 ) -> tuple[list[Atoms], bool]:
     """Call NEB method to search transition state.
 
@@ -802,6 +895,7 @@ def call_neb(
         method4opt=method4opt,
         max_steps=max_steps,
         fmax=fmax,
+        initial_optimized=initial_optimized,
     )
     return run_neb(
         images=images,
@@ -817,6 +911,8 @@ def call_neb(
         max_steps=max_steps,
         fmax=fmax,
         calc_factory=calc_factory,
+        calculators=calculators,
+        record_trajectory=record_trajectory,
     )
 
 

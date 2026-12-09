@@ -60,6 +60,9 @@ exploration:
   allow_multiple_adsorption: false
   allow_explore_bulk: false
   thetacutoff: -1 # < 0 disables IP-SPS; > 0 enables batch-frozen Known-SP IP-SPS (deg)
+  # Optional algorithmic speedups (all disabled by default):
+  # seed_strategy: "local_bank"
+  # skip_ts_vib_on_known_sp: true
   nfibonacci: 200
 
 event:
@@ -72,6 +75,8 @@ event:
     CO: 0.5
     CO2: 0.5
   temperature: 300.0
+  # Optional cluster-consistent local vibration pruning (default "all"):
+  # vib_mode: "dimer_mask" # or "radius" with vib_radius: 5.0
 optimizer:
   method: "lbfgs"
   fmax: 0.05

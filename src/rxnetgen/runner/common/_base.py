@@ -322,6 +322,9 @@ class RunnerABC:
             backend=parallel,
             nworkers=pworkers,
             ncpus_for_tasks=self.config.parallel_ncpus_for_tasks,
+            pin_worker_threads=bool(
+                getattr(self.config, "pin_worker_threads", True)
+            ),
         )
 
         # check run_type

@@ -1,5 +1,6 @@
 """The steps for the on-the-fly KMC simulation."""
 
+from collections import defaultdict
 import json
 from time import perf_counter
 from typing import override
@@ -13,9 +14,12 @@ from pydantic import BaseModel
 
 from rxnetgen.config import Config
 from rxnetgen.runner.common._helper import (
-    helper_apply,
-    helper_match,
+    _tolerance_for_cluster,
+    compute_apply,
+    compute_match_unique_chunk,
+    pattern_can_match_system,
     record_reconstruction,
+    system_match_signature,
 )
 from rxnetgen.reaction import Adsorption, Desorption, Reaction
 from graphatoms.utils.bytestool import atomic_write
@@ -175,40 +179,96 @@ class OTFKMC(ExplorationBase):
                 n_expl_fail = 0
 
                 # -------------------------------------------
-                # 3 step: graph matching
+                # 3 step: graph matching (deduplicated & pre-filtered)
                 # -------------------------------------------
-                # TODO: deduplicate the matching submission
-                futures: list = []
-                start, nsubmit = perf_counter(), 0
+                start = perf_counter()
+                sys_sig = system_match_signature(system)
+                use_tol = float(self.config.geometry.tolerance) > 0.0
+                pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = (
+                    defaultdict(list)
+                )
+                pattern_store = {}
+                nsubmit = 0
                 for rxn_key in self.network.metadata.table.key_rxn:
-                    for rxn_is_forward in [True, False]:
-                        nsubmit += 1
-                        futures.append(
-                            self.executor.submit(
-                                helper_match,
-                                system=system,
-                                rxn_key=rxn_key,
-                                config=self.config,
-                                rxn_is_forward=rxn_is_forward,
+                    info = self.network.read_event_info(rxn_key)
+                    tol = (
+                        float(
+                            _tolerance_for_cluster(
+                                self.config, self.network, info.for_cluster
                             )
                         )
+                        if use_tol
+                        else 0.0
+                    )
+                    for is_forward, pat_key in (
+                        (True, info.key_r),
+                        (False, info.key_p),
+                    ):
+                        nsubmit += 1
+                        if pat_key not in pattern_store:
+                            pattern_store[pat_key] = self.network.read_sysgraph(
+                                pat_key, "minima", True
+                            )
+                        if pattern_can_match_system(
+                            sys_sig, pattern_store[pat_key], tolerance=tol
+                        ):
+                            pat_to_rxns[(pat_key, tol)].append(
+                                (rxn_key, is_forward)
+                            )
+
+                unique_specs = list(pat_to_rxns.keys())
+                chunk_size = max(
+                    1, int(getattr(self.config, "ray_match_chunk_size", 64))
+                )
                 matching_dct: dict[tuple[str, bool], np.ndarray] = {}
-                while len(futures) > 0:
-                    _result, futures = self.executor.wait(futures)  # type: ignore
-                    rxn_key, rxn_is_forward, single_match_res = _result
-                    if single_match_res is not None:
-                        if not isinstance(single_match_res, np.ndarray):
-                            msg = "Matching result is not a numpy array."
-                            msg += f"Its type is {type(single_match_res)}."
-                            self.logger.error(self._reformat_message(msg))
-                            raise AssertionError(msg)
-                        matching_dct[(rxn_key, rxn_is_forward)] = (
-                            single_match_res
+                is_serial = str(self.config.parallel).lower() == "serial"
+                if is_serial or len(unique_specs) <= chunk_size:
+                    chunk_results = [
+                        compute_match_unique_chunk(
+                            self.config, system, unique_specs, pattern_store
                         )
+                    ]
+                else:
+                    futures: list = []
+                    for i in range(0, len(unique_specs), chunk_size):
+                        sub_specs = unique_specs[i : i + chunk_size]
+                        sub_store = {
+                            pk: pattern_store[pk] for pk, _ in sub_specs
+                        }
+                        futures.append(
+                            self.executor.submit(
+                                compute_match_unique_chunk,
+                                self.config,
+                                system,
+                                sub_specs,
+                                sub_store,
+                            )
+                        )
+                    chunk_results = []
+                    while len(futures) > 0:
+                        _res, futures = self.executor.wait(futures)  # type: ignore
+                        chunk_results.append(_res)
+                for chunk_res in chunk_results:
+                    for pat_key, tol, single_match_res in chunk_res:
+                        if single_match_res is not None:
+                            if not isinstance(single_match_res, np.ndarray):
+                                msg = "Matching result is not a numpy array."
+                                msg += f"Its type is {type(single_match_res)}."
+                                self.logger.error(self._reformat_message(msg))
+                                raise AssertionError(msg)
+                            for rxn_key, rxn_is_forward in pat_to_rxns[
+                                (pat_key, tol)
+                            ]:
+                                matching_dct[(rxn_key, rxn_is_forward)] = (
+                                    single_match_res
+                                )
                 otfkmc_info.cost_matching = perf_counter() - start
-                msg = f"Matching finished for {nsubmit} reactions "
-                msg += f"by {perf_counter() - start:.2f} seconds, "
-                msg += f"got {len(matching_dct)} reactions can be applied."
+                msg = (
+                    f"Matching finished for {nsubmit} reactions "
+                    f"({len(unique_specs)} unique patterns after pre-filter) "
+                    f"by {otfkmc_info.cost_matching:.2f} seconds, "
+                    f"got {len(matching_dct)} reactions can be applied."
+                )
                 self.logger.info(self._reformat_message(msg))
                 if len(matching_dct) == 0:
                     msg = "No reaction can be applied."
@@ -259,15 +319,23 @@ class OTFKMC(ExplorationBase):
                 self.logger.info(f"Reaction match indexes: {match_mode}")
 
                 # -------------------------------------------
-                # 5. update the system
+                # 5. update the system (in-memory, no disk reload)
                 # -------------------------------------------
-                (_, _, apply_result, rmsd) = helper_apply(
-                    system=system,
+                _, sel_payload = self.network.read_event_for_apply(
+                    selected_rxn_key
+                )
+                sel_tol = _tolerance_for_cluster(
+                    self.config, self.network, selected_info.for_cluster
+                )
+                (_, _, apply_result, rmsd) = compute_apply(
                     config=self.config,
-                    match_mode=match_mode,
+                    system=system,
                     rxn_key=selected_rxn_key,
                     forward=rxn_is_forward,
+                    match_mode=match_mode,
+                    rxn=sel_payload,
                     raise_when_fail=True,
+                    tolerance=sel_tol,
                 )
                 if isinstance(apply_result, Atoms):
                     atoms = apply_result

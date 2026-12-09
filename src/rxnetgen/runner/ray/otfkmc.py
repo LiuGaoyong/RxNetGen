@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from time import perf_counter
-from typing import override
+from typing import Any, override
 
 import numpy as np
 import pandas as pd
@@ -20,7 +20,11 @@ from rxnetgen.runner.base.otfkmc import (
     update_gas_number,
 )
 from rxnetgen.reaction import Adsorption, Desorption, Reaction
-from graphatoms.system import System
+from rxnetgen.runner.common._helper import (
+    pattern_can_match_system,
+    system_match_signature,
+)
+from graphatoms.system import SysGraph, System
 from graphatoms.utils.bytestool import atomic_write
 
 from ._expl import RayExplorationMixin
@@ -38,6 +42,8 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
 
     @override
     def _init_run_state(self) -> None:
+        self._pattern_cache: dict[str, SysGraph] = {}
+        self._pattern_ref: Any | None = None
         self._traj_path = self.path.joinpath("otfkmc.traj")
         self._info_path = self.path.joinpath("info.csv")
         if self.config.restart and self._info_path.exists():
@@ -65,18 +71,41 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
         key_rxns = actor_call(self.actor, "key_rxn")
         if not key_rxns:
             return {}
-        specs, pattern_store = actor_call(
-            self.actor, "export_match_bundle", key_rxns
+        pattern_cache = getattr(self, "_pattern_cache", None)
+        if pattern_cache is None:
+            pattern_cache = {}
+            self._pattern_cache = pattern_cache
+        unique_pat_specs, pat_to_rxns, new_patterns = actor_call(
+            self.actor,
+            "export_dedup_match_bundle",
+            key_rxns,
+            list(pattern_cache.keys()),
         )
-        if not specs:
+        if not unique_pat_specs:
             return {}
+        if new_patterns or getattr(self, "_pattern_ref", None) is None:
+            pattern_cache.update(new_patterns)
+            self._pattern_ref = ray.put(pattern_cache)
+
+        sys_sig = system_match_signature(system)
+        filtered_specs = [
+            (pat_key, tol)
+            for pat_key, tol in unique_pat_specs
+            if pattern_can_match_system(
+                sys_sig, pattern_cache[pat_key], tolerance=tol
+            )
+        ]
+        if not filtered_specs:
+            return {}
+
         system_ref = ray.put(system)
-        pattern_ref = ray.put(pattern_store)
+        pattern_ref = self._pattern_ref
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
         chunks = [
-            specs[i : i + chunk_size] for i in range(0, len(specs), chunk_size)
+            filtered_specs[i : i + chunk_size]
+            for i in range(0, len(filtered_specs), chunk_size)
         ]
         pool = self.worker_pool
         matching_dct: dict[tuple[str, bool], np.ndarray] = {}
@@ -84,7 +113,7 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
         while idx < len(chunks) or pool.inflight_count > 0:
             while idx < len(chunks) and pool.has_idle():
                 pool.submit(
-                    "run_match_chunk",
+                    "run_match_unique_chunk",
                     system_ref,
                     chunks[idx],
                     pattern_ref,
@@ -96,11 +125,14 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
             ):
                 if exc is not None:
                     raise exc
-                for rxn_key, rxn_is_forward, single_match_res in res:
+                for pat_key, tol, single_match_res in res:
                     if single_match_res is not None:
-                        matching_dct[(rxn_key, rxn_is_forward)] = (
-                            single_match_res
-                        )
+                        for rxn_key, rxn_is_forward in pat_to_rxns[
+                            (pat_key, tol)
+                        ]:
+                            matching_dct[(rxn_key, rxn_is_forward)] = (
+                                single_match_res
+                            )
         return matching_dct
 
     def _apply_reaction(
@@ -110,14 +142,14 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
         match_mode: np.ndarray,
         rxn_is_forward: bool,
     ) -> tuple[Atoms | str, float]:
-        event_store, tol_store = actor_call(
-            self.actor, "export_apply_bundle", [selected_rxn_key]
+        payload_store, tol_store = actor_call(
+            self.actor, "export_apply_bundle_light", [selected_rxn_key]
         )
         results = self.worker_pool.run_one(
             "run_apply_chunk",
             system,
             [(selected_rxn_key, rxn_is_forward, match_mode)],
-            event_store,
+            payload_store,
             tol_store,
             raise_when_fail=True,
         )

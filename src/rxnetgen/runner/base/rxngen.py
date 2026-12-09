@@ -9,8 +9,13 @@ from ase import Atoms
 
 from graphatoms.dataclasses import OurBaseModel
 from rxnetgen.config import Config
-from rxnetgen.runner.common import helper_apply
-from rxnetgen.runner.common._helper import record_reconstruction
+from rxnetgen.runner.common._helper import (
+    _tolerance_for_cluster,
+    compute_apply_chunk,
+    pattern_can_match_system,
+    record_reconstruction,
+    system_match_signature,
+)
 from graphatoms.system import System
 
 from ._expl import ExplorationBase
@@ -120,77 +125,164 @@ class ReactionNetworkGenerator(ExplorationBase):
 
     def __match_and_apply(self, dct: dict[str, System]) -> dict[str, System]:
         # ---------------------------------------------
-        # submit adsorption tasks to executor
+        # pre-filter & batch TS-free apply chunks
         # ---------------------------------------------
-        futures: list = []
         start = perf_counter()
-        for sys_key, system in dct.items():
+        key_rxns = list(self.network.metadata.table.key_rxn)
+        if not key_rxns:
+            return dct
+
+        use_tol = float(self.config.geometry.tolerance) > 0.0
+        payload_store = {}
+        tol_store: dict[str, float] = {}
+        for rxn_key in key_rxns:
+            info, payload = self.network.read_event_for_apply(rxn_key)
+            payload_store[rxn_key] = payload
+            tol_store[rxn_key] = (
+                float(
+                    _tolerance_for_cluster(
+                        self.config, self.network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+
+        chunk_size = max(
+            1, int(getattr(self.config, "ray_match_chunk_size", 64))
+        )
+        is_serial = str(self.config.parallel).lower() == "serial"
+        pending_chunks: list[
+            tuple[str, System, list[tuple[str, bool, None]]]
+        ] = []
+        total_pairs = 0
+        for sys_key, system in list(dct.items()):
             # `record` is a plain dict after a restart (JSON round trip).
             record = self.__match_apply_recorder.record.setdefault(
                 sys_key, set()
             )
-            for is_forward in [True, False]:
-                for rxn_key in self.network.metadata.table.key_rxn:
-                    if (rxn_key, is_forward) not in record:
-                        futures.append(
-                            self.executor.submit(
-                                helper_apply,
-                                system=system,
-                                rxn_key=rxn_key,
-                                forward=is_forward,
-                                config=self.config,
-                                raise_when_fail=False,
-                                match_mode=None,
-                            )
-                        )
+            sys_sig = system_match_signature(system)
+            specs: list[tuple[str, bool, None]] = []
+            for is_forward in (True, False):
+                for rxn_key in key_rxns:
+                    if (rxn_key, is_forward) in record:
+                        continue
+                    pl = payload_store[rxn_key]
+                    pat = pl.R if is_forward else pl.P
+                    if not pattern_can_match_system(
+                        sys_sig, pat, tolerance=tol_store[rxn_key]
+                    ):
                         record.add((rxn_key, is_forward))
-        self.__match_apply_recorder.persist(self.__path)
-        msg = f"Istep={self.__istep}: Submit {len(futures)} match and"
-        msg += f" apply tasks by {perf_counter() - start:.2f} seconds"
+                        continue
+                    specs.append((rxn_key, is_forward, None))
+            total_pairs += len(specs)
+            for i in range(0, len(specs), chunk_size):
+                pending_chunks.append(
+                    (sys_key, system, specs[i : i + chunk_size])
+                )
+
+        msg = (
+            f"Istep={self.__istep}: Submit {total_pairs} match and apply pairs "
+            f"in {len(pending_chunks)} chunks by "
+            f"{perf_counter() - start:.2f} seconds"
+        )
         self.logger.info(self._reformat_message(msg))
 
         # -----------------------------------------------------------
-        # wait for the adsorption tasks to finish
+        # execute apply chunks (in-process for serial, pool otherwise)
         # -----------------------------------------------------------
-        while len(futures) > 0:
-            future_result, futures = self.executor.wait(futures)  # type: ignore
-            rxn_key, forward, apply_result, rmsd = future_result
-            if isinstance(apply_result, Atoms):
-                new_system = System.from_ase(
-                    apply_result,
-                    parse_bonds=self.config.bonds,  # type: ignore
-                    parse_atoms_is_outer_or_not=True,
+        completed_chunks: list[tuple[str, list]] = []
+        if is_serial or len(pending_chunks) <= 1:
+            for sys_key, system, chunk in pending_chunks:
+                completed_chunks.append(
+                    (
+                        sys_key,
+                        compute_apply_chunk(
+                            self.config,
+                            system,
+                            chunk,
+                            payload_store,
+                            tol_store,
+                            raise_when_fail=False,
+                            parse_new_system=True,
+                        ),
+                    )
                 )
-                new_sys_key = new_system.get_key_for_metadata(False)
-                dct[new_sys_key] = new_system
-                info = self.network.read_event_info(rxn_key)
-                _, rxn = self.network.read_event(rxn_key)
-                n_recon = min(len(rxn.R), len(rxn.P))
-                recon_ok, recon_delta, recon_limit = record_reconstruction(
-                    config=self.config,
-                    network=self.network,
-                    for_cluster=info.for_cluster,
-                    rmsd=rmsd,
-                    n_atoms=n_recon,
+        else:
+            futures: list = []
+            for sys_key, system, chunk in pending_chunks:
+                sub_payloads = {rk: payload_store[rk] for rk, _, _ in chunk}
+                sub_tols = {rk: tol_store[rk] for rk, _, _ in chunk}
+                fut = self.executor.submit(
+                    compute_apply_chunk,
+                    self.config,
+                    system,
+                    chunk,
+                    sub_payloads,
+                    sub_tols,
+                    raise_when_fail=False,
+                    parse_new_system=True,
                 )
-                if not recon_ok:
-                    self.logger.warning(
-                        self._reformat_message(
-                            "reconstruction_failure "
-                            f"rmsd={rmsd:.4f} limit={recon_limit:.4f} "
-                            f"delta={recon_delta:.4f}"
+                futures.append(fut)
+            while len(futures) > 0:
+                res_chunk, futures = self.executor.wait(futures)  # type: ignore
+                completed_chunks.append(("", res_chunk))
+
+        for sys_key_hint, res_chunk in completed_chunks:
+            for rxn_key, forward, apply_result, rmsd in res_chunk:
+                if sys_key_hint:
+                    self.__match_apply_recorder.record.setdefault(
+                        sys_key_hint, set()
+                    ).add((rxn_key, forward))
+                if isinstance(apply_result, System | Atoms):
+                    new_system = (
+                        apply_result
+                        if isinstance(apply_result, System)
+                        else System.from_ase(
+                            apply_result,
+                            parse_bonds=self.config.bonds,  # type: ignore
+                            parse_atoms_is_outer_or_not=True,
                         )
                     )
-                msg = f"Apply for rxn_key={rxn_key}(fwd={forward}) "
-                msg += f"Successfully, RMSD={rmsd:.4f}, System={new_sys_key}"
-                self.logger.info(self._reformat_message(msg))
-            elif isinstance(apply_result, str):
-                msg = f"Apply for rxn_key={rxn_key}(fwd={forward}) "
-                msg += f"failed. Its error message is '{apply_result}'."
-                self.logger.info(self._reformat_message(msg))
-            else:
-                msg = "Apply result is not a ase.Atoms/str object."
-                msg += f"Its type is {type(apply_result)}."
-                self.logger.error(self._reformat_message(msg))
-                raise AssertionError(msg)
+                    new_sys_key = new_system.get_key_for_metadata(False)
+                    dct[new_sys_key] = new_system
+                    info = self.network.read_event_info(rxn_key)
+                    pl = payload_store[rxn_key]
+                    n_recon = min(len(pl.R), len(pl.P))
+                    recon_ok, recon_delta, recon_limit = record_reconstruction(
+                        config=self.config,
+                        network=self.network,
+                        for_cluster=info.for_cluster,
+                        rmsd=rmsd,
+                        n_atoms=n_recon,
+                    )
+                    if not recon_ok:
+                        self.logger.warning(
+                            self._reformat_message(
+                                "reconstruction_failure "
+                                f"rmsd={rmsd:.4f} limit={recon_limit:.4f} "
+                                f"delta={recon_delta:.4f}"
+                            )
+                        )
+                    msg = f"Apply for rxn_key={rxn_key}(fwd={forward}) "
+                    msg += (
+                        f"Successfully, RMSD={rmsd:.4f}, System={new_sys_key}"
+                    )
+                    self.logger.info(self._reformat_message(msg))
+                elif isinstance(apply_result, str):
+                    msg = f"Apply for rxn_key={rxn_key}(fwd={forward}) "
+                    msg += f"failed. Its error message is '{apply_result}'."
+                    self.logger.info(self._reformat_message(msg))
+                else:
+                    msg = "Apply result is not a ase.Atoms/System/str object."
+                    msg += f"Its type is {type(apply_result)}."
+                    self.logger.error(self._reformat_message(msg))
+                    raise AssertionError(msg)
+
+        # Mark all submitted pairs completed after execution finishes.
+        for sys_key, _, chunk in pending_chunks:
+            rec = self.__match_apply_recorder.record.setdefault(sys_key, set())
+            for rxn_key, forward, _ in chunk:
+                rec.add((rxn_key, forward))
+        self.__match_apply_recorder.persist(self.__path)
         return dct

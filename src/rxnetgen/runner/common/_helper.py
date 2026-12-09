@@ -4,7 +4,9 @@ These helper functions only run calculation, and check the result.
 They do not check whether the calculation is necessary and output logger.
 """
 
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 import dataclasses as dc
 from pathlib import Path
 from time import perf_counter
@@ -22,10 +24,14 @@ from rxnetgen.network._attempt import (
     KnownEventFingerprint,
     compute_dimer_mask,
     compute_event_fingerprint,
+    compute_vib_indices,
+    extract_soft_modes,
     generate_initial_displacement,
 )
+from rxnetgen.parallel._base import pin_worker_threads
 from rxnetgen.reaction import (
     Adsorption,
+    ApplyPayload,
     Desorption,
     EventBase,
     Reaction,
@@ -42,6 +48,18 @@ from graphatoms.utils.parser import hydra_parse
 from ._errors import CheckVibrationFailed, HelperException, OptimizationFailed
 
 _CALCULATOR_CACHE: dict[str, Calculator] = {}
+_NEB_CALCULATOR_POOL: dict[tuple[str, int], list[Calculator]] = {}
+
+
+def _maybe_pin_threads(config: Config) -> None:
+    """Pin OpenMP/BLAS/PyTorch threads for multi-worker execution."""
+    if not bool(getattr(config, "pin_worker_threads", True)):
+        return
+    parallel = str(getattr(config, "parallel", "serial")).lower()
+    if parallel == "serial":
+        return
+    ncpus = int(getattr(config, "parallel_ncpus_for_tasks", 1) or 1)
+    pin_worker_threads(max(1, ncpus))
 
 
 def get_calculator(config: Config) -> Calculator:
@@ -49,17 +67,62 @@ def get_calculator(config: Config) -> Calculator:
 
     Building a calculator can be expensive (e.g. loading a NequIP model), and
     every helper builds one per call. All `asetools.call_*` functions call
-    `calc.reset()` before use (NEB deep-copies it), so reusing one instance
-    per process and per calculator config does not change results.
+    `calc.reset()` before use (NEB uses ``get_neb_calculators``), so reusing
+    one instance per process and per calculator config does not change results.
     """
     from omegaconf import OmegaConf
 
+    _maybe_pin_threads(config)
     key = OmegaConf.to_yaml(config.calculator, resolve=True)  # type: ignore
     calc = _CALCULATOR_CACHE.get(key)
     if calc is None:
         calc = hydra_parse(config.calculator, Calculator)  # type: ignore
         _CALCULATOR_CACHE[key] = calc
     return calc
+
+
+def get_neb_calculators(config: Config, nimages: int) -> list[Calculator]:
+    """Return a cached per-process list of ``nimages`` NEB calculators.
+
+    Slot 0 reuses :func:`get_calculator`; slots ``1..nimages-1`` try
+    ``deepcopy`` first (fast for EMT) and fall back to ``hydra_parse`` once
+    per worker process so compiled MLIP models are not reloaded every NEB call.
+    """
+    from omegaconf import OmegaConf
+
+    n = max(1, int(nimages))
+    base = get_calculator(config)
+    key = (OmegaConf.to_yaml(config.calculator, resolve=True), n)  # type: ignore
+    pool = _NEB_CALCULATOR_POOL.get(key)
+    if pool is not None and len(pool) == n:
+        return pool
+    calcs: list[Calculator] = [base]
+    for _ in range(1, n):
+        try:
+            calcs.append(deepcopy(base))
+        except Exception:
+            calcs.append(hydra_parse(config.calculator, Calculator))  # type: ignore
+    _NEB_CALCULATOR_POOL[key] = calcs
+    return calcs
+
+
+def _extract_cached_energy_and_fmax(
+    atoms: Atoms,
+    calc: Calculator,
+) -> tuple[float, float]:
+    """Return ``(energy, max_constrained_force)`` reusing cached SPC results."""
+    has_cached = (
+        atoms.calc is not None
+        and "energy" in getattr(atoms.calc, "results", {})
+        and "forces" in getattr(atoms.calc, "results", {})
+    )
+    if not has_cached:
+        atoms.calc = calc
+        atoms.calc.reset()
+    energy = float(atoms.get_potential_energy())
+    forces: np.ndarray = atoms.get_forces(apply_constraint=True)
+    fmax = float(np.linalg.norm(forces, axis=1).max()) if len(forces) else 0.0
+    return energy, fmax
 
 
 def __helper_vibration(
@@ -72,18 +135,23 @@ def __helper_vibration(
     result_atoms: Atoms | None = None,
     start: float | None = None,
     deep_copy: bool = True,
+    vib_indices: np.ndarray | None = None,
     **kwargs,
 ) -> tuple[Cluster | Gas | System | SysGraph, np.ndarray]:
     if start is None:
         start = perf_counter()
     if result_label is None:
         result_label = result.get_key_for_metadata()
-    if result_atoms is None:
-        result_atoms = result.to_ase(exclude_bond_attibutes=True).copy()
-    else:
-        result_atoms = result_atoms.copy()
-    assert isinstance(result_atoms, Atoms)
     calc: Calculator = get_calculator(config)
+    if result_atoms is None:
+        work_atoms = result.to_ase(exclude_bond_attibutes=True).copy()
+        energy, fmax = _extract_cached_energy_and_fmax(work_atoms, calc)
+    else:
+        # Read cached SPC energy/forces BEFORE copying, because ASE
+        # ``Atoms.copy()`` drops ``atoms.calc``.
+        energy, fmax = _extract_cached_energy_and_fmax(result_atoms, calc)
+        work_atoms = result_atoms.copy()
+    assert isinstance(work_atoms, Atoms)
 
     if check_ts and check_minima:
         raise ValueError("check_ts and check_minima cannot be both True")
@@ -93,14 +161,19 @@ def __helper_vibration(
         fqmin = float(config.event.min_frequency)
     else:
         fqmin = 1.0
+
     try:
-        freq, modes = asetools.call_vib(result_atoms, calc, ignore_fqmin=fqmin)
+        freq, modes = asetools.call_vib(
+            work_atoms,
+            calc,
+            ignore_fqmin=fqmin,
+            indices=vib_indices,
+        )
     except Exception as e:
         raise RuntimeError(f"Failed to run vibration calculation: {e}")
-    f: np.ndarray = result_atoms.get_forces(apply_constraint=True)
     result = result.update_energetics(
-        energy=result_atoms.get_potential_energy(),
-        fmax=np.linalg.norm(f, axis=1).max(),
+        energy=energy,
+        fmax=fmax,
         frequencies=freq,
         deep=deep_copy,
     )
@@ -127,7 +200,18 @@ def __helper_vibration(
     return result, modes
 
 
-def helper_optimization(
+@dc.dataclass
+class OptimizationComputeDetail:
+    """Detailed outcome of :func:`helper_optimization_detailed`."""
+
+    graph_or_msg: SysGraph | str
+    graph_label: Any
+    trajectory: list[Atoms]
+    cost_time: float
+    soft_modes: np.ndarray | None = None
+
+
+def helper_optimization_detailed(
     config: Config,
     graph: Cluster | Gas | System | SysGraph,
     *,
@@ -137,33 +221,32 @@ def helper_optimization(
     raise_when_fail: bool = False,
     run_vibration: bool = True,
     deep_copy: bool = True,
+    record_trajectory: bool | None = None,
     **kwargs,
-) -> tuple[SysGraph | str, tuple[str | None, list[Atoms]], float]:
-    """Optimize the input graph, analyze its vibrations and check it.
-
-    Parameters:
-        config: The configuration object.
-        graph_label: The label of the graph.
-        graph: The graph to optimization.
-        allow_hash_change: Whether to allow the hash change after optimization.
-        raise_when_fail: Whether to raise exception after optimization failed.
-        run_vibration: Whether to run the vibration check after optimization.
-        deep_copy: Whether to deep copy the optimized graph.
-
-    Raises:
-        OptimizationFailed: If the optimization failed.
-        CheckVibrationFailed: If the check of vibration failed.
-        HelperException: If the graph hash changed after optimization.
-
-    Returns:
-        the optimized graph,
-        the tuple of (graph_id, optimization trajectory)
-        and the time cost in seconds.
-    """
+) -> OptimizationComputeDetail:
+    """Optimize ``graph``, run optional vibration, and capture L0 soft modes."""
     start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
     calc: Calculator = get_calculator(config)
+    keep_traj = (
+        bool(record_trajectory)
+        if record_trajectory is not None
+        else bool(
+            getattr(config, "debug", False)
+            or getattr(config.exploration, "record_trajectories", False)
+        )
+    )
+
+    def _err(e: Exception, traj: list[Atoms]) -> OptimizationComputeDetail:
+        if raise_when_fail:
+            raise e
+        return OptimizationComputeDetail(
+            graph_or_msg=str(e),
+            graph_label=graph_label,
+            trajectory=traj,
+            cost_time=perf_counter() - start,
+        )
 
     # ---------------------------------------------
     #       call optimization
@@ -178,41 +261,32 @@ def helper_optimization(
             method=str(config.optimizer.method).upper(),
             max_steps=int(config.optimizer.steps),
             fmax=float(config.optimizer.fmax),
+            record_trajectory=keep_traj,
         )
     except Exception as e:
         msg = f"Failed to run optimization: {e}"
         if raise_when_fail:
             raise HelperException(msg)
-        return (
-            msg,
-            (graph_label, []),
-            perf_counter() - start,
+        return OptimizationComputeDetail(
+            graph_or_msg=msg,
+            graph_label=graph_label,
+            trajectory=[],
+            cost_time=perf_counter() - start,
         )
     last_pos: np.ndarray = lst[-1].get_positions()
     if np.any(np.isinf(last_pos)) or np.any(np.isnan(last_pos)):
-        e = ValueError("Optimization failed, positions contain inf/nan.")
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, lst),
-                perf_counter() - start,
-            )
-    if not coveraged:
-        e = OptimizationFailed(
-            type="minima",
-            max_steps=max(int(config.optimizer.steps), len(lst)),
-            label=graph_label,
+        return _err(
+            ValueError("Optimization failed, positions contain inf/nan."), lst
         )
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, lst),
-                perf_counter() - start,
-            )
+    if not coveraged:
+        return _err(
+            OptimizationFailed(
+                type="minima",
+                max_steps=max(int(config.optimizer.steps), len(lst)),
+                label=graph_label,
+            ),
+            lst,
+        )
 
     # ---------------------------------------------
     #       check graph hash changed or not
@@ -230,31 +304,21 @@ def helper_optimization(
         )
         raise e
     if (not allow_not_connected) and (not result.is_connected):
-        e = HelperException(
-            msg="graph is not connected after optimization",
-            label=graph_label,
+        return _err(
+            HelperException(
+                msg="graph is not connected after optimization",
+                label=graph_label,
+            ),
+            lst,
         )
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, lst),
-                perf_counter() - start,
-            )
     if not allow_hash_change and graph.hash != result.hash:
-        e = HelperException(
-            msg="hash changed after optimization",
-            label=graph_label,
+        return _err(
+            HelperException(
+                msg="hash changed after optimization",
+                label=graph_label,
+            ),
+            lst,
         )
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, lst),
-                perf_counter() - start,
-            )
     if not run_vibration:
         f: np.ndarray = lst[-1].get_forces(apply_constraint=True)
         result = result.update_energetics(
@@ -263,18 +327,28 @@ def helper_optimization(
             frequencies=None,
             deep=deep_copy,
         )
-        return (
-            result,
-            (graph_label, lst),
-            perf_counter() - start,
+        return OptimizationComputeDetail(
+            graph_or_msg=result,
+            graph_label=graph_label,
+            trajectory=lst,
+            cost_time=perf_counter() - start,
         )
 
     # ---------------------------------------------
-    #       call vibration & return result
+    #       call vibration & return result + L0 soft modes
     # ---------------------------------------------
+    vib_indices = (
+        None
+        if isinstance(graph, Gas)
+        else compute_vib_indices(
+            graph,
+            vib_mode=str(getattr(config.event, "vib_mode", "all")),
+            vib_radius=float(getattr(config.event, "vib_radius", -1.0)),
+        )
+    )
     try:
-        result, _ = __helper_vibration(
-            result_atoms=lst[-1].copy(),
+        result, modes = __helper_vibration(
+            result_atoms=lst[-1],
             result_label=graph_label,
             deep_copy=deep_copy,
             check_minima=True,
@@ -282,21 +356,62 @@ def helper_optimization(
             config=config,
             result=result,
             start=start,
+            vib_indices=vib_indices,
         )
-        return (
-            result,
-            (graph_label, lst),
-            perf_counter() - start,
+        soft_modes: np.ndarray | None = None
+        if isinstance(result, Cluster) and result.frequencies is not None:
+            max_sm = int(
+                getattr(config.exploration, "local_bank_soft_modes", 8)
+            )
+            soft_modes = extract_soft_modes(
+                result,
+                result.frequencies,
+                modes,
+                max_modes=max_sm,
+                fqmin=float(config.event.min_frequency),
+            )
+        return OptimizationComputeDetail(
+            graph_or_msg=result,
+            graph_label=graph_label,
+            trajectory=lst,
+            cost_time=perf_counter() - start,
+            soft_modes=soft_modes,
         )
     except Exception as e:
-        if raise_when_fail:
-            raise e
-        else:
-            return (
-                str(e),
-                (graph_label, lst),
-                perf_counter() - start,
-            )
+        return _err(e, lst)
+
+
+def helper_optimization(
+    config: Config,
+    graph: Cluster | Gas | System | SysGraph,
+    *,
+    graph_label: Any | None = None,
+    allow_hash_change: bool = True,
+    allow_not_connected: bool = False,
+    raise_when_fail: bool = False,
+    run_vibration: bool = True,
+    deep_copy: bool = True,
+    record_trajectory: bool | None = None,
+    **kwargs,
+) -> tuple[SysGraph | str, tuple[str | None, list[Atoms]], float]:
+    """Optimize the input graph, analyze its vibrations and check it."""
+    detail = helper_optimization_detailed(
+        config=config,
+        graph=graph,
+        graph_label=graph_label,
+        allow_hash_change=allow_hash_change,
+        allow_not_connected=allow_not_connected,
+        raise_when_fail=raise_when_fail,
+        run_vibration=run_vibration,
+        deep_copy=deep_copy,
+        record_trajectory=record_trajectory,
+        **kwargs,
+    )
+    return (
+        detail.graph_or_msg,
+        (detail.graph_label, detail.trajectory),
+        detail.cost_time,
+    )
 
 
 @dc.dataclass
@@ -309,9 +424,11 @@ class DimerComputeDetail:
     cost_time: float
     matched_event_hash: str | None = None
     is_pre_vib_old: bool = False
+    is_pre_ts_vib_old: bool = False
     is_early_old: bool = False
     early_angle_deg: float | None = None
     audit_candidate_hash: str | None = None
+    pre_ts_vib_audit_candidate_hash: str | None = None
     already_simplified: bool = False
     n_force_calls: int = 0
     ts_disp_flat: np.ndarray | None = None
@@ -391,6 +508,86 @@ def _provisional_event_hash(
         return None
 
 
+def _match_known_sp_for_pre_ts_vib(
+    ts_disp_flat: np.ndarray,
+    dimer_mode_flat: np.ndarray | None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None],
+    known_events: Mapping[str, KnownEventFingerprint],
+    *,
+    e_r: float | None,
+    e_ts: float | None,
+    max_angle_deg: float = 5.0,
+    min_mode_cos: float = 0.95,
+    energy_tol: float = 0.05,
+) -> str | None:
+    """Match a converged TS against batch-frozen ``known_sps`` before TS vib."""
+    sp_hashes, sp_dR, sp_modes = known_sps
+    if len(sp_hashes) == 0 or sp_dR.size == 0:
+        return None
+    disp = np.asarray(ts_disp_flat, dtype=float).reshape(-1)
+    if sp_dR.ndim != 2 or sp_dR.shape[1] != disp.size:
+        return None
+    d_norm = float(np.linalg.norm(disp))
+    if d_norm <= 1e-12:
+        return None
+    d_unit = disp / d_norm
+
+    cos_thresh = float(np.cos(np.deg2rad(float(max_angle_deg))))
+    cos_vals = sp_dR @ d_unit
+    best_idx = int(np.argmax(cos_vals))
+    if float(cos_vals[best_idx]) < cos_thresh:
+        return None
+
+    if sp_modes is not None and dimer_mode_flat is not None:
+        ref_mode = sp_modes[best_idx]
+        ref_norm = float(np.linalg.norm(ref_mode))
+        m_vec = np.asarray(dimer_mode_flat, dtype=float).reshape(-1)
+        m_norm = float(np.linalg.norm(m_vec))
+        if ref_norm > 1e-8 and m_norm > 1e-8:
+            mode_cos = abs(float(np.dot(ref_mode / ref_norm, m_vec / m_norm)))
+            if mode_cos < float(min_mode_cos):
+                return None
+
+    cand_hash = str(sp_hashes[best_idx])
+    fp = known_events.get(cand_hash)
+    if fp is None:
+        return None
+    if fp.Ea_elec is not None and e_r is not None and e_ts is not None:
+        cand_ea = float(e_ts) - float(e_r)
+        matches_fwd = abs(cand_ea - float(fp.Ea_elec)) <= float(energy_tol)
+        matches_rev = fp.dE_elec is not None and abs(
+            cand_ea - (float(fp.Ea_elec) - float(fp.dE_elec))
+        ) <= float(energy_tol)
+        if not (matches_fwd or matches_rev):
+            return None
+    return cand_hash
+
+
+def _orient_downhill_mode(
+    raw_mode: np.ndarray,
+    *,
+    ts_positions: np.ndarray,
+    r_positions: np.ndarray,
+    idx_fix: np.ndarray,
+    kick_step: float,
+) -> np.ndarray | None:
+    """Normalize ``raw_mode`` and orient it away from ``R`` toward ``P``."""
+    mode = np.asarray(raw_mode, dtype=float).copy()
+    if len(idx_fix) > 0:
+        mode[idx_fix] = 0.0
+    mode_norm = float(np.linalg.norm(mode))
+    if mode_norm < 1e-12:
+        return None
+    disp_ts = np.asarray(ts_positions, dtype=float) - np.asarray(
+        r_positions, dtype=float
+    )
+    if len(idx_fix) > 0:
+        disp_ts[idx_fix] = 0.0
+    if float(np.dot(mode.ravel(), disp_ts.ravel())) < 0.0:
+        mode = -mode
+    return (mode / mode_norm) * float(kick_step)
+
+
 def helper_dimer_detailed(
     config: Config,
     graph: Cluster | System | SysGraph,
@@ -406,12 +603,13 @@ def helper_dimer_detailed(
     allow_network_read: bool = True,
     known_events: Mapping[str, KnownEventFingerprint] | None = None,
     known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    soft_modes: np.ndarray | None = None,
     attempt_spec: AttemptSpec | None = None,
     simplify_in_worker: bool = False,
     record_trajectory: bool = True,
     **kwargs,
 ) -> DimerComputeDetail:
-    """Dimer search with optional IP-SPS pruning and pre-product-vib dedup."""
+    """Dimer search with optional IP-SPS pruning and pre-vib dedup."""
     start = perf_counter()
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
@@ -419,7 +617,23 @@ def helper_dimer_detailed(
 
     mask = compute_dimer_mask(graph)
     if displacement is None and attempt_spec is not None:
-        displacement = generate_initial_displacement(graph, attempt_spec)
+        displacement = generate_initial_displacement(
+            graph,
+            attempt_spec,
+            soft_modes=soft_modes,
+            local_bank_disp_std=float(
+                getattr(config.exploration, "local_bank_disp_std", 0.10)
+            ),
+            local_bank_gauss_ratio=float(
+                getattr(config.exploration, "local_bank_gauss_ratio", 0.25)
+            ),
+        )
+
+    base_vib_indices = compute_vib_indices(
+        graph,
+        vib_mode=str(getattr(config.event, "vib_mode", "all")),
+        vib_radius=float(getattr(config.event, "vib_radius", -1.0)),
+    )
 
     thetacutoff = (
         float(attempt_spec.effective_thetacutoff)
@@ -431,8 +645,14 @@ def helper_dimer_detailed(
         if attempt_spec is not None
         else False
     )
+    pre_ts_vib_disabled = (
+        bool(attempt_spec.pre_ts_vib_disabled)
+        if attempt_spec is not None
+        else False
+    )
     random_seed = attempt_spec.seed if attempt_spec is not None else None
     n_force_calls = 0
+    pre_ts_vib_audit_cand: str | None = None
 
     def _fail(
         e: Exception,
@@ -448,6 +668,7 @@ def helper_dimer_detailed(
             trajectory=traj,
             cost_time=perf_counter() - start,
             audit_candidate_hash=audit_cand,
+            pre_ts_vib_audit_candidate_hash=pre_ts_vib_audit_cand,
             n_force_calls=n_force_calls,
         )
 
@@ -539,12 +760,174 @@ def helper_dimer_detailed(
             )
 
     # -----------------------------------------
+    #  optional aggressive pre-TS-vib dedup (default OFF)
+    # -----------------------------------------
+    pre_ts_disp_flat = (ts.positions - graph.positions)[mask].reshape(-1).copy()
+    if (
+        bool(getattr(config.exploration, "skip_ts_vib_on_known_sp", False))
+        and not pre_ts_vib_disabled
+        and known_sps is not None
+        and known_events is not None
+        and dimer_res.curvature < 0.0
+        and dimer_res.eigenmode is not None
+    ):
+        dimer_mode_flat = (
+            np.asarray(dimer_res.eigenmode, dtype=float)[mask]
+            .reshape(-1)
+            .copy()
+        )
+        ts_e_cached: float | None = None
+        if dimer_res.final_atoms.calc is not None:
+            try:
+                ts_e_cached = float(
+                    dimer_res.final_atoms.get_potential_energy()
+                )
+            except Exception:
+                ts_e_cached = None
+        cand_sp_hash = _match_known_sp_for_pre_ts_vib(
+            pre_ts_disp_flat,
+            dimer_mode_flat,
+            known_sps,
+            known_events,
+            e_r=graph.energy,
+            e_ts=ts_e_cached,
+            max_angle_deg=float(
+                getattr(config.exploration, "pre_ts_vib_angle_deg", 5.0)
+            ),
+            min_mode_cos=float(
+                getattr(config.exploration, "pre_ts_vib_mode_cos", 0.95)
+            ),
+            energy_tol=float(config.exploration.pre_vib_energy_tol),
+        )
+        if cand_sp_hash is not None:
+            if audit_no_ip_sps:
+                pre_ts_vib_audit_cand = cand_sp_hash
+            else:
+                fast_mode = _orient_downhill_mode(
+                    dimer_res.eigenmode,
+                    ts_positions=ts.positions,
+                    r_positions=graph.positions,
+                    idx_fix=graph.idx_fix,
+                    kick_step=float(config.exploration.downhill_kick_step),
+                )
+                if fast_mode is not None:
+                    fast_p: SysGraph | None = None
+                    fast_p_atoms: Atoms | None = None
+                    for sign in (1, -1):
+                        atoms_try = dimer_res.final_atoms.copy()
+                        atoms_try.info.pop("hashes", None)
+                        atoms_try.positions += sign * fast_mode
+                        try:
+                            with asetools._count_calculator_calls(calc) as fc:
+                                f_lst, f_conv = asetools.call_optimization(
+                                    atoms=atoms_try,
+                                    calc=calc,
+                                    method=str(config.optimizer.method).upper(),
+                                    max_steps=int(config.optimizer.steps),
+                                    fmax=float(config.optimizer.fmax),
+                                    record_trajectory=False,
+                                )
+                            n_force_calls += fc[0]
+                        except Exception:
+                            f_conv = False
+                        if f_conv:
+                            cand_p = graph.update_geometry(
+                                f_lst[-1].positions,
+                                parse_bonds=config.bonds,  # type: ignore
+                                deep=deep_copy,
+                            )
+                            if cand_p.hash != graph.hash:  # type: ignore
+                                fast_p = cand_p
+                                fast_p_atoms = f_lst[-1]
+                                break
+                    if (
+                        fast_p is not None
+                        and fast_p_atoms is not None
+                        and len(fast_p.connected_components) == 1
+                    ):
+                        fixed_ok = True
+                        if not allow_fixed_bonds_change:
+                            bb, mb = graph.bond_difference(fast_p)
+                            if np.any(
+                                np.isin(np.asarray(bb + mb), fast_p.idx_fix)
+                            ):
+                                fixed_ok = False
+                        if fixed_ok:
+                            if (
+                                fast_p.energy is None
+                                and fast_p_atoms.calc is not None
+                            ):
+                                try:
+                                    fp_f = fast_p_atoms.get_forces(
+                                        apply_constraint=True
+                                    )
+                                    fast_p = fast_p.update_energetics(
+                                        energy=(
+                                            fast_p_atoms.get_potential_energy()
+                                        ),
+                                        fmax=float(
+                                            np.linalg.norm(fp_f, axis=1).max()
+                                        ),
+                                        frequencies=None,
+                                        deep=deep_copy,
+                                    )
+                                except Exception:
+                                    pass
+                            ts_for_fp = ts
+                            if ts_e_cached is not None:
+                                ts_for_fp = ts.update_energetics(
+                                    energy=ts_e_cached,
+                                    fmax=0.0,
+                                    frequencies=None,
+                                    deep=deep_copy,
+                                )
+                            prov_h = _provisional_event_hash(
+                                r=graph,
+                                p=fast_p,
+                                t=ts_for_fp,
+                                g=None,
+                                simplified_threshold=float(
+                                    config.event.simplified_threshold
+                                ),
+                            )
+                            if (
+                                prov_h == cand_sp_hash
+                                and _matches_known_fingerprint(
+                                    prov_h,
+                                    known_events,
+                                    r=graph,
+                                    p=fast_p,
+                                    t=ts_for_fp,
+                                    g=None,
+                                    energy_tol=float(
+                                        config.exploration.pre_vib_energy_tol
+                                    ),
+                                )
+                            ):
+                                return DimerComputeDetail(
+                                    event_or_msg=None,
+                                    graph_label=graph_label,
+                                    trajectory=dimer_lst,
+                                    cost_time=perf_counter() - start,
+                                    matched_event_hash=prov_h,
+                                    is_pre_vib_old=True,
+                                    is_pre_ts_vib_old=True,
+                                    early_angle_deg=dimer_res.early_angle_deg,
+                                    audit_candidate_hash=(
+                                        dimer_res.audit_candidate_hash
+                                    ),
+                                    n_force_calls=n_force_calls,
+                                    ts_disp_flat=pre_ts_disp_flat,
+                                    ts_mode_flat=dimer_mode_flat,
+                                )
+
+    # -----------------------------------------
     #       analyze frequencies & check (conservative: always validate TS)
     # -----------------------------------------
     try:
         with asetools._count_calculator_calls(calc) as vib_calls:
             ts, vib_modes = __helper_vibration(
-                result_atoms=dimer_res.final_atoms.copy(),
+                result_atoms=dimer_res.final_atoms,
                 result_label=graph_label,
                 deep_copy=deep_copy,
                 check_minima=False,
@@ -552,24 +935,28 @@ def helper_dimer_detailed(
                 config=config,
                 start=start,
                 result=ts,
+                vib_indices=base_vib_indices,
             )
         n_force_calls += vib_calls[0]
     except Exception as e:
         return _fail(e, dimer_lst, audit_cand=dimer_res.audit_candidate_hash)
 
-    ts_disp_flat = (ts.positions - graph.positions)[mask].reshape(-1).copy()
+    ts_disp_flat = pre_ts_disp_flat
     ts_mode_flat = (
         np.asarray(vib_modes[0], dtype=float)[mask].reshape(-1).copy()
     )
 
     # -----------------------------------------
-    #        descend the minimum mode (normalized physical step)
+    #  descend the minimum mode (normalized & oriented away from R)
     # -----------------------------------------
-    raw_mode = np.asarray(vib_modes[0], dtype=float).copy()
-    if len(graph.idx_fix) > 0:
-        raw_mode[graph.idx_fix] = 0.0
-    mode_norm = float(np.linalg.norm(raw_mode))
-    if mode_norm < 1e-12:
+    mode = _orient_downhill_mode(
+        vib_modes[0],
+        ts_positions=ts.positions,
+        r_positions=graph.positions,
+        idx_fix=graph.idx_fix,
+        kick_step=float(config.exploration.downhill_kick_step),
+    )
+    if mode is None:
         return _fail(
             HelperException(
                 msg="zero imaginary mode norm for downhill kick",
@@ -578,8 +965,6 @@ def helper_dimer_detailed(
             dimer_lst,
             audit_cand=dimer_res.audit_candidate_hash,
         )
-    kick_step = float(config.exploration.downhill_kick_step)
-    mode = (raw_mode / mode_norm) * kick_step
 
     product_result: SysGraph | None = None
     product_atoms: Atoms | None = None
@@ -596,6 +981,7 @@ def helper_dimer_detailed(
                     method=str(config.optimizer.method).upper(),
                     max_steps=int(config.optimizer.steps),
                     fmax=float(config.optimizer.fmax),
+                    record_trajectory=record_trajectory,
                 )
             n_force_calls += opt_calls[0]
         except Exception:
@@ -795,6 +1181,7 @@ def helper_dimer_detailed(
                 is_pre_vib_old=True,
                 early_angle_deg=dimer_res.early_angle_deg,
                 audit_candidate_hash=dimer_res.audit_candidate_hash,
+                pre_ts_vib_audit_candidate_hash=pre_ts_vib_audit_cand,
                 n_force_calls=n_force_calls,
                 ts_disp_flat=ts_disp_flat,
                 ts_mode_flat=ts_mode_flat,
@@ -803,6 +1190,21 @@ def helper_dimer_detailed(
     # -----------------------------------------
     # call vibration for product
     # -----------------------------------------
+    if base_vib_indices is None:
+        product_vib_indices = None
+    elif gas is not None:
+        orig_to_new = {
+            int(orig): new_i for new_i, orig in enumerate(conn_comp[0])
+        }
+        mapped = [
+            orig_to_new[int(i)]
+            for i in base_vib_indices
+            if int(i) in orig_to_new
+        ]
+        product_vib_indices = np.asarray(mapped, dtype=int) if mapped else None
+    else:
+        product_vib_indices = base_vib_indices
+
     try:
         with asetools._count_calculator_calls(calc) as p_vib_calls:
             product_result, _ = __helper_vibration(
@@ -814,6 +1216,7 @@ def helper_dimer_detailed(
                 check_ts=False,
                 config=config,
                 start=start,
+                vib_indices=product_vib_indices,
             )
         n_force_calls += p_vib_calls[0]
         rxn: Reaction | Desorption
@@ -834,6 +1237,7 @@ def helper_dimer_detailed(
             cost_time=perf_counter() - start,
             early_angle_deg=dimer_res.early_angle_deg,
             audit_candidate_hash=dimer_res.audit_candidate_hash,
+            pre_ts_vib_audit_candidate_hash=pre_ts_vib_audit_cand,
             already_simplified=already_simplified,
             n_force_calls=n_force_calls,
             ts_disp_flat=ts_disp_flat,
@@ -957,6 +1361,15 @@ def helper_neb(
     #       call NEB for TS search
     # -----------------------------------------
     neb_lst: list[Atoms] = []
+    keep_traj = bool(
+        getattr(config, "debug", False)
+        or getattr(config.exploration, "record_trajectories", False)
+    )
+    initial_opt = (
+        graph.energy is not None
+        and graph.fmax is not None
+        and float(graph.fmax) <= float(config.event.max_force)
+    )
     try:
         neb_lst, coveraged = asetools.call_neb(
             atoms=initial_atoms,
@@ -967,6 +1380,9 @@ def helper_neb(
             max_steps=int(config.optimizer.steps),
             fmax=float(config.event.max_force),
             calc_factory=lambda: hydra_parse(config.calculator, Calculator),  # type: ignore
+            calculators=get_neb_calculators(config, int(nimages)),
+            initial_optimized=initial_opt,
+            record_trajectory=keep_traj,
             **kwargs,
         )
     except Exception as e:
@@ -1038,9 +1454,14 @@ def helper_neb(
     # -----------------------------------------
     #       analyze frequencies & check
     # -----------------------------------------
+    neb_vib_indices = compute_vib_indices(
+        graph,
+        vib_mode=str(getattr(config.event, "vib_mode", "all")),
+        vib_radius=float(getattr(config.event, "vib_radius", -1.0)),
+    )
     try:
         ts, _ = __helper_vibration(
-            result_atoms=band[idx_ts].copy(),
+            result_atoms=band[idx_ts],
             result_label=graph_label,
             deep_copy=deep_copy,
             check_minima=False,
@@ -1048,12 +1469,13 @@ def helper_neb(
             config=config,
             start=start,
             result=ts,
+            vib_indices=neb_vib_indices,
         )
     except Exception as e:
         return fail(e)
     try:
         product, _ = __helper_vibration(
-            result_atoms=band[-1].copy(),
+            result_atoms=band[-1],
             result_label=graph_label,
             result=product,
             deep_copy=deep_copy,
@@ -1061,6 +1483,7 @@ def helper_neb(
             check_ts=False,
             config=config,
             start=start,
+            vib_indices=neb_vib_indices,
         )
     except Exception as e:
         return fail(e)
@@ -1128,6 +1551,21 @@ def helper_adsorption_detailed(
         bool(config.exploration.skip_product_vib_on_known)
         and known_events is not None
     )
+    base_ads_vib = compute_vib_indices(
+        graph,
+        vib_mode=str(getattr(config.event, "vib_mode", "all")),
+        vib_radius=float(getattr(config.event, "vib_radius", -1.0)),
+    )
+    ads_p_vib = (
+        np.concatenate(
+            [
+                base_ads_vib,
+                np.arange(len(graph), len(init_graph), dtype=int),
+            ]
+        )
+        if base_ads_vib is not None
+        else None
+    )
 
     product_result, (_, lst), _ = helper_optimization(
         config=config,
@@ -1139,7 +1577,7 @@ def helper_adsorption_detailed(
                 allow_hash_change=True,
                 raise_when_fail=False,
                 deep_copy=deep_copy,
-                run_vibration=not use_pre_vib_dedup,
+                run_vibration=False,
             )
         ),
     )
@@ -1197,26 +1635,27 @@ def helper_adsorption_detailed(
                 matched_event_hash=prov_hash,
                 is_pre_vib_old=True,
             )
-        try:
-            product_result, _ = __helper_vibration(
-                result_atoms=lst[-1].copy(),
-                result_label=graph_label,
-                result=product_result,
-                deep_copy=deep_copy,
-                check_minima=True,
-                check_ts=False,
-                config=config,
-                start=start,
-            )
-        except Exception as e:
-            if raise_when_fail:
-                raise e
-            return AdsorptionComputeDetail(
-                event_or_msg=str(e),
-                graph_label=graph_label,
-                trajectory=lst,
-                cost_time=perf_counter() - start,
-            )
+    try:
+        product_result, _ = __helper_vibration(
+            result_atoms=lst[-1],
+            result_label=graph_label,
+            result=product_result,
+            deep_copy=deep_copy,
+            check_minima=True,
+            check_ts=False,
+            config=config,
+            start=start,
+            vib_indices=ads_p_vib,
+        )
+    except Exception as e:
+        if raise_when_fail:
+            raise e
+        return AdsorptionComputeDetail(
+            event_or_msg=str(e),
+            graph_label=graph_label,
+            trajectory=lst,
+            cost_time=perf_counter() - start,
+        )
 
     try:
         rxn = Adsorption(R=graph, P=product_result, G=gas)
@@ -1341,6 +1780,69 @@ def record_reconstruction(
     return True, delta, limit
 
 
+@dc.dataclass(frozen=True)
+class SystemMatchSignature:
+    """Fast zero-false-negative pre-filter signature for a ``System``."""
+
+    natoms: int
+    elem_counts: dict[int, int]
+    color_counts: dict[str, int] | None
+    nbonds: int
+
+
+def system_match_signature(system: System) -> SystemMatchSignature | None:
+    """Compute element/color multiset & bond count for ``system`` once."""
+    numbers = getattr(system, "numbers", None)
+    if numbers is None:
+        return None
+    elem_counts = Counter(int(z) for z in numbers)
+    raw_colors = getattr(system, "_BondGraph__COLOR", None)
+    color_counts = (
+        Counter(str(c) for c in raw_colors) if raw_colors is not None else None
+    )
+    pair = getattr(system, "pair", None)
+    nbonds = len(pair) if pair is not None else 0
+    return SystemMatchSignature(
+        natoms=int(len(numbers)),
+        elem_counts=dict(elem_counts),
+        color_counts=dict(color_counts) if color_counts is not None else None,
+        nbonds=int(nbonds),
+    )
+
+
+def pattern_can_match_system(
+    sys_sig: SystemMatchSignature | None,
+    pattern: SysGraph,
+    tolerance: float = 0.0,
+) -> bool:
+    """Zero-false-negative pre-filter before LAD subgraph matching.
+
+    Checks necessary multiset conditions valid under both exact (``tol == 0``)
+    and tolerant ITLEE (``tol > 0``) matching so impossible patterns are
+    rejected in microseconds without invoking igraph/LAD.
+    """
+    if sys_sig is None:
+        return True
+    pat_numbers = getattr(pattern, "numbers", None)
+    if pat_numbers is None:
+        return True
+    if int(len(pat_numbers)) > sys_sig.natoms:
+        return False
+    for z, cnt in Counter(int(x) for x in pat_numbers).items():
+        if sys_sig.elem_counts.get(z, 0) < cnt:
+            return False
+    if float(tolerance) <= 0.0:
+        pat_pair = getattr(pattern, "pair", None)
+        if pat_pair is not None and len(pat_pair) > sys_sig.nbonds:
+            return False
+        pat_colors = getattr(pattern, "_BondGraph__COLOR", None)
+        if pat_colors is not None and sys_sig.color_counts is not None:
+            for col, cnt in Counter(str(c) for c in pat_colors).items():
+                if sys_sig.color_counts.get(col, 0) < cnt:
+                    return False
+    return True
+
+
 def compute_match(
     config: Config,
     system: System,
@@ -1348,12 +1850,16 @@ def compute_match(
     rxn_key: str,
     pattern: SysGraph,
     tolerance: float = 0.0,
+    sys_sig: SystemMatchSignature | None = None,
 ) -> tuple[str, bool, np.ndarray | None]:
     """Match a system against a pre-read reaction pattern.
 
     `tolerance` is the per-cluster ITLEE delta (0 disables tolerant
     matching); callers resolve it so that local and Ray paths agree.
     """
+    sig = sys_sig if sys_sig is not None else system_match_signature(system)
+    if not pattern_can_match_system(sig, pattern, tolerance=tolerance):
+        return rxn_key, rxn_is_forward, None
     _, allow_reflection, max_branches = _geometry_settings(config)
     result = system.get_match_mode(  # type: ignore
         pattern=pattern,
@@ -1370,17 +1876,42 @@ def compute_match(
     return rxn_key, rxn_is_forward, result
 
 
+def compute_match_unique_chunk(
+    config: Config,
+    system: System,
+    unique_specs: Sequence[tuple[str, float]],
+    pattern_store: Mapping[str, SysGraph],
+) -> list[tuple[str, float, np.ndarray | None]]:
+    """Match deduplicated ``(pat_key, tolerance)`` pairs against ``system``."""
+    sys_sig = system_match_signature(system)
+    out: list[tuple[str, float, np.ndarray | None]] = []
+    for pat_key, tol in unique_specs:
+        pattern = pattern_store[pat_key]
+        _, _, res = compute_match(
+            config=config,
+            system=system,
+            rxn_is_forward=True,
+            rxn_key=pat_key,
+            pattern=pattern,
+            tolerance=tol,
+            sys_sig=sys_sig,
+        )
+        out.append((pat_key, tol, res))
+    return out
+
+
 def compute_apply(
     config: Config,
     system: System | Atoms,
     rxn_key: str,
     forward: bool,
     match_mode: np.ndarray | None,
-    rxn: EventBase,
+    rxn: EventBase | ApplyPayload,
     raise_when_fail: bool = True,
     tolerance: float = 0.0,
+    sys_sig: SystemMatchSignature | None = None,
 ) -> tuple[str, bool, Atoms | str, float]:
-    """Apply a pre-read reaction to a system.
+    """Apply a pre-read reaction (or TS-free ``ApplyPayload``) to a system.
 
     When `match_mode` is None and `tolerance > 0`, a tolerant graph match
     is performed first; see `compute_match` for `tolerance`.
@@ -1389,6 +1920,23 @@ def compute_apply(
         rxn = rxn.reversed
     try:
         if match_mode is None:
+            if isinstance(system, System):
+                sig = (
+                    sys_sig
+                    if sys_sig is not None
+                    else system_match_signature(system)
+                )
+                if not pattern_can_match_system(
+                    sig, rxn.R, tolerance=tolerance
+                ):
+                    msg = (
+                        "no tolerant graph match"
+                        if tolerance > 0
+                        else "no graph match"
+                    )
+                    if raise_when_fail:
+                        raise ValueError(msg)
+                    return rxn_key, forward, msg, np.inf
             if tolerance > 0:
                 assert isinstance(system, System)
                 _, allow_reflection, max_branches = _geometry_settings(config)
@@ -1420,6 +1968,87 @@ def compute_apply(
             raise e
         else:
             return rxn_key, forward, str(e), np.inf
+
+
+def compute_apply_chunk(
+    config: Config,
+    system: System | Atoms,
+    chunk_specs: Sequence[tuple[str, bool, np.ndarray | None]],
+    event_store: Mapping[str, EventBase | ApplyPayload],
+    tolerance_store: Mapping[str, float],
+    *,
+    raise_when_fail: bool = False,
+    parse_new_system: bool = False,
+) -> list[tuple[str, bool, Atoms | System | str, float]]:
+    """Apply a chunk of reactions to ``system`` with local match reuse.
+
+    When ``match_mode`` is ``None`` for multiple reactions sharing the exact
+    same reactant pattern key and tolerance within this chunk, LAD subgraph
+    matching is executed only once and reused across all of them.
+    """
+    sys_sig = (
+        system_match_signature(system) if isinstance(system, System) else None
+    )
+    local_match_cache: dict[tuple[str, float], np.ndarray | None] = {}
+    _, allow_reflection, max_branches = _geometry_settings(config)
+    results: list[tuple[str, bool, Atoms | System | str, float]] = []
+
+    for rxn_key, forward, match_mode in chunk_specs:
+        ev = event_store[rxn_key]
+        tol = float(tolerance_store.get(rxn_key, 0.0))
+        eff_match = match_mode
+        if eff_match is None and isinstance(system, System):
+            pat = ev.R if forward else ev.P
+            pat_key = pat.get_key_for_metadata(use_positions_uuid=True)
+            cache_k = (pat_key, tol)
+            if cache_k not in local_match_cache:
+                if sys_sig is not None and not pattern_can_match_system(
+                    sys_sig, pat, tolerance=tol
+                ):
+                    local_match_cache[cache_k] = None
+                else:
+                    m = system.get_match_mode(  # type: ignore
+                        pattern=pat,
+                        algorithm="lad",
+                        return_match_target=True,
+                        only_number_color=False,
+                        only_count=False,
+                        tolerance=tol if tol > 0 else None,
+                        other_tolerance=tol if tol > 0 else None,
+                        allow_reflection=allow_reflection,
+                        max_branches=max_branches,
+                    )
+                    assert not isinstance(m, int)
+                    local_match_cache[cache_k] = m
+            eff_match = local_match_cache[cache_k]
+            if eff_match is None:
+                msg = "no tolerant graph match" if tol > 0 else "no graph match"
+                if raise_when_fail:
+                    raise ValueError(msg)
+                results.append((rxn_key, forward, msg, np.inf))
+                continue
+
+        rk, fwd, apply_res, rmsd = compute_apply(
+            config=config,
+            system=system,
+            rxn_key=rxn_key,
+            forward=forward,
+            match_mode=eff_match,
+            rxn=ev,
+            raise_when_fail=raise_when_fail,
+            tolerance=tol,
+            sys_sig=sys_sig,
+        )
+        if parse_new_system and isinstance(apply_res, Atoms):
+            parsed: Atoms | System = System.from_ase(
+                apply_res,
+                parse_bonds=config.bonds,  # type: ignore
+                parse_atoms_is_outer_or_not=True,
+            )
+            results.append((rk, fwd, parsed, rmsd))
+        else:
+            results.append((rk, fwd, apply_res, rmsd))
+    return results
 
 
 def helper_match(

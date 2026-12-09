@@ -10,6 +10,10 @@ from ase import Atoms
 
 from rxnetgen.config import Config
 from rxnetgen.runner.base.rxngen import MatchApplyRecorder
+from rxnetgen.runner.common._helper import (
+    pattern_can_match_system,
+    system_match_signature,
+)
 from graphatoms.system import System
 
 from ._expl import RayExplorationMixin
@@ -114,10 +118,10 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         if not needed_rxns:
             return dct
 
-        event_store, tol_store = actor_call(
-            self.actor, "export_apply_bundle", sorted(needed_rxns)
+        payload_store, tol_store = actor_call(
+            self.actor, "export_apply_bundle_light", sorted(needed_rxns)
         )
-        event_ref = ray.put(event_store)
+        event_ref = ray.put(payload_store)
         tol_ref = ray.put(tol_store)
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
@@ -126,11 +130,26 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         work_chunks: list[tuple[str, Any, list[tuple[str, bool, None]]]] = []
         total_pairs = 0
         for sys_key, specs in per_sys_specs.items():
-            sys_ref = ray.put(dct[sys_key])
-            total_pairs += len(specs)
-            for i in range(0, len(specs), chunk_size):
+            sys_obj = dct[sys_key]
+            sys_sig = system_match_signature(sys_obj)
+            rec = record.setdefault(sys_key, set())
+            surviving: list[tuple[str, bool, None]] = []
+            for rxn_key, is_forward, mm in specs:
+                pl = payload_store[rxn_key]
+                pat = pl.R if is_forward else pl.P
+                if not pattern_can_match_system(
+                    sys_sig, pat, tolerance=tol_store[rxn_key]
+                ):
+                    rec.add((rxn_key, is_forward))
+                    continue
+                surviving.append((rxn_key, is_forward, mm))
+            if not surviving:
+                continue
+            sys_ref = ray.put(sys_obj)
+            total_pairs += len(surviving)
+            for i in range(0, len(surviving), chunk_size):
                 work_chunks.append(
-                    (sys_key, sys_ref, specs[i : i + chunk_size])
+                    (sys_key, sys_ref, surviving[i : i + chunk_size])
                 )
 
         self.logger.info(
@@ -151,6 +170,7 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                     tol_ref,
                     meta=sys_key,
                     raise_when_fail=False,
+                    parse_new_system=True,
                 )
                 idx += 1
             for res_chunk, sys_key, exc in pool.wait_batch(
@@ -162,11 +182,15 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                 rec = record.setdefault(sys_key, set())
                 for rxn_key, forward, apply_result, rmsd in res_chunk:
                     rec.add((rxn_key, forward))
-                    if isinstance(apply_result, Atoms):
-                        new_system = System.from_ase(
-                            apply_result,
-                            parse_bonds=self.config.bonds,  # type: ignore
-                            parse_atoms_is_outer_or_not=True,
+                    if isinstance(apply_result, System | Atoms):
+                        new_system = (
+                            apply_result
+                            if isinstance(apply_result, System)
+                            else System.from_ase(
+                                apply_result,
+                                parse_bonds=self.config.bonds,  # type: ignore
+                                parse_atoms_is_outer_or_not=True,
+                            )
                         )
                         new_sys_key = new_system.get_key_for_metadata(False)
                         dct[new_sys_key] = new_system
@@ -183,7 +207,7 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                         )
                     else:
                         raise AssertionError(
-                            "Apply result is not a ase.Atoms/str object. "
+                            "Apply result is not a ase.Atoms/System/str. "
                             f"Its type is {type(apply_result)}."
                         )
 

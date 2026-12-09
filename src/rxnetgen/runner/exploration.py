@@ -165,12 +165,17 @@ class ExplorationBase(_Base):
         known_sps: dict[
             str, tuple[list[str], np.ndarray, np.ndarray | None]
         ] = self.network.scheduler.export_all_known_sps()
+        soft_modes_map: dict[str, np.ndarray] = (
+            self.network.scheduler.export_all_soft_modes()
+        )
         gas_cache: dict[str, Gas] = {
             g.get_key_for_metadata(False): g for g in self.gas_lst
         }
         for gk in list(self.network.db_gas):
             if gk not in gas_cache:
                 gas_cache[gk] = Gas.from_ase(self.network.db_gas[gk])
+        known_events_snap: dict[str, KnownEventFingerprint] = dict(known_events)
+        gas_cache_snap: dict[str, Gas] = dict(gas_cache)
 
         def _enqueue_cluster_exploration(
             cluster: Cluster,
@@ -234,6 +239,9 @@ class ExplorationBase(_Base):
                         for_system=for_sys,
                         start_dir_id=rec.next_dir_id if rec else 0,
                         ip_sps_disabled=(rec.ip_sps_disabled if rec else False),
+                        pre_ts_vib_disabled=(
+                            rec.pre_ts_vib_disabled if rec else False
+                        ),
                     )
 
         # Register already-optimized clusters immediately
@@ -305,7 +313,7 @@ class ExplorationBase(_Base):
                     gas_key=item.gas_key,
                     initial_atoms=item.initial_atoms,
                     for_system=item.for_system,
-                    known_events=dict(known_events),
+                    known_events=known_events_snap,
                     simplify_in_worker=True,
                     deep_copy=True,
                     irun=item.irun,
@@ -320,9 +328,10 @@ class ExplorationBase(_Base):
                 allow_fixed_bonds_change=False,
                 allow_desorption="all",
                 for_system=item.spec.for_system,
-                gas_cache=dict(gas_cache),
-                known_events=dict(known_events),
+                gas_cache=gas_cache_snap,
+                known_events=known_events_snap,
                 known_sps=known_sps.get(item.cluster_key),
+                soft_modes=soft_modes_map.get(item.cluster_key),
                 attempt_spec=item.spec,
                 simplify_in_worker=True,
                 deep_copy=True,
@@ -336,7 +345,7 @@ class ExplorationBase(_Base):
                 futures.append(_submit_item(item))
 
         def _handle_dimer_commit(res: HelperDimerResult) -> None:
-            nonlocal new_since_persist
+            nonlocal new_since_persist, known_events_snap, gas_cache_snap
             ck = res.for_cluster
             state = scheduler.dimer_states.get(ck)
             if state is None:
@@ -369,7 +378,11 @@ class ExplorationBase(_Base):
                     item.is_pre_vib_old and item.matched_event_hash is not None
                 ):
                     ev_hash = item.matched_event_hash
-                    outcome = "old_pre_vib"
+                    outcome = (
+                        "old_pre_ts_vib"
+                        if item.is_pre_ts_vib_old
+                        else "old_pre_vib"
+                    )
                     audit = build_audit_record_for_dimer(
                         item, outcome=outcome, event_hash=ev_hash
                     )
@@ -382,6 +395,7 @@ class ExplorationBase(_Base):
                         persist=False,
                         matched_event_hash=ev_hash,
                         is_pre_vib=True,
+                        is_pre_ts_vib=item.is_pre_ts_vib_old,
                         audit=audit,
                     )
                 elif item.result is not None:
@@ -411,12 +425,15 @@ class ExplorationBase(_Base):
                     )
                     if item.result.G is not None:
                         gk = item.result.G.get_key_for_metadata(False)
-                        gas_cache.setdefault(gk, item.result.G)
+                        if gk not in gas_cache:
+                            gas_cache[gk] = item.result.G
+                            gas_cache_snap = dict(gas_cache)
                     if label.startswith("new"):
                         new_since_persist += 1
                     fp_all = self.network.get_known_event_fingerprints()
-                    if ev_hash in fp_all:
+                    if ev_hash in fp_all and ev_hash not in known_events:
                         known_events[ev_hash] = fp_all[ev_hash]
+                        known_events_snap = dict(known_events)
                 else:
                     outcome = "fail"
                     audit = build_audit_record_for_dimer(item, outcome=outcome)
@@ -430,7 +447,7 @@ class ExplorationBase(_Base):
                         audit=audit,
                     )
 
-                # Audit IP-SPS predictions on audit strides
+                # Audit IP-SPS & pre-TS-vib predictions on audit strides
                 if item.audit_no_ip_sps and item.audit_candidate_hash:
                     is_fp = ev_hash != item.audit_candidate_hash
                     disabled = self.network.record_ip_sps_audit(
@@ -442,6 +459,22 @@ class ExplorationBase(_Base):
                             self._reformat_message(
                                 f"IP-SPS audit false-positive rate > 2% for "
                                 f"{ck}; disabling IP-SPS for this cluster."
+                            )
+                        )
+                if (
+                    item.audit_no_ip_sps
+                    and item.pre_ts_vib_audit_candidate_hash
+                ):
+                    is_fp = ev_hash != item.pre_ts_vib_audit_candidate_hash
+                    disabled = self.network.record_pre_ts_vib_audit(
+                        ck, is_false_positive=is_fp, persist=False
+                    )
+                    if disabled and not state.pre_ts_vib_disabled:
+                        state.pre_ts_vib_disabled = True
+                        self.logger.warning(
+                            self._reformat_message(
+                                "Pre-TS-vib audit false-positive rate > 2% "
+                                f"for {ck}; disabling pre-TS-vib dedup."
                             )
                         )
 
@@ -512,6 +545,8 @@ class ExplorationBase(_Base):
                 late_outcome: AttemptOutcome
                 if late_res.is_early_old:
                     late_outcome = "old_early"
+                elif late_res.is_pre_ts_vib_old:
+                    late_outcome = "old_pre_ts_vib"
                 elif late_res.is_pre_vib_old:
                     late_outcome = "old_pre_vib"
                 elif late_res.result is not None:
@@ -539,6 +574,11 @@ class ExplorationBase(_Base):
                 meta_list = pending_opt_meta.pop(ck, [])
                 if isinstance(future_result.result, Cluster):
                     self.network.write_sysgraph(future_result.result, "cluster")
+                    if future_result.soft_modes is not None:
+                        self.network.set_cluster_soft_modes(
+                            ck, future_result.soft_modes, persist=False
+                        )
+                        soft_modes_map[ck] = future_result.soft_modes
                     if meta_list:
                         _enqueue_cluster_exploration(
                             future_result.result, meta_list
@@ -591,8 +631,9 @@ class ExplorationBase(_Base):
                     if lbl.startswith("new"):
                         new_since_persist += 1
                     fp_all = self.network.get_known_event_fingerprints()
-                    if ev_h in fp_all:
+                    if ev_h in fp_all and ev_h not in known_events:
                         known_events[ev_h] = fp_all[ev_h]
+                        known_events_snap = dict(known_events)
                 else:
                     audit = build_audit_record_for_adsorption(
                         future_result,

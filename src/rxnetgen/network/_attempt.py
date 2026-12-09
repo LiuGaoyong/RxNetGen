@@ -20,7 +20,9 @@ __all__ = [
     "KnownSaddleVector",
     "compute_dimer_mask",
     "compute_event_fingerprint",
+    "compute_vib_indices",
     "derive_attempt_seed",
+    "extract_soft_modes",
     "generate_initial_displacement",
 ]
 
@@ -29,6 +31,7 @@ AttemptOutcome = Literal[
     "new",
     "old",
     "old_pre_vib",
+    "old_pre_ts_vib",
     "old_early",
     "fail",
     "skip",
@@ -46,6 +49,7 @@ class AttemptSpec:
     strategy: str = "gauss_seeded"
     audit_no_ip_sps: bool = False
     effective_thetacutoff: float = -1.0
+    pre_ts_vib_disabled: bool = False
     for_system: str = ""
 
 
@@ -172,20 +176,79 @@ def compute_dimer_mask(graph: SysGraph) -> np.ndarray:
     return mask
 
 
+def compute_vib_indices(
+    graph: SysGraph,
+    *,
+    vib_mode: str = "all",
+    vib_radius: float = -1.0,
+) -> np.ndarray | None:
+    """Return cluster-consistent atom indices to vibrate, or ``None`` for all.
+
+    Always returns ``None`` for gas molecules or when ``vib_mode == "all"``.
+    For ``"dimer_mask"`` and ``"radius"``, the returned subset must be computed
+    from the reactant ``Cluster`` and reused verbatim across ``R``, ``TS``, and
+    ``P`` so harmonic vibrational free energies remain strictly consistent.
+    """
+    mode = str(vib_mode).lower()
+    if mode == "all":
+        return None
+    if graph.__class__.__name__ == "Gas":
+        return None
+    if mode == "dimer_mask":
+        idx = np.flatnonzero(compute_dimer_mask(graph))
+        return idx if len(idx) > 0 else None
+    if mode == "radius":
+        radius = float(vib_radius)
+        if radius <= 0.0:
+            raise ValueError(
+                f"vib_radius must be > 0 when vib_mode='radius', got {radius}."
+            )
+        non_fix = np.ones(graph.natoms, dtype=bool)
+        if len(graph.idx_fix) != 0:
+            non_fix[np.asarray(graph.idx_fix, dtype=int)] = False
+        core = (
+            np.asarray(graph.idx_core, dtype=int).reshape(-1)
+            if getattr(graph, "idx_core", None) is not None
+            else np.asarray([], dtype=int)
+        )
+        if len(core) == 0:
+            idx = np.flatnonzero(non_fix)
+            return idx if len(idx) > 0 else None
+        pos = np.asarray(graph.positions, dtype=float)
+        # Minimum Euclidean distance to any core atom (cluster is unwrapped).
+        diff = pos[:, None, :] - pos[None, core, :]
+        min_dist = np.min(np.linalg.norm(diff, axis=2), axis=1)
+        selected = non_fix & (min_dist <= radius)
+        # Always include core and adsorbate atoms that are not fixed.
+        selected[core] = non_fix[core]
+        is_ads = getattr(graph, "is_adsorbate", None)
+        if is_ads is not None:
+            selected |= non_fix & np.asarray(is_ads, dtype=bool)
+        idx = np.flatnonzero(selected)
+        return idx if len(idx) > 0 else None
+    raise ValueError(
+        f"Unsupported vib_mode {vib_mode!r}. "
+        "Choose 'all', 'dimer_mask', or 'radius'."
+    )
+
+
 def generate_initial_displacement(
     graph: SysGraph,
     spec: AttemptSpec,
     *,
     gauss_std: float = 0.1,
+    soft_modes: np.ndarray | None = None,
+    local_bank_disp_std: float = 0.10,
+    local_bank_gauss_ratio: float = 0.25,
 ) -> np.ndarray | None:
     """Generate a deterministic initial displacement matrix for a dimer attempt.
 
-    Returns ``None`` when ``spec.seed is None`` (falling back to ASE's default
-    random displacement).
+    Returns ``None`` when ``spec.seed is None`` and strategy is
+    ``"gauss_seeded"`` (falling back to ASE's default random displacement).
     """
-    if spec.seed is None:
-        return None
     if spec.strategy == "gauss_seeded":
+        if spec.seed is None:
+            return None
         rng = np.random.default_rng(spec.seed)
         mask = compute_dimer_mask(graph)
         disp = np.zeros((graph.natoms, 3), dtype=float)
@@ -197,4 +260,17 @@ def generate_initial_displacement(
                 size=(n_free, 3),
             )
         return disp
+    if spec.strategy == "local_bank":
+        from rxnetgen.network._seed_bank import generate_local_bank_displacement
+
+        return generate_local_bank_displacement(
+            graph,
+            spec,
+            soft_modes=soft_modes,
+            disp_std=float(local_bank_disp_std),
+            gauss_ratio=float(local_bank_gauss_ratio),
+        )
     raise ValueError(f"Unsupported seed_strategy: {spec.strategy!r}")
+
+
+from rxnetgen.network._seed_bank import extract_soft_modes  # noqa: E402

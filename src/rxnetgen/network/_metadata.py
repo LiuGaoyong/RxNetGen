@@ -64,7 +64,11 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
             v1 = getattr(self, k)
             v2 = getattr(config, k)
             if not isinstance(v1, dict):
-                assert v1 == v2 or np.isclose(v1, v2), msg.format(k, v1, v2)
+                if isinstance(v1, (str, bool)) or isinstance(v2, (str, bool)):
+                    same = v1 == v2
+                else:
+                    same = v1 == v2 or bool(np.isclose(v1, v2))
+                assert same, msg.format(k, v1, v2)
             else:
                 for kk, vv1 in v1.items():
                     assert kk in v2.keys(), msg.format(k + "." + kk, vv1, None)

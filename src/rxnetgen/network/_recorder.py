@@ -58,6 +58,7 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
     )
     early_old: pydantic.NonNegativeInt = 0
     pre_vib_old: pydantic.NonNegativeInt = 0
+    pre_ts_vib_old: pydantic.NonNegativeInt = 0
     batch_new_counts: list[pydantic.NonNegativeInt] = pydantic.Field(
         default_factory=list
     )
@@ -67,6 +68,9 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
     ip_sps_disabled: bool = False
     ip_sps_audit_total: pydantic.NonNegativeInt = 0
     ip_sps_audit_false_pos: pydantic.NonNegativeInt = 0
+    pre_ts_vib_disabled: bool = False
+    pre_ts_vib_audit_total: pydantic.NonNegativeInt = 0
+    pre_ts_vib_audit_false_pos: pydantic.NonNegativeInt = 0
 
     def min_hit_count(self) -> int:
         """Return the minimum hit count among events seen on this cluster."""
@@ -161,6 +165,7 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         *,
         early: bool = False,
         pre_vib: bool = False,
+        pre_ts_vib: bool = False,
     ) -> Literal["new", "old"]:
         """Record one hit of ``event_hash`` in this cluster's hit spectrum."""
         prev = int(self.hits.get(event_hash, 0))
@@ -173,6 +178,8 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
             self.early_old += 1
         if pre_vib:
             self.pre_vib_old += 1
+        if pre_ts_vib:
+            self.pre_ts_vib_old += 1
         return "old"
 
     def record_batch_summary(self, new_in_batch: int) -> None:
@@ -202,6 +209,19 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         ):
             self.ip_sps_disabled = True
         return self.ip_sps_disabled
+
+    def record_pre_ts_vib_audit(self, *, is_false_positive: bool) -> bool:
+        """Record one pre-TS-vib audit check; disable if FP rate > 2%."""
+        self.pre_ts_vib_audit_total += 1
+        if is_false_positive:
+            self.pre_ts_vib_audit_false_pos += 1
+        if (
+            self.pre_ts_vib_audit_false_pos > 0
+            and (self.pre_ts_vib_audit_false_pos / self.pre_ts_vib_audit_total)
+            > 0.02
+        ):
+            self.pre_ts_vib_disabled = True
+        return self.pre_ts_vib_disabled
 
 
 class RecorderInfo(RecorderItemBase):

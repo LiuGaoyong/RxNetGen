@@ -5,6 +5,7 @@ from rxnetgen.parallel._base import (
     MultiprocessingExecutor,
     ParallelExecutorABC,
     SerialExecutor,
+    pin_worker_threads,
 )
 from rxnetgen.parallel._ray import RayExecutor, ray
 
@@ -13,6 +14,7 @@ __all__ = [
     "MultiprocessingExecutor",
     "ParallelExecutorABC",
     "get_executor",
+    "pin_worker_threads",
 ]
 EXECUTOR_BACKENDS = [
     "serial",
@@ -44,15 +46,27 @@ def get_executor(
     backend = str(backend).lower()
     if backend in ("ray",):
         return RayExecutor(nworkers=nworkers, **kwargs)  # type: ignore[arg-type]
-    # `ncpus_for_tasks` only applies to the ray backend; `RunnerABC` passes
-    # it unconditionally, so drop it for the other backends instead of
-    # forwarding it to `ProcessPoolExecutor`.
-    kwargs.pop("ncpus_for_tasks", None)
+    # `ncpus_for_tasks` / `pin_worker_threads` control per-worker threading.
+    ncpus_for_tasks = kwargs.pop("ncpus_for_tasks", None)
+    pin_threads = kwargs.pop("pin_worker_threads", True)
     if backend in ("serial",):
         return SerialExecutor(**kwargs)  # type: ignore[call-arg]
     elif backend in ("multiprocessing",):
         if nworkers is None or nworkers <= 0:
             nworkers = None
+        if pin_threads and "worker_ncpus" not in kwargs:
+            import os
+
+            eff_workers = (
+                nworkers if nworkers is not None else (os.cpu_count() or 1)
+            )
+            if eff_workers > 1:
+                if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0:
+                    kwargs["worker_ncpus"] = int(ncpus_for_tasks)
+                else:
+                    kwargs["worker_ncpus"] = max(
+                        1, (os.cpu_count() or 1) // eff_workers
+                    )
         return MultiprocessingExecutor(nworkers=nworkers, **kwargs)  # type: ignore[call-arg]
     else:
         raise ValueError(

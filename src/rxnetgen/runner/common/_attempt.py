@@ -9,7 +9,9 @@ from rxnetgen.network._attempt import (
     KnownSaddleVector,
     compute_dimer_mask,
     compute_event_fingerprint,
+    compute_vib_indices,
     derive_attempt_seed,
+    extract_soft_modes,
     generate_initial_displacement,
 )
 
@@ -22,6 +24,8 @@ __all__ = [
     "KnownSaddleVector",
     "compute_dimer_mask",
     "compute_event_fingerprint",
+    "compute_vib_indices",
     "derive_attempt_seed",
+    "extract_soft_modes",
     "generate_initial_displacement",
 ]

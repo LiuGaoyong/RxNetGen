@@ -18,10 +18,12 @@ from graphatoms.system import Cluster, Gas, SysGraph, System
 
 from rxnetgen.config import Config
 from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
-from rxnetgen.reaction import EventBase
+from rxnetgen.parallel._base import pin_worker_threads
+from rxnetgen.reaction import ApplyPayload, EventBase
 from rxnetgen.runner.common._helper import (
-    compute_apply,
+    compute_apply_chunk,
     compute_match,
+    compute_match_unique_chunk,
     get_calculator,
 )
 from rxnetgen.runner.common._helper_tasks import (
@@ -66,32 +68,39 @@ def _run_match_chunk_impl(
     return results
 
 
+def _run_match_unique_chunk_impl(
+    config: Config,
+    system: System,
+    unique_specs: list[tuple[str, float]],
+    pattern_store: Mapping[str, SysGraph],
+) -> list[tuple[str, float, np.ndarray | None]]:
+    return compute_match_unique_chunk(
+        config=config,
+        system=system,
+        unique_specs=unique_specs,
+        pattern_store=pattern_store,
+    )
+
+
 def _run_apply_chunk_impl(
     config: Config,
     system: System | Atoms,
     chunk_specs: list[tuple[str, bool, np.ndarray | None]],
-    event_store: Mapping[str, EventBase],
+    event_store: Mapping[str, EventBase | ApplyPayload],
     tolerance_store: Mapping[str, float],
     *,
     raise_when_fail: bool = False,
-) -> list[tuple[str, bool, Atoms | str, float]]:
-    results: list[tuple[str, bool, Atoms | str, float]] = []
-    for rxn_key, forward, match_mode in chunk_specs:
-        rxn = event_store[rxn_key]
-        tol = float(tolerance_store.get(rxn_key, 0.0))
-        results.append(
-            compute_apply(
-                config=config,
-                system=system,
-                rxn_key=rxn_key,
-                forward=forward,
-                match_mode=match_mode,
-                rxn=rxn,
-                raise_when_fail=raise_when_fail,
-                tolerance=tol,
-            )
-        )
-    return results
+    parse_new_system: bool = False,
+) -> list[tuple[str, bool, Atoms | System | str, float]]:
+    return compute_apply_chunk(
+        config=config,
+        system=system,
+        chunk_specs=chunk_specs,
+        event_store=event_store,
+        tolerance_store=tolerance_store,
+        raise_when_fail=raise_when_fail,
+        parse_new_system=parse_new_system,
+    )
 
 
 @ray.remote
@@ -100,6 +109,9 @@ class _RayComputeWorker:
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        if bool(getattr(config, "pin_worker_threads", True)):
+            ncpus = max(1, int(getattr(config, "parallel_ncpus_for_tasks", 1)))
+            pin_worker_threads(ncpus)
         # Eagerly warm the per-process calculator cache when possible.
         try:
             get_calculator(config)
@@ -135,6 +147,7 @@ class _RayComputeWorker:
         known_events: Mapping[str, KnownEventFingerprint] | None = None,
         known_sps: tuple[list[str], np.ndarray, np.ndarray | None]
         | None = None,
+        soft_modes: np.ndarray | None = None,
         gas_cache: Mapping[str, Gas] | None = None,
         for_system: str = "",
         allow_fixed_bonds_change: bool = False,
@@ -149,6 +162,7 @@ class _RayComputeWorker:
             attempt_spec=attempt_spec,
             known_events=known_events,
             known_sps=known_sps,
+            soft_modes=soft_modes,
             gas_cache=gas_cache,
             for_system=for_system,
             allow_fixed_bonds_change=allow_fixed_bonds_change,
@@ -227,15 +241,29 @@ class _RayComputeWorker:
             pattern_store,
         )
 
+    def run_match_unique_chunk(
+        self,
+        system: System,
+        unique_specs: list[tuple[str, float]],
+        pattern_store: Mapping[str, SysGraph],
+    ) -> list[tuple[str, float, np.ndarray | None]]:
+        return _run_match_unique_chunk_impl(
+            self._config,
+            system,
+            unique_specs,
+            pattern_store,
+        )
+
     def run_apply_chunk(
         self,
         system: System | Atoms,
         chunk_specs: list[tuple[str, bool, np.ndarray | None]],
-        event_store: Mapping[str, EventBase],
+        event_store: Mapping[str, EventBase | ApplyPayload],
         tolerance_store: Mapping[str, float],
         *,
         raise_when_fail: bool = False,
-    ) -> list[tuple[str, bool, Atoms | str, float]]:
+        parse_new_system: bool = False,
+    ) -> list[tuple[str, bool, Atoms | System | str, float]]:
         return _run_apply_chunk_impl(
             self._config,
             system,
@@ -243,6 +271,7 @@ class _RayComputeWorker:
             event_store,
             tolerance_store,
             raise_when_fail=raise_when_fail,
+            parse_new_system=parse_new_system,
         )
 
 
@@ -476,6 +505,7 @@ class StatelessRayDispatcher(ComputePoolProtocol):
             pure_task_apply_chunk,
             pure_task_dimer,
             pure_task_match_chunk,
+            pure_task_match_unique_chunk,
             pure_task_neb,
             pure_task_optimization,
         )
@@ -497,6 +527,7 @@ class StatelessRayDispatcher(ComputePoolProtocol):
             "run_adsorption": pure_task_adsorption,
             "run_neb": pure_task_neb,
             "run_match_chunk": pure_task_match_chunk,
+            "run_match_unique_chunk": pure_task_match_unique_chunk,
             "run_apply_chunk": pure_task_apply_chunk,
         }
         self._inflight: dict[Any, Any] = {}

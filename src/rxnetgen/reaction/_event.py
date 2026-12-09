@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import dataclasses as dc
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self, override
 
@@ -700,6 +701,123 @@ class EventInfo(BaseModel):
             dE=event.get_dE(temperature),
             for_cluster=for_cluster,
             for_system=for_system,
+        )
+
+
+@dc.dataclass(frozen=True)
+class ApplyPayload:
+    """Lightweight TS-free payload for applying an event to a system.
+
+    Avoids loading transition-state graphs from disk (or sending them over Ray)
+    during ``apply()``, which only depends on ``R``, ``P``, and optional ``G``.
+    """
+
+    R: SysGraph
+    P: SysGraph
+    G: Gas | None = None
+
+    @property
+    def reversed(self) -> ApplyPayload:
+        return ApplyPayload(R=self.P, P=self.R, G=self.G)
+
+    def _align_to_atoms(
+        self,
+        atoms: Atoms,
+        matched_indxs: list[int] | np.ndarray,
+    ) -> tuple[np.ndarray, Any, np.ndarray, np.ndarray, float]:
+        matched = np.asarray(matched_indxs, dtype=int).flatten()
+        assert len(matched) == len(atoms)
+        assert isinstance(atoms, Atoms)
+        n_r = len(self.R)
+        sel = (matched >= 0) & (matched < n_r)
+        if np.count_nonzero(sel) != n_r or len(np.unique(matched[sel])) != n_r:
+            raise ValueError(
+                "Each reactant atom must be matched to exactly one atom."
+            )
+        _i = np.empty(n_r, dtype=int)
+        _i[matched[sel]] = np.flatnonzero(sel)
+        pos_r = self.R.positions
+        pos_sys = atoms.positions[_i, :]
+        rot, _, rmsd = kabsch(A=pos_r, B=pos_sys)
+        centroid_r = np.mean(pos_r, axis=0)
+        centroid_sys = np.mean(pos_sys, axis=0)
+        return _i, rot, centroid_r, centroid_sys, float(rmsd)
+
+    def apply_once(
+        self,
+        atoms: Atoms,
+        matched_indxs: list[int] | np.ndarray,
+        info: dict[str, Any] | None = None,
+    ) -> tuple[Atoms, float]:
+        if self.G is not None:
+            from rxnetgen.reaction.xxsorption import Adsorption, Desorption
+
+            ev: EventBase
+            if len(self.R) < len(self.P):
+                ev = Adsorption(R=self.R, P=self.P, G=self.G)
+            else:
+                ev = Desorption(R=self.R, P=self.P, G=self.G)
+            return ev.apply_once(
+                atoms=atoms, matched_indxs=matched_indxs, info=info
+            )
+        if info is None:
+            info = {}
+        _i, rot, _, _, rmsd = self._align_to_atoms(atoms, matched_indxs)
+        atoms.info = {}
+        rot_inv = rot.inv()
+        n = min(len(self.R), len(self.P), len(_i))
+        pos_diff = rot_inv.apply(self.P.positions[:n] - self.R.positions[:n])
+        geom = atoms.positions.copy()
+        geom[_i[:n], :] += pos_diff
+        return Atoms(
+            numbers=atoms.numbers,
+            positions=geom,
+            cell=atoms.cell,
+            pbc=atoms.pbc,
+            info=info.copy(),
+        ), rmsd
+
+    def apply(
+        self,
+        atoms: System | Atoms,
+        matched_indxs: list[int] | np.ndarray | None = None,
+    ) -> tuple[Atoms, float]:
+        if matched_indxs is None:
+            assert isinstance(atoms, System), (
+                "The `atoms` should be a System when `matched_indxs` is None."
+            )
+            matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
+        matched_indxs = np.asarray(matched_indxs, dtype=int)
+
+        if not isinstance(atoms, Atoms):
+            atoms = atoms.to_ase(
+                exclude_energetics=True,
+                exclude_bond_attibutes=True,
+            )
+        assert isinstance(atoms, Atoms)
+        info: dict = atoms.info.copy()
+        info.pop("is_outer", None)
+
+        if matched_indxs.ndim == 1:
+            return self.apply_once(
+                matched_indxs=matched_indxs,
+                atoms=atoms,
+                info=info,
+            )
+        if matched_indxs.ndim == 2:
+            res_lst, rmsd_lst = [], []
+            for i in range(len(matched_indxs)):
+                res, rmsd = self.apply_once(
+                    matched_indxs=matched_indxs[i, :],
+                    atoms=atoms,
+                    info=info,
+                )
+                res_lst.append(res)
+                rmsd_lst.append(rmsd)
+            best = int(np.argmin(rmsd_lst))
+            return res_lst[best], rmsd_lst[best]
+        raise ValueError(
+            "The `matched_indxs` should be either a 1D or 2D array."
         )
 
 

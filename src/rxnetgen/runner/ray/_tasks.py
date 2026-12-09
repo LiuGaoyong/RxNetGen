@@ -36,11 +36,15 @@ from rxnetgen.runner.common._helper_tasks import (
     compute_neb,
     compute_optimization,
 )
-from rxnetgen.reaction import EventBase, EventInfo
+from rxnetgen.reaction import EventInfo
 from graphatoms.system import Cluster, Gas, SysGraph, System
 
 from ._actor import RayNetworkActorHandle
-from ._worker_pool import _run_apply_chunk_impl, _run_match_chunk_impl
+from ._worker_pool import (
+    _run_apply_chunk_impl,
+    _run_match_chunk_impl,
+    _run_match_unique_chunk_impl,
+)
 
 __all__ = [
     "submit_task",
@@ -457,6 +461,7 @@ def pure_task_dimer(
     attempt_spec: AttemptSpec | None = None,
     known_events: Mapping[str, KnownEventFingerprint] | None = None,
     known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    soft_modes: np.ndarray | None = None,
     gas_cache: Mapping[str, Gas] | None = None,
     for_system: str = "",
     allow_fixed_bonds_change: bool = False,
@@ -472,6 +477,7 @@ def pure_task_dimer(
         attempt_spec=attempt_spec,
         known_events=known_events,
         known_sps=known_sps,
+        soft_modes=soft_modes,
         gas_cache=gas_cache,
         for_system=for_system,
         allow_fixed_bonds_change=allow_fixed_bonds_change,
@@ -556,15 +562,29 @@ def pure_task_match_chunk(
 
 
 @ray.remote
+def pure_task_match_unique_chunk(
+    config: Config,
+    system: System,
+    unique_specs: list[tuple[str, float]],
+    pattern_store: Mapping[str, SysGraph],
+) -> list[tuple[str, float, np.ndarray | None]]:
+    """Run a batch of deduplicated pattern matches with zero actor RPCs."""
+    return _run_match_unique_chunk_impl(
+        config, system, unique_specs, pattern_store
+    )
+
+
+@ray.remote
 def pure_task_apply_chunk(
     config: Config,
     system: System | Atoms,
     chunk_specs: list[tuple[str, bool, np.ndarray | None]],
-    event_store: Mapping[str, EventBase],
+    event_store: Mapping[str, Any],
     tolerance_store: Mapping[str, float],
     *,
     raise_when_fail: bool = False,
-) -> list[tuple[str, bool, Atoms | str, float]]:
+    parse_new_system: bool = False,
+) -> list[tuple[str, bool, Atoms | System | str, float]]:
     """Run a batch of event applications with zero actor RPCs."""
     return _run_apply_chunk_impl(
         config,
@@ -573,4 +593,5 @@ def pure_task_apply_chunk(
         event_store,
         tolerance_store,
         raise_when_fail=raise_when_fail,
+        parse_new_system=parse_new_system,
     )

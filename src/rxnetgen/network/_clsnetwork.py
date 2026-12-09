@@ -30,6 +30,7 @@ from rxnetgen.network._stopping import (
 )
 from rxnetgen.reaction import (
     Adsorption,
+    ApplyPayload,
     Desorption,
     EventBase,
     EventInfo,
@@ -80,6 +81,8 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__path_journal = path / "journal.jsonl"
         self.__path_fingerprints = path / "fingerprints.json"
         self.__event_fingerprints: dict[str, KnownEventFingerprint] = {}
+        self.__sysgraph_cache: dict[tuple[str, str, bool], SysGraph] = {}
+        self.__sysgraph_cache_max: int = 8192
         if restart:
             assert format in (
                 "sqlite",
@@ -513,6 +516,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                             h,
                             early=bool(entry.get("early", False)),
                             pre_vib=bool(entry.get("pre_vib", False)),
+                            pre_ts_vib=bool(entry.get("pre_ts_vib", False)),
                         )
                         replayed += 1
                 elif op == "record_fail":
@@ -548,6 +552,16 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                     if ck:
                         rec = self._get_recorder_bucket("dimer", ck)
                         rec.record_ip_sps_audit(
+                            is_false_positive=bool(
+                                entry.get("is_false_positive", False)
+                            )
+                        )
+                        replayed += 1
+                elif op == "pre_ts_vib_audit":
+                    ck = str(entry.get("cluster_key", ""))
+                    if ck:
+                        rec = self._get_recorder_bucket("dimer", ck)
+                        rec.record_pre_ts_vib_audit(
                             is_false_positive=bool(
                                 entry.get("is_false_positive", False)
                             )
@@ -687,6 +701,47 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             self.persistence()
         return disabled
 
+    def record_pre_ts_vib_audit(
+        self,
+        cluster_key: str,
+        *,
+        is_false_positive: bool,
+        persist: bool = False,
+    ) -> bool:
+        """Record one pre-TS-vib audit check; return whether disabled."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        rec = self._get_recorder_bucket("dimer", cluster_key)
+        disabled = rec.record_pre_ts_vib_audit(
+            is_false_positive=is_false_positive
+        )
+        if not persist:
+            self._append_journal(
+                {
+                    "op": "pre_ts_vib_audit",
+                    "cluster_key": cluster_key,
+                    "is_false_positive": bool(is_false_positive),
+                }
+            )
+        else:
+            self.persistence()
+        return disabled
+
+    def set_cluster_soft_modes(
+        self,
+        cluster_key: str,
+        soft_modes: np.ndarray | None,
+        *,
+        persist: bool = False,
+    ) -> bool:
+        """Store L0 Hessian soft modes for ``cluster_key`` in the scheduler."""
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        ok = self.__scheduler.set_soft_modes(cluster_key, soft_modes)
+        if ok and persist:
+            self.persistence()
+        return ok
+
     def mark_adsorption_done(
         self,
         graph_label: str,
@@ -822,14 +877,14 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         Otherwise, return None.
         """
         v = None
-        for cls, db in [
-            (Gas, self.__db_gas),
-            (Cluster, self.__db_cluster),
-            (System, self.__db_system),
+        for cls, kind, db in [
+            (Gas, "gas", self.__db_gas),
+            (Cluster, "cluster", self.__db_cluster),
+            (System, "system", self.__db_system),
         ]:
             key = graph.get_key_for_metadata(db.use_positions_uuid)
             if isinstance(graph, cls) and graph in db:
-                v = cls.from_ase(db[key])
+                v = self.read_sysgraph(key, kind, False)
                 break
         return v
 
@@ -858,19 +913,32 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         info = self.read_event_info(key)
         if info.key_g is not None:
             assert info.key_t is None
-            g = Gas.from_ase(self.__db_gas[info.key_g])
-            r = SysGraph.from_ase(self.__db_minima[info.key_r])
-            p = SysGraph.from_ase(self.__db_minima[info.key_p])
+            g = self.read_sysgraph(info.key_g, "gas", True)
+            assert isinstance(g, Gas)
+            r = self.read_sysgraph(info.key_r, "minima", True)
+            p = self.read_sysgraph(info.key_p, "minima", True)
             if r.natoms < p.natoms:
                 return info, Adsorption(G=g, R=r, P=p)
             else:
                 return info, Desorption(G=g, R=r, P=p)
         else:
             assert info.key_t is not None
-            ts = SysGraph.from_ase(self.__db_ts[info.key_t])
-            r = SysGraph.from_ase(self.__db_minima[info.key_r])
-            p = SysGraph.from_ase(self.__db_minima[info.key_p])
+            ts = self.read_sysgraph(info.key_t, "ts", True)
+            r = self.read_sysgraph(info.key_r, "minima", True)
+            p = self.read_sysgraph(info.key_p, "minima", True)
             return info, Reaction(T=ts, R=r, P=p)
+
+    def read_event_for_apply(self, key: str) -> tuple[EventInfo, ApplyPayload]:
+        """Read only ``R``, ``P``, and optional ``G`` (skipping ``db_ts``)."""
+        info = self.read_event_info(key)
+        r = self.read_sysgraph(info.key_r, "minima", True)
+        p = self.read_sysgraph(info.key_p, "minima", True)
+        g: Gas | None = None
+        if info.key_g is not None:
+            g_obj = self.read_sysgraph(info.key_g, "gas", True)
+            assert isinstance(g_obj, Gas)
+            g = g_obj
+        return info, ApplyPayload(R=r, P=p, G=g)
 
     def found(
         self,
@@ -886,6 +954,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         matched_event_hash: str | None = None,
         is_early: bool = False,
         is_pre_vib: bool = False,
+        is_pre_ts_vib: bool = False,
         ts_disp_flat: np.ndarray | None = None,
         ts_mode_flat: np.ndarray | None = None,
         audit: AttemptAuditRecord | None = None,
@@ -932,6 +1001,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 event_hash,
                 early=is_early,
                 pre_vib=is_pre_vib,
+                pre_ts_vib=is_pre_ts_vib,
             )
             if not persist:
                 self._append_journal(
@@ -942,6 +1012,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                         "event_hash": event_hash,
                         "early": is_early,
                         "pre_vib": is_pre_vib,
+                        "pre_ts_vib": is_pre_ts_vib,
                     }
                 )
             else:
@@ -1191,24 +1262,37 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         """
         if not self.contain_sysgraph(key, type):
             raise ValueError(f"Sysgraph {key} is not in the network.")
-        if type.lower() == "minima":
+        t_low = type.lower()
+        cache_key = (t_low, key, bool(return_sysgraph_for_minima_or_ts))
+        cached = self.__sysgraph_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        graph: SysGraph
+        if t_low == "minima":
             if return_sysgraph_for_minima_or_ts:
-                return SysGraph.from_ase(self.__db_minima[key])
+                graph = SysGraph.from_ase(self.__db_minima[key])
             else:
-                return Cluster.from_ase(self.__db_minima[key])
-        elif type.lower() == "ts":
+                graph = Cluster.from_ase(self.__db_minima[key])
+        elif t_low == "ts":
             if return_sysgraph_for_minima_or_ts:
-                return SysGraph.from_ase(self.__db_ts[key])
+                graph = SysGraph.from_ase(self.__db_ts[key])
             else:
-                return Cluster.from_ase(self.__db_ts[key])
-        elif type.lower() == "gas":
-            return Gas.from_ase(self.__db_gas[key])
-        elif type.lower() == "system":
-            return System.from_ase(self.__db_system[key])
-        elif type.lower() == "cluster":
-            return Cluster.from_ase(self.__db_cluster[key])
+                graph = Cluster.from_ase(self.__db_ts[key])
+        elif t_low == "gas":
+            graph = Gas.from_ase(self.__db_gas[key])
+        elif t_low == "system":
+            graph = System.from_ase(self.__db_system[key])
+        elif t_low == "cluster":
+            graph = Cluster.from_ase(self.__db_cluster[key])
         else:
             raise ValueError(f"Unknown type: {type}")
+        if len(self.__sysgraph_cache) >= self.__sysgraph_cache_max:
+            # Drop the oldest ~12.5% entries to keep memory bounded.
+            n_evict = max(1, self.__sysgraph_cache_max // 8)
+            for old_k in list(self.__sysgraph_cache)[:n_evict]:
+                self.__sysgraph_cache.pop(old_k, None)
+        self.__sysgraph_cache[cache_key] = graph
+        return graph
 
     def write_sysgraph(
         self,
@@ -1218,18 +1302,36 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         """Return True if the value is new, False otherwise."""
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
-        if type.lower() == "minima":
-            return self.__db_minima.add(sysgraph, check_positions=True)
-        elif type.lower() == "ts":
-            return self.__db_ts.add(sysgraph, check_positions=True)
-        elif type.lower() == "gas":
-            return self.__db_gas.add(sysgraph, check_positions=False)
-        elif type.lower() == "system":
-            return self.__db_system.add(sysgraph, check_positions=False)
-        elif type.lower() == "cluster":
-            return self.__db_cluster.add(sysgraph, check_positions=False)
+        t_low = type.lower()
+        if t_low == "minima":
+            added = self.__db_minima.add(sysgraph, check_positions=True)
+            key = sysgraph.get_key_for_metadata(
+                self.__db_minima.use_positions_uuid
+            )
+        elif t_low == "ts":
+            added = self.__db_ts.add(sysgraph, check_positions=True)
+            key = sysgraph.get_key_for_metadata(self.__db_ts.use_positions_uuid)
+        elif t_low == "gas":
+            added = self.__db_gas.add(sysgraph, check_positions=False)
+            key = sysgraph.get_key_for_metadata(
+                self.__db_gas.use_positions_uuid
+            )
+        elif t_low == "system":
+            added = self.__db_system.add(sysgraph, check_positions=False)
+            key = sysgraph.get_key_for_metadata(
+                self.__db_system.use_positions_uuid
+            )
+        elif t_low == "cluster":
+            added = self.__db_cluster.add(sysgraph, check_positions=False)
+            key = sysgraph.get_key_for_metadata(
+                self.__db_cluster.use_positions_uuid
+            )
         else:
             raise ValueError(f"Unknown type: {type}")
+        if added:
+            self.__sysgraph_cache.pop((t_low, key, True), None)
+            self.__sysgraph_cache.pop((t_low, key, False), None)
+        return added
 
 
 def wrap_line(
