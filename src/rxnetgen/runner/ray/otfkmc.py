@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from time import perf_counter
 from typing import Any, override
 
@@ -100,14 +101,21 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
 
         system_ref = ray.put(system)
         pattern_ref = self._pattern_ref
+        pool = self.worker_pool
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
+        eff_chunk = max(
+            1,
+            min(
+                chunk_size,
+                math.ceil(len(filtered_specs) / max(1, pool.size * 2)),
+            ),
+        )
         chunks = [
-            filtered_specs[i : i + chunk_size]
-            for i in range(0, len(filtered_specs), chunk_size)
+            filtered_specs[i : i + eff_chunk]
+            for i in range(0, len(filtered_specs), eff_chunk)
         ]
-        pool = self.worker_pool
         matching_dct: dict[tuple[str, bool], np.ndarray] = {}
         idx = 0
         while idx < len(chunks) or pool.inflight_count > 0:
@@ -121,7 +129,7 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
                 idx += 1
             for res, _, exc in pool.wait_batch(
                 max_returns=max(1, pool.inflight_count),
-                timeout=0.05,
+                timeout=0.0,
             ):
                 if exc is not None:
                     raise exc

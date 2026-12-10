@@ -26,18 +26,21 @@ echo "CURRENT_DIR: $CURRENT_DIR"
 
 
 if [[ "$SCRIPT_DIR" == "$CURRENT_DIR" ]]; then
-  rm -rf $SCRIPT_DIR/outputs $SCRIPT_DIR/config.yaml
-  rxnetgen-config parallel=ray          \
-    restart=false outputs=./outputs       \
-    atoms.filename=../structure.xyz       \
-    +event.gas_sticking="{CO:1.0}"        \
-    +event.gas_sticking="{O2:1.0}"        \
-    exploration.maxtry="3"                \
-    exploration.maxconfidence="3"         \
-    ~calculator run_type=otfkmc           \
-    +calculator="{_target_:ase.calculators.emt.EMT}"  |\
-	sed 's/NequIP-OAM-S-0.1/PdAgCHO-S/g' | tee config.yaml
-  rm -rf $SCRIPT_DIR/outputs
+  export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0
+  rm -rf "$SCRIPT_DIR/outputs" "$SCRIPT_DIR/config.yaml"
+  rxnetgen-config parallel=ray                      \
+    ray_worker_mode=actor_pool                      \
+    ray_reserve_driver_cpus=-1                      \
+    pin_worker_threads=true                         \
+    restart=false outputs=./outputs                 \
+    atoms.filename=../structure.xyz                 \
+    +event.gas_sticking="{CO:1.0,O2:1.0}"           \
+    +initial_gas_pressure="{CO:101325.0,O2:50662.5}" \
+    exploration.maxtry="3"                          \
+    exploration.maxconfidence="3"                   \
+    run_type=otfkmc                                 \
+    calculator=emt | tee config.yaml
+  rm -rf "$SCRIPT_DIR/outputs"
   echo "Configuration Generation Finished!"
   echo ========================================================
   if [[ -n "${SLURM_JOB_ID:-}" ]]; then

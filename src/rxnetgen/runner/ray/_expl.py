@@ -45,12 +45,15 @@ from rxnetgen.utils.aseqhull import get_voronoi_candidates
 
 from ._tasks import (
     actor_call,
+    actor_submit,
     submit_task,
     task_adsorption,
     task_neb,
     task_optimization,
     wait_one,
 )
+
+_DEFAULT_ACTOR_CALL = actor_call
 
 __all__ = ["RayExplorationMixin"]
 
@@ -89,6 +92,7 @@ class RayExplorationMixin:
         scheduler = GlobalExplorationScheduler(
             self.config,
             max_inflight_per_cluster=max_inflight_cluster,
+            pool_size=pool.size,
         )
 
         all_raw_clusters: dict[str, Cluster] = {}
@@ -96,8 +100,22 @@ class RayExplorationMixin:
             defaultdict(list)
         )
 
-        for req_key, sys_obj in systems.items():
-            dct, system_key, energy = self.analysis(sys_obj)
+        from ._runner import RayRunnerBase
+
+        use_batch_analysis = (
+            len(systems) > 1
+            and hasattr(self, "analysis_batch")
+            and getattr(type(self), "analysis", None) is RayRunnerBase.analysis
+        )
+        if use_batch_analysis:
+            analyzed = self.analysis_batch(systems)  # type: ignore[attr-defined]
+        else:
+            analyzed = {
+                req_key: self.analysis(sys_obj)  # type: ignore[attr-defined]
+                for req_key, sys_obj in systems.items()
+            }
+
+        for req_key, (dct, system_key, energy) in analyzed.items():
             if system_key == "":
                 outcomes[req_key] = (False, energy)
                 continue
@@ -111,15 +129,10 @@ class RayExplorationMixin:
         if not all_raw_clusters:
             return outcomes
 
-        cached_map: dict[str, Cluster] = actor_call(
+        cached_map, snapshot = actor_call(
             self.actor,
-            "batch_object_has_been_optimized",
+            "prepare_exploration_batch",
             all_raw_clusters,
-        )
-        snapshot: dict[str, Any] = actor_call(
-            self.actor,
-            "get_exploration_snapshot",
-            list(all_raw_clusters.keys()),
         )
 
         finished_clusters: set[str] = snapshot["finished_clusters"]
@@ -229,6 +242,7 @@ class RayExplorationMixin:
                         labels=cluster_meta[ck],
                     )
                 )
+        scheduler.sort_optimizations_lpt()
 
         new_since_persist = 0
         last_persist = perf_counter()
@@ -272,6 +286,7 @@ class RayExplorationMixin:
                     item.gas_key,
                     meta=item,
                     initial_atoms=item.initial_atoms,
+                    adsorbate_atoms=item.adsorbate_atoms,
                     for_system=item.for_system,
                     known_events=known_events_ref,
                     deep_copy=True,
@@ -300,9 +315,14 @@ class RayExplorationMixin:
                     deep_copy=True,
                 )
 
-        def _fill_pool() -> None:
+        def _fill_pool(
+            *,
+            exclude_dimer_clusters: set[str] | None = None,
+        ) -> None:
             while pool.has_idle():
-                item = scheduler.pop_next_work()
+                item = scheduler.pop_next_work(
+                    exclude_dimer_clusters=exclude_dimer_clusters
+                )
                 if item is None:
                     break
                 _dispatch(item)
@@ -378,6 +398,10 @@ class RayExplorationMixin:
             )
             actor_ops.append({"op": "audit_only", "audit": audit})
 
+        can_overlap_actor = actor_call is _DEFAULT_ACTOR_CALL and hasattr(
+            getattr(self.actor, "record_attempt_batch", None), "remote"
+        )
+
         _fill_pool()
         while pool.inflight_count > 0 or scheduler.has_issuable_work():
             _fill_pool()
@@ -385,10 +409,12 @@ class RayExplorationMixin:
                 break
             completed = pool.wait_batch(
                 max_returns=min(16, max(1, pool.inflight_count)),
-                timeout=0.05,
+                timeout=0.0,
             )
             actor_ops: list[dict[str, Any]] = []
             opt_newly_ready: list[tuple[str, Cluster]] = []
+            touched_dimer_clusters: set[str] = set()
+            closing_batch_clusters: set[str] = set()
             gas_cache_dirty = False
             known_events_dirty = False
 
@@ -436,6 +462,7 @@ class RayExplorationMixin:
                         if state.stopped:
                             late_items.append(item)
                             continue
+                        touched_dimer_clusters.add(ck)
                         check_finish_on_item = (
                             stopping_rule.name != "batch_plateau"
                         )
@@ -578,6 +605,8 @@ class RayExplorationMixin:
                                     and not state.ip_sps_disabled
                                     and state.effective_thetacutoff > 2.0
                                 )
+                                state.awaiting_batch_close = True
+                                closing_batch_clusters.add(ck)
                                 actor_ops.append(
                                     {
                                         "op": "close_batch",
@@ -704,12 +733,28 @@ class RayExplorationMixin:
                     new_since_persist >= persist_every
                     or (now - last_persist) >= persist_interval
                 )
-                acks: list[dict[str, Any]] = actor_call(
-                    self.actor,
-                    "record_attempt_batch",
-                    actor_ops,
-                    persist=should_persist,
-                )
+                if can_overlap_actor:
+                    ack_ref = actor_submit(
+                        self.actor,
+                        "record_attempt_batch",
+                        actor_ops,
+                        persist=should_persist,
+                    )
+                    # Overlap Actor disk I/O & persistence with dispatching
+                    # ready work on idle workers for all untouched clusters.
+                    _fill_pool(exclude_dimer_clusters=touched_dimer_clusters)
+                    acks = ray.get(ack_ref)
+                else:
+                    acks = actor_call(
+                        self.actor,
+                        "record_attempt_batch",
+                        actor_ops,
+                        persist=should_persist,
+                    )
+                for ck_cb in closing_batch_clusters:
+                    st_cb = scheduler.dimer_states.get(ck_cb)
+                    if st_cb is not None:
+                        st_cb.awaiting_batch_close = False
                 if should_persist:
                     new_since_persist = 0
                     last_persist = now
@@ -806,15 +851,19 @@ class RayExplorationMixin:
             if gas_cache_dirty:
                 gas_cache_ref = ray.put(gas_cache)
 
-        for ck, st in scheduler.dimer_states.items():
-            if not st.stopped:
-                cov = actor_call(self.actor, "coverage_stats", ck)
-                self.logger.info(
-                    f"Cluster {ck} reached budget (maxtry={st.maxtry}): "
-                    f"{cov.summary_str()}"
-                )
-
-        actor_call(self.actor, "persistence")
+        unfinished_keys = [
+            ck for ck, st in scheduler.dimer_states.items() if not st.stopped
+        ]
+        cov_map = actor_call(
+            self.actor, "finish_exploration_batch", unfinished_keys
+        )
+        for ck in unfinished_keys:
+            st = scheduler.dimer_states[ck]
+            cov = cov_map[ck]
+            self.logger.info(
+                f"Cluster {ck} reached budget (maxtry={st.maxtry}): "
+                f"{cov.summary_str()}"
+            )
         return outcomes
 
     # ------------------------------------------------------------------

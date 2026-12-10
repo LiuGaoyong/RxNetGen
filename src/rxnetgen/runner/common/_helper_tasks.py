@@ -630,7 +630,7 @@ def compute_optimization(
     )
     result = detail.graph_or_msg
     cost_time = detail.cost_time
-    label = (detail.graph_label, detail.trajectory)
+    label = detail.graph_label
     if isinstance(result, Gas | Cluster | System):
         msg = f"CostTime={cost_time:.2f} for "
         msg += f"Optimization (success) for {label}({result})."
@@ -968,6 +968,7 @@ def compute_adsorption(
     gas_key: str,
     *,
     initial_atoms: Atoms | None = None,
+    adsorbate_atoms: Atoms | None = None,
     allow_fixed_atoms_adsorption: bool = False,
     for_system: str = "",
     known_events: Mapping[str, KnownEventFingerprint] | None = None,
@@ -982,6 +983,7 @@ def compute_adsorption(
         graph=graph,
         config=config,
         initial_atoms=initial_atoms,
+        adsorbate_atoms=adsorbate_atoms,
         graph_label=f"{cluster_key}_{gas_key}",
         allow_fixed_atoms_adsorption=allow_fixed_atoms_adsorption,
         allow_hash_change=True,

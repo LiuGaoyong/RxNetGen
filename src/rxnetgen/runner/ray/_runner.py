@@ -54,6 +54,13 @@ class RayRunnerBase:
         self._init_gases()
         self._init_gas_numbers()
         self._init_run_state()
+        # Spawn compute workers asynchronously after the network actor is ready
+        # so worker Python imports overlap with initial system parsing without
+        # contending with _RayNetworkActor.__init__.
+        if self._worker_pool is None:
+            self._worker_pool = create_compute_pool(
+                self.config, config_ref=self._config_ref
+            )
 
         self.logger.info("=" * self._log_length)
         self.logger.info("The Configuration:\n" + OmegaConf.to_yaml(config))
@@ -134,54 +141,93 @@ class RayRunnerBase:
 
     def _init_gases(self) -> None:
         basic = actor_call(self._actor, "metadata_basic")
-        gas_name_set = set(basic.gas_sticking.keys())
-        gas_name_set.update(self.config.initial_gas_pressure.keys())
+        gas_name_set = sorted(
+            set(basic.gas_sticking.keys())
+            | set(self.config.initial_gas_pressure.keys())
+        )
 
         new_gas_sticking_dct: dict[str, float] = {}
         self.gas_number_dct: dict[str, float] = {}
         self._gas_lst: list[Gas] = []
-        for gas_name in gas_name_set:
-            s = self.config.event.gas_sticking.get(gas_name, 1.0)
-            gas = Gas.from_name(
-                name_or_smiles=gas_name,
-                sticking=float(s) if s is not None else 1.0,
-                parse_bonds=self.config.bonds,  # type: ignore
+        if gas_name_set:
+            raw_entries: list[tuple[str, float, Gas, str]] = []
+            for gas_name in gas_name_set:
+                s = self.config.event.gas_sticking.get(gas_name, 1.0)
+                sticking = float(s) if s is not None else 1.0
+                gas = Gas.from_name(
+                    name_or_smiles=gas_name,
+                    sticking=sticking,
+                    parse_bonds=self.config.bonds,  # type: ignore
+                )
+                gas_k = gas.get_key_for_metadata()
+                raw_entries.append((gas_name, sticking, gas, gas_k))
+
+            unique_keys = list(dict.fromkeys(k for _, _, _, k in raw_entries))
+            cached_atoms: dict[str, Atoms] = actor_call(
+                self._actor, "batch_read_atoms", unique_keys, "gas"
             )
-            gas_k = gas.get_key_for_metadata()
-            if actor_call(self._actor, "contain_sysgraph", gas_k, "gas"):
-                atoms = actor_call(self._actor, "read_atoms", gas_k, "gas")
-                gas = Gas.from_ase(atoms)
-            else:
-                result = self._run_optimization(
-                    graph=gas,
-                    graph_label=gas_k,
-                    allow_hash_change=False,
-                    allow_not_connected=False,
-                    run_vibration=True,
-                    deep_copy=True,
-                )
-                if result.result is None:  # type: ignore
-                    msg = f"Failed to optimize gas({gas_name})."
-                    self.logger.error(msg)
-                    raise ValueError(msg)
-                gas = result.result  # type: ignore
-                actor_call(
-                    self._actor,
-                    "write_sysgraph",
-                    gas,
-                    "gas",
-                )
-                self.logger.info(
-                    f"Optimized gas({gas_name}) in "
-                    f"{result.cost_time or 0.0:.2f} seconds."  # type: ignore
-                )
-            self._gas_lst.append(gas)
-            p = self.config.initial_gas_pressure.get(gas_name, 0.0)
+            resolved_gas: dict[str, Gas] = {
+                gk: Gas.from_ase(at) for gk, at in cached_atoms.items()
+            }
+
+            to_opt: list[tuple[str, Gas, str]] = []
+            seen_opt: set[str] = set()
+            for gas_name, _, gas, gas_k in raw_entries:
+                if gas_k not in resolved_gas and gas_k not in seen_opt:
+                    seen_opt.add(gas_k)
+                    to_opt.append((gas_name, gas, gas_k))
+
+            if to_opt:
+                pool = self.worker_pool
+                opt_results: dict[str, tuple[str, Any]] = {}
+                idx = 0
+                while idx < len(to_opt) or pool.inflight_count > 0:
+                    while idx < len(to_opt) and pool.has_idle():
+                        g_name, g_obj, g_key = to_opt[idx]
+                        pool.submit(
+                            "run_optimization",
+                            g_obj,
+                            g_key,
+                            meta=(g_name, g_key),
+                            allow_hash_change=False,
+                            allow_not_connected=False,
+                            run_vibration=True,
+                            deep_copy=True,
+                        )
+                        idx += 1
+                    for res, meta, exc in pool.wait_batch(
+                        max_returns=max(1, pool.inflight_count),
+                        timeout=0.0,
+                    ):
+                        g_name, g_key = meta
+                        if exc is not None:
+                            raise exc
+                        opt_results[g_key] = (g_name, res)
+
+                writes: list[tuple[Gas, str]] = []
+                for g_name, _, g_key in to_opt:
+                    _, result = opt_results[g_key]
+                    if result is None or result.result is None:
+                        msg = f"Failed to optimize gas({g_name})."
+                        self.logger.error(msg)
+                        raise ValueError(msg)
+                    opt_gas = result.result
+                    resolved_gas[g_key] = opt_gas
+                    writes.append((opt_gas, "gas"))
+                    self.logger.info(
+                        f"Optimized gas({g_name}) in "
+                        f"{result.cost_time or 0.0:.2f} seconds."
+                    )
+                if writes:
+                    actor_call(self._actor, "batch_write_sysgraph", writes)
+
             V, kBT = self._gas_box_volume(), self._kBT_in_J()
-            self.gas_number_dct[gas_k] = p * V / kBT
-            new_gas_sticking_dct[gas.smiles] = (
-                float(s) if s is not None else 1.0
-            )
+            for gas_name, sticking, _, gas_k in raw_entries:
+                gas = resolved_gas[gas_k]
+                self._gas_lst.append(gas)
+                p = self.config.initial_gas_pressure.get(gas_name, 0.0)
+                self.gas_number_dct[gas_k] = p * V / kBT
+                new_gas_sticking_dct[gas.smiles] = sticking
 
         actor_call(self._actor, "set_gas_sticking", new_gas_sticking_dct)
         self.config.event.gas_sticking = new_gas_sticking_dct
@@ -301,6 +347,145 @@ class RayRunnerBase:
             )
         return result, system.get_key_for_metadata(False), energy
 
+    def analysis_batch(
+        self,
+        systems: dict[str, System | Atoms | None],
+    ) -> dict[str, tuple[dict[tuple[bool, int, str], Cluster], str, float]]:
+        """Analyze multiple systems with batched cache checks & parallel opt."""
+        if len(systems) <= 1:
+            return {k: self.analysis(v) for k, v in systems.items()}
+
+        parsed: dict[str, tuple[System, str]] = {}
+        unique_sys: dict[str, System] = {}
+        for req_key, sys_obj in systems.items():
+            sys_parsed = (
+                sys_obj
+                if isinstance(sys_obj, System)
+                else self.get_system_for(sys_obj)
+            )
+            sys_k = sys_parsed.get_key_for_metadata(False)
+            parsed[req_key] = (sys_parsed, sys_k)
+            unique_sys.setdefault(sys_k, sys_parsed)
+
+        cached_atoms: dict[str, Atoms] = actor_call(
+            self._actor, "batch_read_atoms", list(unique_sys.keys()), "system"
+        )
+        resolved: dict[str, System | None] = {}
+        to_opt: list[tuple[str, System]] = []
+        opt_enabled = bool(self.config.exploration.optimization_for_system)
+        for sys_k, sys_obj in unique_sys.items():
+            if sys_k in cached_atoms:
+                resolved[sys_k] = System.from_ase(cached_atoms[sys_k])
+                self.logger.info(f"Load system({sys_k}) from database.")
+            elif opt_enabled:
+                to_opt.append((sys_k, sys_obj))
+            else:
+                resolved[sys_k] = sys_obj
+
+        if to_opt:
+            pool = self.worker_pool
+            opt_out: dict[str, Any] = {}
+            idx = 0
+            while idx < len(to_opt) or pool.inflight_count > 0:
+                while idx < len(to_opt) and pool.has_idle():
+                    sk, s_obj = to_opt[idx]
+                    pool.submit(
+                        "run_optimization",
+                        s_obj,
+                        sk,
+                        meta=sk,
+                        allow_hash_change=True,
+                        allow_not_connected=False,
+                        run_vibration=False,
+                        deep_copy=True,
+                    )
+                    idx += 1
+                for res, sk, exc in pool.wait_batch(
+                    max_returns=max(1, pool.inflight_count),
+                    timeout=0.0,
+                ):
+                    if exc is not None:
+                        self.logger.warning(f"Ray worker failure: {exc}")
+                        opt_out[sk] = None
+                    else:
+                        opt_out[sk] = res
+
+            writes: list[tuple[System, str]] = []
+            for sk, _ in to_opt:
+                res = opt_out.get(sk)
+                if res is None or res.result is None:
+                    if res is not None:
+                        self.logger.warning(res.message)
+                    self.logger.info(
+                        f"Optimization system({sk}) failed. skip it."
+                    )
+                    resolved[sk] = None
+                    continue
+                if not isinstance(res.result, System):
+                    msg = f"Unknown type of output: {type(res.result)}"
+                    self.logger.error(msg)
+                    raise ValueError(msg)
+                opt_sys = res.result
+                resolved[sk] = opt_sys
+                writes.append((opt_sys, "system"))
+                self.logger.info(
+                    f"Optimization system({sk}) successfully. "
+                    f"E={opt_sys.energy}"
+                )
+            if writes:
+                actor_call(self._actor, "batch_write_sysgraph", writes)
+
+        valid_keys = [sk for sk in unique_sys if resolved.get(sk) is not None]
+        valid_systems = [resolved[sk] for sk in valid_keys]
+        cluster_map: dict[
+            str, tuple[dict[tuple[bool, int, str], Cluster], str, float]
+        ] = {}
+        if valid_systems:
+            if float(self.config.geometry.tolerance) > 0:
+                fc_results = actor_call(
+                    self._actor,
+                    "find_clusters_batch",
+                    valid_systems,
+                    self.gas_lst,
+                )
+                for sk, opt_sys, (res_dct, energy) in zip(
+                    valid_keys, valid_systems, fc_results, strict=True
+                ):
+                    assert opt_sys is not None
+                    self.logger.info(
+                        f"Find {len(res_dct)} ITLEE-unique cluster for "
+                        f"system={opt_sys.hash}."
+                    )
+                    cluster_map[sk] = (
+                        res_dct,
+                        opt_sys.get_key_for_metadata(False),
+                        energy,
+                    )
+            else:
+                for sk, opt_sys in zip(valid_keys, valid_systems, strict=True):
+                    assert opt_sys is not None
+                    res_dct, energy = find_clusters(
+                        self.config,
+                        opt_sys,
+                        self.gas_lst,
+                        self.logger,
+                    )
+                    cluster_map[sk] = (
+                        res_dct,
+                        opt_sys.get_key_for_metadata(False),
+                        energy,
+                    )
+
+        out: dict[
+            str, tuple[dict[tuple[bool, int, str], Cluster], str, float]
+        ] = {}
+        for req_key, (_, orig_sk) in parsed.items():
+            if orig_sk in cluster_map:
+                out[req_key] = cluster_map[orig_sk]
+            else:
+                out[req_key] = ({}, "", float("nan"))
+        return out
+
     def _check_reconstruction(self, rxn_key: str, rmsd: float) -> None:
         """Run the ITLEE L3a reconstruction check on the actor (if enabled)."""
         if float(self.config.geometry.tolerance) <= 0:
@@ -313,6 +498,21 @@ class RayRunnerBase:
                 "reconstruction_failure "
                 f"rmsd={rmsd:.4f} limit={limit:.4f} delta={delta:.4f}"
             )
+
+    def _check_reconstructions_batch(
+        self,
+        items: list[tuple[str, float]],
+    ) -> None:
+        """Run batched ITLEE L3a reconstruction checks in one actor RPC."""
+        if not items or float(self.config.geometry.tolerance) <= 0:
+            return
+        results = actor_call(self._actor, "record_reconstruction_batch", items)
+        for _, rmsd, ok, delta, limit in results:
+            if not ok:
+                self.logger.warning(
+                    "reconstruction_failure "
+                    f"rmsd={rmsd:.4f} limit={limit:.4f} delta={delta:.4f}"
+                )
 
     # ------------------------------------------------------------------
     #                           lifecycle

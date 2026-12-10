@@ -2,6 +2,7 @@ import json
 import pickle
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Self, override
 
@@ -83,6 +84,10 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__event_fingerprints: dict[str, KnownEventFingerprint] = {}
         self.__sysgraph_cache: dict[tuple[str, str, bool], SysGraph] = {}
         self.__sysgraph_cache_max: int = 8192
+        self.__batch_io_depth: int = 0
+        self.__buf_journal: list[str] = []
+        self.__buf_attempts: list[str] = []
+        self.__buf_exploration_csv: list[str] = []
         if restart:
             assert format in (
                 "sqlite",
@@ -456,11 +461,55 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             OldNewRecorder4Confidence(),
         )
 
+    @contextmanager
+    def batch_io(self) -> Iterator[None]:
+        """Buffer append-only journal, audit & CSV writes and flush once.
+
+        Re-entrant context manager used inside batched actor commits to turn
+        dozens of per-item open/write/close syscalls into at most one write
+        per append-only file per batch.
+        """
+        self.__batch_io_depth += 1
+        try:
+            yield
+        finally:
+            self.__batch_io_depth -= 1
+            if self.__batch_io_depth == 0:
+                self._flush_io_buffers()
+
+    def _flush_io_buffers(self, *, discard_journal: bool = False) -> None:
+        """Flush buffered append-only lines to disk in one open per file."""
+        if discard_journal:
+            self.__buf_journal.clear()
+        if self.__remote_mode is True:
+            self.__buf_journal.clear()
+            self.__buf_attempts.clear()
+            self.__buf_exploration_csv.clear()
+            return
+        if self.__buf_journal:
+            with self.__path_journal.open("a", encoding="utf-8") as f:
+                f.writelines(self.__buf_journal)
+            self.__buf_journal.clear()
+        if self.__buf_exploration_csv:
+            with self.__path_exploration_recorder.open(
+                "a", encoding="utf-8"
+            ) as f:
+                f.writelines(self.__buf_exploration_csv)
+            self.__buf_exploration_csv.clear()
+        if self.__buf_attempts:
+            with self.__path_attempts.open("a", encoding="utf-8") as f:
+                f.writelines(self.__buf_attempts)
+            self.__buf_attempts.clear()
+
     def _append_journal(self, entry: dict[str, Any]) -> None:
         if self.__remote_mode is True:
             return
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        if self.__batch_io_depth > 0:
+            self.__buf_journal.append(line)
+            return
         with self.__path_journal.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.write(line)
 
     def _replay_journal(self) -> None:
         """Replay uncompacted journal entries after an unclean shutdown."""
@@ -586,8 +635,12 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         """Append one structured audit line to ``attempts.jsonl``."""
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
+        line = audit.to_json_line() + "\n"
+        if self.__batch_io_depth > 0:
+            self.__buf_attempts.append(line)
+            return
         with self.__path_attempts.open("a", encoding="utf-8") as f:
-            f.write(audit.to_json_line() + "\n")
+            f.write(line)
 
     def get_known_event_fingerprints(
         self,
@@ -846,6 +899,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         """Persist the reaction network to local storage and compact journal."""
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
+        # Flush buffered audit/CSV lines and discard pre-persistence journal
+        # lines because full persistence supersedes the journal.
+        self._flush_io_buffers(discard_journal=True)
         self.__recorder.write_json(self.__path / "recorder.json")
         self.__scheduler.write_npz(self.__path / "scheduler.npz")
         self.__metadata.persistence(self.__path)
@@ -1125,8 +1181,12 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             for_system=for_system,
             for_gas=for_gas,
         )
-        with self.__path_exploration_recorder.open("a") as f:
-            f.write(info.to_csv_line() + "\n")
+        csv_line = info.to_csv_line() + "\n"
+        if self.__batch_io_depth > 0:
+            self.__buf_exploration_csv.append(csv_line)
+        else:
+            with self.__path_exploration_recorder.open("a") as f:
+                f.write(csv_line)
         if audit is not None:
             if not audit.event_hash and event_hash:
                 audit.event_hash = event_hash

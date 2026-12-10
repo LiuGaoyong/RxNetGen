@@ -125,6 +125,9 @@ class Config:
     parallel_ngpus_for_tasks: float = 0.0  # fractional GPU per Ray worker
     ray_worker_mode: str = "actor_pool"  # actor_pool, stateless_tasks
     ray_match_chunk_size: int = 64  # reactions per batched match/apply task
+    ray_reserve_driver_cpus: int = (
+        -1
+    )  # -1=auto (reserve 1 CPU when >=4 CPUs & auto-sized), 0=none, >0=exact
     pin_worker_threads: bool = True  # pin OMP/BLAS/PyTorch threads per worker
     parallel: str = "serial"  # serial, multiprocessing, ray
     loglevel: str = "info"  # Literal["debug", "info", "warning", "error"]

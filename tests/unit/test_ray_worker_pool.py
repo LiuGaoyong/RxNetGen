@@ -414,3 +414,466 @@ def test_real_ray_compute_worker_pool_lifecycle(tmp_path: Path) -> None:
     finally:
         if started:
             ray.shutdown()
+
+
+def test_compute_pool_size_driver_cpu_headroom(monkeypatch) -> None:
+    """Auto CPU headroom reserves 1 CPU on >=4-CPU auto-sized clusters."""
+    monkeypatch.setattr(_worker_pool.ray, "is_initialized", lambda: True)
+
+    def _size(
+        total_cpus: int,
+        *,
+        workers: int = 0,
+        ncpus: int = 1,
+        reserve: int = -1,
+    ) -> int:
+        monkeypatch.setattr(
+            _worker_pool.ray,
+            "cluster_resources",
+            lambda: {"CPU": float(total_cpus)},
+        )
+        cfg = Config(
+            atoms=None,
+            bonds=None,
+            system=None,
+            calculator=None,
+            parallel_workers=workers,
+            parallel_ncpus_for_tasks=ncpus,
+            ray_reserve_driver_cpus=reserve,
+        )
+        return _worker_pool.compute_pool_size(cfg)
+
+    # Auto headroom on >=4 CPUs when auto-sizing (parallel_workers=0)
+    assert _size(8, workers=0, reserve=-1) == 7
+    assert _size(128, workers=0, reserve=-1) == 127
+    # Small 2-CPU test clusters keep all 2 slots
+    assert _size(2, workers=0, reserve=-1) == 2
+    # Explicit parallel_workers is honored directly under auto reserve
+    assert _size(8, workers=4, reserve=-1) == 4
+    # Explicit reserve=0 disables headroom; reserve=2 subtracts 2 CPUs
+    assert _size(8, workers=0, reserve=0) == 8
+    assert _size(8, workers=0, reserve=2) == 6
+    assert _size(32, workers=0, ncpus=4, reserve=2) == 7
+
+
+def test_wait_ready_refs_zero_sleep_drain(monkeypatch) -> None:
+    """wait_batch wakes immediately on 1st completion and drains ready refs."""
+    calls: list[tuple[list[Any], int, Any]] = []
+
+    def fake_wait(refs, *, num_returns=1, timeout=None):
+        calls.append((list(refs), num_returns, timeout))
+        if timeout == 0.0:
+            return [refs[0]], list(refs[1:])
+        return list(refs[:num_returns]), list(refs[num_returns:])
+
+    monkeypatch.setattr(_worker_pool.ray, "wait", fake_wait)
+
+    done = _worker_pool._wait_ready_refs(
+        ["r0", "r1", "r2"], max_returns=3, timeout=0.0
+    )
+    assert done == ["r0", "r1"]
+    assert calls[0] == (["r0", "r1", "r2"], 1, None)
+    assert calls[1] == (["r1", "r2"], 2, 0.0)
+
+    calls.clear()
+    done_all = _worker_pool._wait_ready_refs(
+        ["r0", "r1", "r2"], max_returns=3, timeout=None
+    )
+    assert done_all == ["r0", "r1", "r2"]
+    assert calls == [(["r0", "r1", "r2"], 3, None)]
+
+
+def test_network_batch_io_buffers_and_flushes_cleanly(tmp_path: Path) -> None:
+    """ReactionNetwork.batch_io buffers writes and skips superseded journal."""
+    net = ReactionNetwork(
+        path=tmp_path / "event",
+        restart=False,
+        config=EventConfig(),
+    )
+    journal_path = tmp_path / "event" / "journal.jsonl"
+    attempts_path = tmp_path / "event" / "attempts.jsonl"
+
+    with net.batch_io():
+        net.advance_cluster_dir_id("c1", 1, persist=False)
+        net.record_audit(
+            AttemptAuditRecord(
+                attempt_id="dimer:c1:0",
+                kind="dimer",
+                cluster_key="c1",
+                outcome="fail",
+                dir_id=0,
+            )
+        )
+        # Still buffered in memory until batch_io exits
+        assert not journal_path.exists()
+        assert not attempts_path.exists()
+
+    assert journal_path.exists()
+    assert len(journal_path.read_text().strip().splitlines()) == 1
+    assert len(attempts_path.read_text().strip().splitlines()) == 1
+
+    # When persistence() runs inside batch_io, journal is compacted away
+    # while new audit lines are flushed to attempts.jsonl.
+    with net.batch_io():
+        net.advance_cluster_dir_id("c1", 2, persist=False)
+        net.record_audit(
+            AttemptAuditRecord(
+                attempt_id="dimer:c1:1",
+                kind="dimer",
+                cluster_key="c1",
+                outcome="fail",
+                dir_id=1,
+            )
+        )
+        net.persistence()
+
+    assert not journal_path.exists()
+    assert len(attempts_path.read_text().strip().splitlines()) == 2
+
+
+def test_actor_fused_rpcs_and_batched_reconstruction(tmp_path: Path) -> None:
+    """Fused prepare/finish RPCs and record_reconstruction_batch work."""
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        outputs=str(tmp_path / "run"),
+        restart=False,
+        geometry=GeometryConfig(tolerance=0.2, reconstruction_check=True),
+        event=EventConfig(),
+    )
+    actor_obj = object.__new__(_actor._RayNetworkActor)
+    actor_obj._config = cfg
+    actor_obj._network = ReactionNetwork(
+        path=tmp_path / "run" / "event",
+        restart=False,
+        config=cfg.event,
+    )
+    rxn = _sample_reaction()
+    actor_obj._network.write_event(rxn, "c1", "s1", persist=True)
+
+    from ase.cluster import Octahedron
+
+    sys_obj = System.from_ase(
+        Octahedron("Pd", 4), parse_atoms_is_outer_or_not=True
+    )
+    cluster = Cluster.from_select(sys_obj, np.array([0]), method="distance")
+    ck = cluster.get_key_for_metadata(False)
+    actor_obj._network.write_sysgraph(cluster, "cluster")
+
+    cached, snap = asyncio.run(
+        actor_obj.prepare_exploration_batch({ck: cluster})
+    )
+    assert ck in cached
+    assert rxn.hash in snap["known_events"]
+
+    cov_map = asyncio.run(actor_obj.finish_exploration_batch([ck]))
+    assert ck in cov_map
+
+    batch_atoms = asyncio.run(
+        actor_obj.batch_read_atoms([ck, "missing-key"], "cluster")
+    )
+    assert list(batch_atoms.keys()) == [ck]
+
+    recon = asyncio.run(
+        actor_obj.record_reconstruction_batch(
+            [(rxn.hash, 0.001), (rxn.hash, 9.0)]
+        )
+    )
+    assert len(recon) == 2
+    assert recon[0][2] is True
+    assert recon[1][2] is False
+
+
+def test_scheduler_lpt_ordering_and_dynamic_work_stealing() -> None:
+    """Scheduler prioritizes heavy clusters and steals idle slots safely."""
+    from rxnetgen.runner.common._orchestrator import (
+        GlobalExplorationScheduler,
+        OptWorkItem,
+    )
+
+    class _SizedCluster:
+        def __init__(self, key: str, natoms: int, nfix: int) -> None:
+            self._key = key
+            self._n = natoms
+            self.idx_fix = np.arange(nfix)
+
+        def __len__(self) -> int:
+            return self._n
+
+        def get_key_for_metadata(self, _use_pos: bool = False) -> str:
+            return self._key
+
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        exploration=ExplConfig(
+            maxtry=32,
+            batch_size=4,
+            stopping_rule="fixed_budget",
+            thetacutoff=-1.0,
+        ),
+    )
+    sched = GlobalExplorationScheduler(
+        cfg, max_inflight_per_cluster=4, pool_size=8
+    )
+    small = _SizedCluster("small", 40, 25)  # 15 free
+    heavy = _SizedCluster("heavy", 200, 120)  # 80 free
+    mid = _SizedCluster("mid", 100, 60)  # 40 free
+
+    for cl in (small, heavy, mid):
+        sched.enqueue_optimization(
+            OptWorkItem(cluster_key=cl._key, cluster=cl, labels=[])  # type: ignore[arg-type]
+        )
+    sched.sort_optimizations_lpt()
+    opt_order = [
+        sched.pop_next_work().cluster_key  # type: ignore[union-attr]
+        for _ in range(3)
+    ]
+    assert opt_order == ["heavy", "mid", "small"]
+
+    # Register light cluster first, then heavy cluster: heavy moves to front.
+    sched.register_surface_cluster(small, for_system="s1")  # type: ignore[arg-type]
+    sched.register_surface_cluster(heavy, for_system="s1")  # type: ignore[arg-type]
+    first = sched.pop_next_work()
+    assert first is not None and first.cluster_key == "heavy"
+
+    # When only 1 active cluster remains on pool_size=8 (fixed_budget, no
+    # frozen SPs), dynamic work-stealing scales past batch_size=4 up to 8.
+    sched.dimer_states["small"].mark_stopped(0)
+    issued = 1
+    while sched.pop_next_work() is not None and issued < 12:
+        issued += 1
+    assert issued == 8
+
+    # With frozen SPs (thetacutoff > 0), awaiting_batch_close strictly blocks
+    # issuing across the batch boundary.
+    cfg_ips = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        exploration=ExplConfig(
+            maxtry=16,
+            batch_size=4,
+            stopping_rule="fixed_budget",
+            thetacutoff=15.0,
+        ),
+    )
+    sched_ips = GlobalExplorationScheduler(
+        cfg_ips, max_inflight_per_cluster=4, pool_size=8
+    )
+    sched_ips.register_surface_cluster(heavy, for_system="s1")  # type: ignore[arg-type]
+    st = sched_ips.dimer_states["heavy"]
+    st.awaiting_batch_close = True
+    assert sched_ips.pop_next_work() is None
+    st.awaiting_batch_close = False
+    assert sched_ips.pop_next_work() is not None
+
+
+def test_compact_adsorbate_work_item_and_clean_opt_message(
+    monkeypatch,
+) -> None:
+    """AdsWorkItem carries only adsorbate atoms; opt msg omits trajectory."""
+    from ase import Atoms
+    from graphatoms.system import Gas
+    from rxnetgen.runner.common import _helper_tasks
+    from rxnetgen.runner.common._orchestrator import build_adsorption_items
+
+    d = DATA / "for-match" / "desorption"
+    cluster = Cluster.read_npz(d / "Pd49.npz")
+    gas = Gas.from_name("CO")
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        exploration=ExplConfig(maxtry=3, nfibonacci=10, rng_seed=7),
+    )
+    items = build_adsorption_items(cfg, cluster, gas, for_system="s1")
+    assert 1 <= len(items) <= 3
+    for it in items:
+        assert it.initial_atoms is None
+        assert it.adsorbate_atoms is not None
+        assert len(it.adsorbate_atoms) == len(gas)
+
+    # compute_optimization must NOT dump Atoms(...) trajectory into message.
+    dummy_detail = SimpleNamespace(
+        graph_or_msg=gas,
+        graph_label="CO-test",
+        trajectory=[Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.13]])],
+        cost_time=0.05,
+        soft_modes=None,
+    )
+    monkeypatch.setattr(
+        _helper_tasks.funcs,
+        "helper_optimization_detailed",
+        lambda **_kw: dummy_detail,
+    )
+    opt_res = _helper_tasks.compute_optimization(cfg, gas, "CO-test")
+    assert "Atoms(" not in opt_res.message
+    assert "CO-test" in opt_res.message
+
+
+def test_parallel_analysis_batch_and_dynamic_match_chunks(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """analysis_batch optimizes uncached systems in parallel; match fans out."""
+    from ase.cluster import Octahedron
+    from rxnetgen.runner.ray import _runner
+    from rxnetgen.runner.ray import otfkmc as ray_otfkmc
+
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        outputs=str(tmp_path / "run"),
+        restart=False,
+        ray_match_chunk_size=64,
+        geometry=GeometryConfig(tolerance=0.0),
+        exploration=ExplConfig(optimization_for_system=True),
+        event=EventConfig(),
+    )
+    sys_a = System.from_ase(
+        Octahedron("Pd", 3), parse_atoms_is_outer_or_not=True
+    )
+    atoms_b = Octahedron("Pd", 4)
+    sys_b = System.from_ase(atoms_b, parse_atoms_is_outer_or_not=True)
+    atoms_c = Octahedron("Pd", 5)
+    sys_c = System.from_ase(atoms_c, parse_atoms_is_outer_or_not=True)
+
+    sk_a = sys_a.get_key_for_metadata(False)
+    sk_b = sys_b.get_key_for_metadata(False)
+    sk_c = sys_c.get_key_for_metadata(False)
+
+    actor_calls: list[str] = []
+
+    def fake_actor_call(_actor, method: str, *args, **_kw):
+        actor_calls.append(method)
+        if method == "batch_read_atoms":
+            return {sk_a: sys_a.to_ase()}
+        if method == "batch_write_sysgraph":
+            return [True] * len(args[0])
+        raise AssertionError(method)
+
+    class _OptPool:
+        size = 4
+
+        def __init__(self) -> None:
+            self._q: deque[tuple[Any, Any]] = deque()
+            self.max_inflight = 0
+
+        @property
+        def inflight_count(self) -> int:
+            return len(self._q)
+
+        def has_idle(self) -> bool:
+            return len(self._q) < self.size
+
+        def submit(self, method: str, *args, meta=None, **_kw):
+            assert method == "run_optimization"
+            self._q.append((args[0], meta))
+            self.max_inflight = max(self.max_inflight, len(self._q))
+
+        def wait_batch(self, *, max_returns: int = 16, timeout=0.0):
+            out = []
+            while self._q and len(out) < max_returns:
+                graph, meta = self._q.popleft()
+                out.append(
+                    (
+                        HelperOptimizationResult(
+                            result=graph, message="ok", graph_label=meta
+                        ),
+                        meta,
+                        None,
+                    )
+                )
+            return out
+
+    monkeypatch.setattr(_runner, "actor_call", fake_actor_call)
+    monkeypatch.setattr(
+        _runner,
+        "find_clusters",
+        lambda _c, s, _g, _l: ({}, 0.0),
+    )
+
+    runner = object.__new__(_runner.RayRunnerBase)
+    runner.config = cfg
+    runner._actor = None
+    runner._worker_pool = _OptPool()
+    runner._gas_lst = []
+    runner._gas_sticking = {}
+    runner.logger = SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+    )
+
+    res = runner.analysis_batch({"a": sys_a, "b": sys_b, "c": sys_c})
+    assert set(res.keys()) == {"a", "b", "c"}
+    assert res["a"][1] == sk_a and res["b"][1] == sk_b and res["c"][1] == sk_c
+    # Both uncached systems were submitted concurrently in one wave!
+    assert runner._worker_pool.max_inflight == 2
+    assert actor_calls == ["batch_read_atoms", "batch_write_sysgraph"]
+
+    # Dynamic chunk sizing in RayOTFKMC._solve_matching: 8 patterns across
+    # pool.size=4 yields eff_chunk = ceil(8 / 8) = 1 (8 parallel chunks, not 1).
+    submitted_chunks: list[list[tuple[str, float]]] = []
+
+    class _MatchPool:
+        size = 4
+
+        def __init__(self) -> None:
+            self._q: deque[list[tuple[str, float]]] = deque()
+
+        @property
+        def inflight_count(self) -> int:
+            return len(self._q)
+
+        def has_idle(self) -> bool:
+            return len(self._q) < self.size
+
+        def submit(self, method: str, *args, **_kw):
+            assert method == "run_match_unique_chunk"
+            chunk = list(args[1])
+            submitted_chunks.append(chunk)
+            self._q.append(chunk)
+
+        def wait_batch(self, *, max_returns: int = 16, timeout=0.0):
+            out = []
+            while self._q and len(out) < max_returns:
+                ch = self._q.popleft()
+                out.append(([(pk, tol, None) for pk, tol in ch], None, None))
+            return out
+
+    pats = {f"p{i}": sys_a for i in range(8)}
+    specs = [(f"p{i}", 0.0) for i in range(8)]
+    pat_to_rxns = {(f"p{i}", 0.0): [(f"r{i}", True)] for i in range(8)}
+
+    def fake_match_actor(_actor, method: str, *_a, **_kw):
+        if method == "key_rxn":
+            return [f"r{i}" for i in range(8)]
+        if method == "export_dedup_match_bundle":
+            return specs, pat_to_rxns, pats
+        raise AssertionError(method)
+
+    monkeypatch.setattr(ray_otfkmc, "actor_call", fake_match_actor)
+    monkeypatch.setattr(ray_otfkmc.ray, "put", lambda x: x)
+    monkeypatch.setattr(
+        ray_otfkmc, "pattern_can_match_system", lambda *_a, **_kw: True
+    )
+
+    kmc = object.__new__(ray_otfkmc.RayOTFKMC)
+    kmc.config = cfg
+    kmc._actor = None
+    kmc._worker_pool = _MatchPool()
+    kmc._pattern_cache = {}
+    kmc._pattern_ref = None
+    kmc._solve_matching(sys_a)
+    assert len(submitted_chunks) == 8
+    assert all(len(c) == 1 for c in submitted_chunks)

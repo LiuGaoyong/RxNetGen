@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 import dataclasses as dc
+import math
 from typing import Literal
 
 import numpy as np
@@ -71,17 +72,34 @@ class BulkWorkItem:
 
 @dc.dataclass
 class AdsWorkItem:
-    """One adsorption relaxation job."""
+    """One adsorption relaxation job.
+
+    Carries only the compact ``adsorbate_atoms`` (e.g. 2 atoms for CO) instead
+    of duplicating the entire host cluster per candidate; ``initial_atoms`` is
+    kept optional for backward compatibility.
+    """
 
     cluster_key: str
     gas_key: str
     graph_label: str
     cluster: Cluster
     gas: Gas
-    initial_atoms: Atoms
     for_system: str
     irun: int
+    adsorbate_atoms: Atoms | None = None
+    initial_atoms: Atoms | None = None
     kind: Literal["adsorption"] = "adsorption"
+
+
+def cluster_work_weight(cluster: object) -> tuple[int, int]:
+    """Return LPT scheduling weight ``(free_atoms, total_atoms)``."""
+    try:
+        n_total = len(cluster)  # type: ignore[arg-type]
+    except Exception:
+        return (0, 0)
+    idx_fix = getattr(cluster, "idx_fix", None)
+    n_fix = len(idx_fix) if idx_fix is not None else 0
+    return (max(0, n_total - n_fix), n_total)
 
 
 @dc.dataclass
@@ -147,6 +165,15 @@ class ClusterPrefixState:
         )
         self.batch_new_counter: int = 0
         self.batch_committed_counter: int = 0
+        self.awaiting_batch_close: bool = False
+        self.weight: tuple[int, int] = cluster_work_weight(cluster)
+
+    @property
+    def uses_frozen_sps(self) -> bool:
+        """Whether this cluster freezes Known-SPs per batch."""
+        return (
+            self.effective_thetacutoff > 0 and not self.ip_sps_disabled
+        ) or (self.skip_ts_vib_on_known_sp and not self.pre_ts_vib_disabled)
 
     def _current_commit_batch_end(self) -> int:
         cur_batch = self.next_commit_dir_id // self.batch_size
@@ -162,12 +189,11 @@ class ClusterPrefixState:
         ):
             return False
         # When IP-SPS or pre-TS-vib dedup is enabled, freeze Known-SPs per
-        # batch: wait for the current batch to finish committing before issuing
-        # the next batch so serial and Ray runs stay strictly identical.
-        uses_frozen_sps = (
-            self.effective_thetacutoff > 0 and not self.ip_sps_disabled
-        ) or (self.skip_ts_vib_on_known_sp and not self.pre_ts_vib_disabled)
-        if uses_frozen_sps:
+        # batch: wait for the current batch to finish committing (and its
+        # actor close_batch snapshot to arrive) before issuing the next batch.
+        if self.uses_frozen_sps:
+            if self.awaiting_batch_close:
+                return False
             if self.next_issue_dir_id >= self._current_commit_batch_end():
                 return False
         return True
@@ -335,19 +361,27 @@ def build_adsorption_items(
         lst = rng.choice(lst, size=maxtry - 1, replace=False)
     rng.shuffle(lst)
     lst = np.append([0], lst)
-    return [
-        AdsWorkItem(
-            cluster_key=cluster_key,
-            gas_key=gas_key,
-            graph_label=graph_label,
-            cluster=cluster,
-            gas=gas,
-            initial_atoms=adsorption_helper(irun=int(irun)).copy(),
-            for_system=for_system,
-            irun=int(irun),
+    n_base = cluster.natoms
+    items: list[AdsWorkItem] = []
+    for irun in lst:
+        cand = adsorption_helper(irun=int(irun))
+        ads_only = Atoms(
+            numbers=cand.numbers[n_base:].copy(),
+            positions=cand.positions[n_base:].copy(),
         )
-        for irun in lst
-    ]
+        items.append(
+            AdsWorkItem(
+                cluster_key=cluster_key,
+                gas_key=gas_key,
+                graph_label=graph_label,
+                cluster=cluster,
+                gas=gas,
+                adsorbate_atoms=ads_only,
+                for_system=for_system,
+                irun=int(irun),
+            )
+        )
+    return items
 
 
 def build_audit_record_for_dimer(
@@ -434,9 +468,13 @@ class GlobalExplorationScheduler:
         config: Config,
         *,
         max_inflight_per_cluster: int | None = None,
+        pool_size: int | None = None,
     ) -> None:
         self.config = config
         self.max_inflight_per_cluster = max_inflight_per_cluster
+        self.pool_size = (
+            max(1, int(pool_size)) if pool_size is not None else None
+        )
         self.opt_queue: deque[OptWorkItem] = deque()
         self.bulk_queue: deque[BulkWorkItem] = deque()
         self.ads_queue: deque[AdsWorkItem] = deque()
@@ -453,6 +491,19 @@ class GlobalExplorationScheduler:
     def enqueue_optimization(self, item: OptWorkItem) -> None:
         """Add an unoptimized cluster to the priority optimization queue."""
         self.opt_queue.append(item)
+
+    def sort_optimizations_lpt(self) -> None:
+        """Order pending cluster optimizations heaviest-first (LPT)."""
+        if len(self.opt_queue) > 1:
+            ordered = sorted(
+                self.opt_queue,
+                key=lambda it: (
+                    -cluster_work_weight(it.cluster)[0],
+                    -cluster_work_weight(it.cluster)[1],
+                    it.cluster_key,
+                ),
+            )
+            self.opt_queue = deque(ordered)
 
     def enqueue_bulk(
         self,
@@ -541,7 +592,18 @@ class GlobalExplorationScheduler:
         )
         self.dimer_states[ck] = state
         if not state.stopped:
-            self._dimer_rr.append(ck)
+            # LPT placement: place heavier newly registered clusters ahead of
+            # lighter ones in the round-robin ring to avoid tail stragglers.
+            placed = False
+            rr_list = list(self._dimer_rr)
+            for idx, existing_ck in enumerate(rr_list):
+                if state.weight > self.dimer_states[existing_ck].weight:
+                    rr_list.insert(idx, ck)
+                    placed = True
+                    break
+            if not placed:
+                rr_list.append(ck)
+            self._dimer_rr = deque(rr_list)
         return True
 
     def mark_adsorption_item_done(
@@ -560,17 +622,48 @@ class GlobalExplorationScheduler:
         self.ads_remaining[graph_label] = rem
         return False
 
-    def _pop_dimer_work(self) -> DimerWorkItem | None:
+    def _active_dimer_count(self) -> int:
+        return sum(
+            1
+            for st in self.dimer_states.values()
+            if not st.stopped and st.next_issue_dir_id < st.maxtry
+        )
+
+    def _effective_dimer_cap(
+        self,
+        state: ClusterPrefixState,
+        n_active: int,
+    ) -> int | None:
+        base_cap = self.max_inflight_per_cluster
+        if base_cap is None or self.pool_size is None or state.uses_frozen_sps:
+            return base_cap
+        fair_share = math.ceil(self.pool_size / max(1, n_active))
+        if str(self.config.exploration.stopping_rule).lower() == "fixed_budget":
+            return min(self.pool_size, max(base_cap, fair_share))
+        # Allow work-stealing across remaining active clusters while bounding
+        # tail speculation to at most two batches per cluster.
+        max_spec = max(base_cap, 2 * state.batch_size)
+        return min(self.pool_size, max(base_cap, min(fair_share, max_spec)))
+
+    def _pop_dimer_work(
+        self,
+        *,
+        exclude_clusters: set[str] | None = None,
+    ) -> DimerWorkItem | None:
         n = len(self._dimer_rr)
+        if n == 0:
+            return None
+        n_active = self._active_dimer_count()
         for _ in range(n):
             ck = self._dimer_rr.popleft()
             state = self.dimer_states[ck]
             if state.stopped:
                 continue
             self._dimer_rr.append(ck)
-            if state.can_issue(
-                max_inflight_per_cluster=self.max_inflight_per_cluster
-            ):
+            if exclude_clusters and ck in exclude_clusters:
+                continue
+            cap = self._effective_dimer_cap(state, n_active)
+            if state.can_issue(max_inflight_per_cluster=cap):
                 spec = state.issue_next()
                 return DimerWorkItem(
                     cluster_key=ck,
@@ -579,7 +672,11 @@ class GlobalExplorationScheduler:
                 )
         return None
 
-    def pop_next_work(self) -> WorkItem | None:
+    def pop_next_work(
+        self,
+        *,
+        exclude_dimer_clusters: set[str] | None = None,
+    ) -> WorkItem | None:
         """Pop the next highest-priority work item for an idle worker."""
         if self.opt_queue:
             return self.opt_queue.popleft()
@@ -589,7 +686,9 @@ class GlobalExplorationScheduler:
             name = streams[(self._stream_turn + offset) % len(streams)]
             item: WorkItem | None = None
             if name == "dimer":
-                item = self._pop_dimer_work()
+                item = self._pop_dimer_work(
+                    exclude_clusters=exclude_dimer_clusters
+                )
             elif name == "adsorption" and self.ads_queue:
                 item = self.ads_queue.popleft()
             elif name == "bulk" and self.bulk_queue:
@@ -605,7 +704,10 @@ class GlobalExplorationScheduler:
         """Return True if at least one work item can be dispatched now."""
         if self.opt_queue or self.bulk_queue or self.ads_queue:
             return True
+        n_active = self._active_dimer_count()
         return any(
-            st.can_issue(max_inflight_per_cluster=self.max_inflight_per_cluster)
+            st.can_issue(
+                max_inflight_per_cluster=self._effective_dimer_cap(st, n_active)
+            )
             for st in self.dimer_states.values()
         )

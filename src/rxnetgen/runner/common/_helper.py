@@ -1507,6 +1507,7 @@ def helper_adsorption_detailed(
     *,
     irun: int | None = None,
     initial_atoms: Atoms | None = None,
+    adsorbate_atoms: Atoms | None = None,
     allow_fixed_atoms_adsorption: bool = False,
     graph_label: Any | None = None,
     raise_when_fail: bool = False,
@@ -1522,27 +1523,31 @@ def helper_adsorption_detailed(
         graph_label += f"_{gas.get_key_for_metadata()}"
 
     assert graph.ncore > 0, "graph must have core"
-    if initial_atoms is None:
-        adsorption_helper = Helper(
-            atoms=graph.to_ase(
-                exclude_bond_attibutes=True,
-                exclude_energetics=True,
-            ).copy(),
-            adsorbate=gas,
-            core=np.unique(graph.idx_core),
-            nfibonacci=int(config.exploration.nfibonacci),
-            use_direct=True,
-            use_raw=True,
-        )
-        if irun is None:
-            irun = np.random.randint(0, adsorption_helper.nrun)
-        initial_atoms = adsorption_helper.__call__(irun=irun)
-    assert isinstance(initial_atoms, Atoms), "Impossible !"
-    init_graph = graph.update_adsorption(
-        Atoms(
+    if adsorbate_atoms is not None:
+        ads_only = adsorbate_atoms
+    else:
+        if initial_atoms is None:
+            adsorption_helper = Helper(
+                atoms=graph.to_ase(
+                    exclude_bond_attibutes=True,
+                    exclude_energetics=True,
+                ).copy(),
+                adsorbate=gas,
+                core=np.unique(graph.idx_core),
+                nfibonacci=int(config.exploration.nfibonacci),
+                use_direct=True,
+                use_raw=True,
+            )
+            if irun is None:
+                irun = np.random.randint(0, adsorption_helper.nrun)
+            initial_atoms = adsorption_helper.__call__(irun=irun)
+        assert isinstance(initial_atoms, Atoms), "Impossible !"
+        ads_only = Atoms(
             numbers=initial_atoms.numbers[graph.natoms :],
             positions=initial_atoms.positions[graph.natoms :],
-        ),
+        )
+    init_graph = graph.update_adsorption(
+        ads_only,
         parse_bonds=config.bonds,  # type: ignore
         **kwargs,
     )
@@ -1751,6 +1756,8 @@ def record_reconstruction(
     for_cluster: str,
     rmsd: float,
     n_atoms: int,
+    *,
+    persist: bool = True,
 ) -> tuple[bool, float, float]:
     """Record an L3a reconstruction check and optionally halve delta.
 
@@ -1773,10 +1780,12 @@ def record_reconstruction(
         network.equivalence.record_failure(for_cluster, default=tolerance)
         if bool(geometry.delta_halving):
             network.equivalence.halve(for_cluster, default=tolerance)
-        network.persistence_equivalence()
+        if persist:
+            network.persistence_equivalence()
         return False, delta, limit
     network.equivalence.record_attempt(for_cluster, default=tolerance)
-    network.persistence_equivalence()
+    if persist:
+        network.persistence_equivalence()
     return True, delta, limit
 
 

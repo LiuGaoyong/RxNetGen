@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from time import perf_counter
 from typing import Any, override
 
@@ -123,11 +124,14 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         )
         event_ref = ray.put(payload_store)
         tol_ref = ray.put(tol_store)
+        pool = self.worker_pool
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
 
-        work_chunks: list[tuple[str, Any, list[tuple[str, bool, None]]]] = []
+        surviving_per_sys: list[
+            tuple[str, Any, list[tuple[str, bool, None]]]
+        ] = []
         total_pairs = 0
         for sys_key, specs in per_sys_specs.items():
             sys_obj = dct[sys_key]
@@ -147,17 +151,28 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                 continue
             sys_ref = ray.put(sys_obj)
             total_pairs += len(surviving)
-            for i in range(0, len(surviving), chunk_size):
+            surviving_per_sys.append((sys_key, sys_ref, surviving))
+
+        eff_chunk = max(
+            1,
+            min(
+                chunk_size,
+                math.ceil(max(1, total_pairs) / max(1, pool.size * 2)),
+            ),
+        )
+        work_chunks: list[tuple[str, Any, list[tuple[str, bool, None]]]] = []
+        for sys_key, sys_ref, surviving in surviving_per_sys:
+            for i in range(0, len(surviving), eff_chunk):
                 work_chunks.append(
-                    (sys_key, sys_ref, surviving[i : i + chunk_size])
+                    (sys_key, sys_ref, surviving[i : i + eff_chunk])
                 )
 
         self.logger.info(
             f"Istep={self._istep}: Submit {total_pairs} match and apply pairs "
-            f"in {len(work_chunks)} chunks."
+            f"in {len(work_chunks)} chunks (chunk_size={eff_chunk})."
         )
 
-        pool = self.worker_pool
+        recon_items: list[tuple[str, float]] = []
         idx = 0
         while idx < len(work_chunks) or pool.inflight_count > 0:
             while idx < len(work_chunks) and pool.has_idle():
@@ -175,7 +190,7 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                 idx += 1
             for res_chunk, sys_key, exc in pool.wait_batch(
                 max_returns=max(1, pool.inflight_count),
-                timeout=0.05,
+                timeout=0.0,
             ):
                 if exc is not None:
                     raise exc
@@ -194,7 +209,7 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                         )
                         new_sys_key = new_system.get_key_for_metadata(False)
                         dct[new_sys_key] = new_system
-                        self._check_reconstruction(rxn_key, rmsd)
+                        recon_items.append((rxn_key, float(rmsd)))
                         self.logger.info(
                             f"Apply for rxn_key={rxn_key}(fwd={forward}) "
                             f"Successfully, RMSD={rmsd:.4f}, "
@@ -210,6 +225,9 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                             "Apply result is not a ase.Atoms/System/str. "
                             f"Its type is {type(apply_result)}."
                         )
+
+        if recon_items:
+            self._check_reconstructions_batch(recon_items)
 
         # Persist only after results complete so a crash cannot skip unfinished
         # match/apply pairs on restart.

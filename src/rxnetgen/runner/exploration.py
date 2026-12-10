@@ -248,7 +248,7 @@ class ExplorationBase(_Base):
         for ck, (cluster, meta_list) in cached_clusters.items():
             _enqueue_cluster_exploration(cluster, meta_list)
 
-        # Queue unoptimized clusters (highest priority in global scheduler)
+        # Queue unoptimized clusters (highest priority, heaviest-first LPT)
         for ck, cluster in opt_clusters_to_submit.items():
             scheduler.enqueue_optimization(
                 OptWorkItem(
@@ -257,6 +257,7 @@ class ExplorationBase(_Base):
                     labels=pending_opt_meta[ck],
                 )
             )
+        scheduler.sort_optimizations_lpt()
 
         futures: list[Any] = []
         new_since_persist = 0
@@ -312,6 +313,7 @@ class ExplorationBase(_Base):
                     cluster_key=item.cluster_key,
                     gas_key=item.gas_key,
                     initial_atoms=item.initial_atoms,
+                    adsorbate_atoms=item.adsorbate_atoms,
                     for_system=item.for_system,
                     known_events=known_events_snap,
                     simplify_in_worker=True,

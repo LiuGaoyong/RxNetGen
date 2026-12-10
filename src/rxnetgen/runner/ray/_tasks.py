@@ -51,6 +51,7 @@ __all__ = [
     "wait_one",
     "wait_batch",
     "actor_call",
+    "actor_submit",
     "task_optimization",
     "task_dimer",
     "task_neb",
@@ -100,16 +101,30 @@ def wait_batch(
     refs: list,
     *,
     max_returns: int = 16,
-    timeout: float | None = 0.05,
+    timeout: float | None = 0.0,
 ) -> tuple[list[object], list]:
-    """Return up to ``max_returns`` completed results and remaining refs."""
+    """Return up to ``max_returns`` completed results and remaining refs.
+
+    Blocks only until the first ref finishes (0 ms extra sleep), then drains
+    any other already-ready refs with ``timeout=0.0`` and fetches values in
+    one batched :func:`ray.get` call.
+    """
     if not refs:
         return [], []
     n_req = min(max(1, int(max_returns)), len(refs))
-    done, remaining = ray.wait(refs, num_returns=n_req, timeout=timeout)
-    if not done:
+    if timeout is None:
+        done, remaining = ray.wait(refs, num_returns=n_req)
+    else:
         done, remaining = ray.wait(refs, num_returns=1)
-    return [ray.get(r) for r in done], list(remaining)
+        if n_req > 1 and remaining:
+            extra, remaining = ray.wait(
+                remaining,
+                num_returns=min(n_req - 1, len(remaining)),
+                timeout=0.0,
+            )
+            if extra:
+                done = list(done) + list(extra)
+    return list(ray.get(done)), list(remaining)
 
 
 def actor_call(
@@ -120,6 +135,16 @@ def actor_call(
 ) -> Any:
     """Synchronously call one actor method from the driver or a task."""
     return ray.get(getattr(actor, method).remote(*args, **kwargs))
+
+
+def actor_submit(
+    actor: RayNetworkActorHandle,
+    method: str,
+    *args,
+    **kwargs,
+) -> Any:
+    """Asynchronously invoke one actor method; returns a Ray ObjectRef."""
+    return getattr(actor, method).remote(*args, **kwargs)
 
 
 def _use_positions_uuid(graph) -> bool:
@@ -497,6 +522,7 @@ def pure_task_adsorption(
     gas_key: str,
     *,
     initial_atoms: Atoms | None = None,
+    adsorbate_atoms: Atoms | None = None,
     for_system: str = "",
     known_events: Mapping[str, KnownEventFingerprint] | None = None,
     allow_fixed_atoms_adsorption: bool = False,
@@ -511,6 +537,7 @@ def pure_task_adsorption(
         cluster_key=cluster_key,
         gas_key=gas_key,
         initial_atoms=initial_atoms,
+        adsorbate_atoms=adsorbate_atoms,
         for_system=for_system,
         known_events=known_events,
         allow_fixed_atoms_adsorption=allow_fixed_atoms_adsorption,

@@ -180,6 +180,7 @@ class _RayComputeWorker:
         gas_key: str,
         *,
         initial_atoms: Atoms | None = None,
+        adsorbate_atoms: Atoms | None = None,
         for_system: str = "",
         known_events: Mapping[str, KnownEventFingerprint] | None = None,
         allow_fixed_atoms_adsorption: bool = False,
@@ -193,6 +194,7 @@ class _RayComputeWorker:
             cluster_key=cluster_key,
             gas_key=gas_key,
             initial_atoms=initial_atoms,
+            adsorbate_atoms=adsorbate_atoms,
             for_system=for_system,
             known_events=known_events,
             allow_fixed_atoms_adsorption=allow_fixed_atoms_adsorption,
@@ -276,25 +278,79 @@ class _RayComputeWorker:
 
 
 def compute_pool_size(config: Config) -> int:
-    """Compute concurrent Ray worker slots from cluster resources."""
+    """Compute concurrent Ray worker slots from cluster resources.
+
+    Honors ``ray_reserve_driver_cpus`` so the Driver, ``RayNetworkActor``, and
+    Ray system daemons keep dedicated CPU headroom on saturated nodes instead
+    of thrashing against ``P == total_cpus`` compute workers:
+
+    * ``-1`` (auto, default): reserve 1 CPU when the cluster exposes at least
+      4 CPUs, ``parallel_workers <= 0`` (auto-sized), and tasks are CPU-bound
+      (``parallel_ngpus_for_tasks == 0``).
+    * ``0``: reserve no CPUs.
+    * ``> 0``: reserve exactly that many CPUs from ``total_cpus``.
+    """
     ncpus = max(1, int(config.parallel_ncpus_for_tasks))
     ngpus = max(0.0, float(getattr(config, "parallel_ngpus_for_tasks", 0.0)))
+    reserve_cfg = int(getattr(config, "ray_reserve_driver_cpus", -1))
+    explicit_workers = int(config.parallel_workers)
     try:
         resources = ray.cluster_resources() if ray.is_initialized() else {}
     except Exception:
         resources = {}
     total_cpus = int(resources.get("CPU", 0))
     if total_cpus <= 0:
-        p = max(1, int(config.parallel_workers))
+        p = max(1, explicit_workers)
     else:
-        p = max(1, total_cpus // ncpus)
+        if reserve_cfg > 0:
+            reserve = reserve_cfg
+        elif (
+            reserve_cfg < 0
+            and explicit_workers <= 0
+            and ngpus <= 0.0
+            and total_cpus >= 4
+        ):
+            reserve = 1
+        else:
+            reserve = 0
+        avail_cpus = max(ncpus, total_cpus - reserve)
+        p = max(1, avail_cpus // ncpus)
     if ngpus > 0.0:
         total_gpus = float(resources.get("GPU", 0.0))
         if total_gpus > 0.0:
             p = min(p, max(1, int(total_gpus // ngpus)))
-    if int(config.parallel_workers) > 0:
-        p = min(p, int(config.parallel_workers))
+    if explicit_workers > 0:
+        p = min(p, explicit_workers)
     return max(1, p)
+
+
+def _wait_ready_refs(
+    refs: list[Any],
+    *,
+    max_returns: int,
+    timeout: float | None,
+) -> list[Any]:
+    """Return ready refs without sleeping when at least one task is done.
+
+    When ``timeout is None`` (e.g. ``drain()``), blocks until ``n_req`` refs
+    finish. Otherwise blocks until the first ref completes (0 ms extra sleep),
+    then drains up to ``n_req - 1`` additional already-ready refs with
+    ``timeout=0.0``.
+    """
+    n_req = min(max(1, int(max_returns)), len(refs))
+    if timeout is None:
+        done, _ = ray.wait(refs, num_returns=n_req)
+        return list(done)
+    done, remaining = ray.wait(refs, num_returns=1)
+    if n_req > 1 and remaining:
+        extra, _ = ray.wait(
+            remaining,
+            num_returns=min(n_req - 1, len(remaining)),
+            timeout=0.0,
+        )
+        if extra:
+            return list(done) + list(extra)
+    return list(done)
 
 
 class ComputePoolProtocol:
@@ -324,7 +380,7 @@ class ComputePoolProtocol:
         self,
         *,
         max_returns: int = 16,
-        timeout: float | None = 0.05,
+        timeout: float | None = 0.0,
     ) -> list[tuple[Any, Any, BaseException | None]]:
         raise NotImplementedError
 
@@ -411,18 +467,31 @@ class RayComputeWorkerPool(ComputePoolProtocol):
         self,
         *,
         max_returns: int = 16,
-        timeout: float | None = 0.05,
+        timeout: float | None = 0.0,
     ) -> list[tuple[Any, Any, BaseException | None]]:
         if not self._inflight:
             return []
         refs = list(self._inflight)
-        n_req = min(max(1, int(max_returns)), len(refs))
-        done, _ = ray.wait(refs, num_returns=n_req, timeout=timeout)
-        if not done:
-            done, _ = ray.wait(refs, num_returns=1)
-        out: list[tuple[Any, Any, BaseException | None]] = []
-        for ref in done:
-            worker_idx, meta = self._inflight.pop(ref)
+        done = _wait_ready_refs(
+            refs,
+            max_returns=max_returns,
+            timeout=timeout,
+        )
+        entries = [self._inflight.pop(ref) for ref in done]
+        # Fast path: fetch all completed values in one batched Ray IPC call.
+        try:
+            values = ray.get(done)
+        except Exception:
+            values = None
+        if values is not None:
+            out: list[tuple[Any, Any, BaseException | None]] = []
+            for (worker_idx, meta), res in zip(entries, values, strict=True):
+                self._idle.append(worker_idx)
+                out.append((res, meta, None))
+            return out
+
+        out = []
+        for ref, (worker_idx, meta) in zip(done, entries, strict=True):
             try:
                 res = ray.get(ref)
                 self._idle.append(worker_idx)
@@ -562,18 +631,28 @@ class StatelessRayDispatcher(ComputePoolProtocol):
         self,
         *,
         max_returns: int = 16,
-        timeout: float | None = 0.05,
+        timeout: float | None = 0.0,
     ) -> list[tuple[Any, Any, BaseException | None]]:
         if not self._inflight:
             return []
         refs = list(self._inflight)
-        n_req = min(max(1, int(max_returns)), len(refs))
-        done, _ = ray.wait(refs, num_returns=n_req, timeout=timeout)
-        if not done:
-            done, _ = ray.wait(refs, num_returns=1)
+        done = _wait_ready_refs(
+            refs,
+            max_returns=max_returns,
+            timeout=timeout,
+        )
+        metas = [self._inflight.pop(ref) for ref in done]
+        try:
+            values = ray.get(done)
+        except Exception:
+            values = None
+        if values is not None:
+            return [
+                (res, meta, None)
+                for res, meta in zip(values, metas, strict=True)
+            ]
         out: list[tuple[Any, Any, BaseException | None]] = []
-        for ref in done:
-            meta = self._inflight.pop(ref)
+        for ref, meta in zip(done, metas, strict=True):
             try:
                 out.append((ray.get(ref), meta, None))
             except Exception as exc:
