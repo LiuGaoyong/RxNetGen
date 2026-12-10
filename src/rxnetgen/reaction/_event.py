@@ -11,7 +11,7 @@ from ase.units import _e, _hplanck, kB
 from ase.visualize import view as _ase_view
 from pydantic import BaseModel, PositiveFloat, PositiveInt, model_validator
 
-from graphatoms.dataclasses import OurFrozenModel
+from graphatoms.base import OurFrozenModel
 from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.utils.bytestool import hash_string
@@ -57,6 +57,121 @@ def _moved_atoms_by_graph(
                 for vid in e.tuple:
                     graph_node_moved.add(vid)
     return graph_node_moved
+
+
+def moved_reactant_atoms(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+    *,
+    min_distance: float = 0.1,
+) -> set[int]:
+    """Return reactant atom indices involved in the event.
+
+    Used to compute site multiplicity under full-graph isomorphism reuse so
+    automorphisms that only permute spectator atoms do not inflate the rate,
+    while distinct symmetry-equivalent reaction sites are counted accurately.
+    """
+    n_r = len(r)
+    n_p = len(p)
+    moved: set[int] = set()
+
+    if g is not None and n_p > n_r:
+        # Adsorption: R atoms bonded to newly adsorbed gas atoms in P, plus any
+        # host bond changes between R and P[:n_r].
+        g_p = p.get_igraph()
+        for gas_vid in range(n_r, n_p):
+            for nbr in g_p.neighbors(gas_vid):
+                if nbr < n_r:
+                    moved.add(int(nbr))
+        g_r = r.get_igraph()
+        r_edges = {tuple(sorted(e.tuple)) for e in g_r.es}
+        p_host_edges = {
+            tuple(sorted(e.tuple))
+            for e in g_p.es
+            if e.tuple[0] < n_r and e.tuple[1] < n_r
+        }
+        for u, v in r_edges ^ p_host_edges:
+            moved.add(int(u))
+            moved.add(int(v))
+    elif g is not None and n_r > n_p:
+        # Desorption: the desorbing gas atoms in R[n_p:] plus their R anchors.
+        g_r = r.get_igraph()
+        for gas_vid in range(n_p, n_r):
+            moved.add(int(gas_vid))
+            for nbr in g_r.neighbors(gas_vid):
+                moved.add(int(nbr))
+    else:
+        moved = {v for v in _moved_atoms_by_graph(r=r, p=p, t=t) if v < n_r}
+
+    if not moved:
+        n_common = min(n_r, n_p)
+        if n_common > 0:
+            disp = np.linalg.norm(
+                p.positions[:n_common] - r.positions[:n_common], axis=1
+            )
+            moved = {int(i) for i in np.flatnonzero(disp >= min_distance)}
+    if not moved:
+        moved = set(range(n_r))
+    return moved
+
+
+def count_distinct_graph_matches(
+    match_mode: np.ndarray,
+    moved_r_atoms: set[int] | list[int] | np.ndarray,
+) -> int:
+    """Count distinct symmetry-equivalent reaction sites in a full-graph match.
+
+    Each row ``m`` of ``match_mode`` has ``m[sys_idx] = r_idx``.  Two
+    automorphism mappings represent the same physical site if they map
+    ``moved_r_atoms`` to the same subset of system atom indices.
+    """
+    arr = np.asarray(match_mode, dtype=int)
+    if arr.ndim == 1:
+        return 1 if arr.size > 0 else 0
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return 0
+    moved_arr = np.asarray(
+        sorted(set(int(i) for i in moved_r_atoms)), dtype=int
+    )
+    if moved_arr.size == 0:
+        return 1
+    seen: set[frozenset[int]] = set()
+    for row in arr:
+        sys_sites = frozenset(np.flatnonzero(np.isin(row, moved_arr)).tolist())
+        seen.add(sys_sites)
+    return max(1, len(seen))
+
+
+def graph_isomorphism_match(
+    system: SysGraph,
+    pattern: SysGraph,
+) -> np.ndarray | None:
+    """Return exact VF2 full-graph isomorphisms from ``system`` to ``pattern``.
+
+    Returns an ``(N_iso, N_atoms)`` int array where ``res[k, sys_idx]`` is the
+    matched pattern index (matching ``BondGraph.get_match_mode`` with
+    ``return_match_target=True``), or ``None`` when not isomorphic.
+    """
+    if len(system) != len(pattern):
+        return None
+    if system.nbonds != pattern.nbonds:
+        return None
+    if system.hash != pattern.hash:
+        return None
+    if not np.array_equal(np.sort(system.numbers), np.sort(pattern.numbers)):
+        return None
+    c_sys = system.node_colors.tolist()
+    c_pat = pattern.node_colors.tolist()
+    isos = system.get_igraph().get_isomorphisms_vf2(
+        pattern.get_igraph(),
+        color1=c_sys,
+        color2=c_pat,
+    )
+    if not isos:
+        return None
+    return np.asarray(isos, dtype=int)
 
 
 def _sub_rtgp_graphs(
@@ -502,7 +617,12 @@ class EventBase(RTGP, MoveABC):
                 "The `atoms` should be a System "
                 + "when `matched_indxs` is None."
             )
-            matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
+            if self.R.check_induced_graph():
+                matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
+            else:
+                matched_indxs = graph_isomorphism_match(atoms, self.R)
+                if matched_indxs is None:
+                    raise ValueError("no graph match")
         matched_indxs = np.asarray(matched_indxs, dtype=int)
 
         if not isinstance(atoms, Atoms):
@@ -786,7 +906,12 @@ class ApplyPayload:
             assert isinstance(atoms, System), (
                 "The `atoms` should be a System when `matched_indxs` is None."
             )
-            matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
+            if self.R.check_induced_graph():
+                matched_indxs = atoms.get_match_mode(self.R)  # type: ignore
+            else:
+                matched_indxs = graph_isomorphism_match(atoms, self.R)
+                if matched_indxs is None:
+                    raise ValueError("no graph match")
         matched_indxs = np.asarray(matched_indxs, dtype=int)
 
         if not isinstance(atoms, Atoms):

@@ -399,6 +399,26 @@ def test_real_ray_compute_worker_pool_lifecycle(tmp_path: Path) -> None:
         assert all(exc is None for _, _, exc in done)
         assert pool.has_idle()
 
+        # Both workers now cache sys_ref (LRU) and pat_ref (latest_slots).
+        assert sys_ref.hex() in pool._slot_caches[0].lru_refs
+        assert (
+            pool._slot_caches[0].latest_slots["pattern_store"] == pat_ref.hex()
+        )
+        # Subsequent call on worker 0 elides both Plasma ObjectRefs!
+        c_args, c_kw, _ = pool._prepare_cached_call(
+            0,
+            "run_match_chunk",
+            (sys_ref, [(rxn.hash, True, "r", 0.0)], pat_ref),
+            {},
+        )
+        assert c_args[0] == (_worker_pool._CACHE_SENTINEL, None, sys_ref.hex())
+        assert c_args[2] == (
+            _worker_pool._CACHE_SENTINEL,
+            "pattern_store",
+            pat_ref.hex(),
+        )
+        assert "_cache_put" not in c_kw
+
         # Regression: run_one() must run on a pooled worker without deadlocking
         # even when pool.size == cluster num_cpus (all CPUs held by the pool).
         one_res = pool.run_one(
@@ -877,3 +897,167 @@ def test_parallel_analysis_batch_and_dynamic_match_chunks(
     kmc._solve_matching(sys_a)
     assert len(submitted_chunks) == 8
     assert all(len(c) == 1 for c in submitted_chunks)
+
+
+def test_actor_scoped_snapshot_incremental_keys_and_apply_info(
+    tmp_path: Path,
+) -> None:
+    """Scoped snapshots, incremental bundles, and TS-free apply info RPC."""
+    from ase.cluster import Octahedron
+
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        outputs=str(tmp_path / "run"),
+        restart=False,
+        geometry=GeometryConfig(tolerance=0.2, reconstruction_check=True),
+        event=EventConfig(),
+    )
+    actor_obj = object.__new__(_actor._RayNetworkActor)
+    actor_obj._config = cfg
+    actor_obj._network = ReactionNetwork(
+        path=tmp_path / "run" / "event",
+        restart=False,
+        config=cfg.event,
+    )
+    rxn = _sample_reaction()
+    actor_obj._network.write_event(rxn, "c1", "s1", persist=False)
+
+    # Seed Known-SPs & soft modes on both c1 (active) and c_other (unrelated)
+    actor_obj._network.scheduler.add_known_sp(
+        "c1", rxn.hash, np.array([1.0, 0.0, 0.0])
+    )
+    actor_obj._network.scheduler.add_known_sp(
+        "c_other", "other_ev", np.array([0.0, 1.0, 0.0])
+    )
+    actor_obj._network.set_cluster_soft_modes(
+        "c1", np.array([[1.0, 0.0, 0.0]]), persist=False
+    )
+    actor_obj._network.set_cluster_soft_modes(
+        "c_other", np.array([[0.0, 1.0, 0.0]]), persist=False
+    )
+
+    sys_obj = System.from_ase(
+        Octahedron("Pd", 3), parse_atoms_is_outer_or_not=True
+    )
+    cluster = Cluster.from_select(sys_obj, np.array([0]), method="distance")
+
+    # Scoped snapshot only includes requested cluster_keys ("c1") and excludes
+    # already-known event fingerprints when known_event_keys is passed.
+    _, snap_full = asyncio.run(
+        actor_obj.prepare_exploration_batch({"c1": cluster})
+    )
+    assert list(snap_full["known_sps"].keys()) == ["c1"]
+    assert list(snap_full["soft_modes"].keys()) == ["c1"]
+    assert rxn.hash in snap_full["known_events"]
+
+    _, snap_delta = asyncio.run(
+        actor_obj.prepare_exploration_batch(
+            {"c1": cluster},
+            known_event_keys=[rxn.hash],
+        )
+    )
+    assert snap_delta["known_events"] == {}
+
+    # Single TS-free RPC read_event_apply_info returns (info, ApplyPayload, tol)
+    info, payload, tol = asyncio.run(actor_obj.read_event_apply_info(rxn.hash))
+    assert info.key_rxn == rxn.hash
+    assert len(payload.R) == len(rxn.R)
+    assert tol == pytest.approx(0.2)
+
+    # Incremental export_apply_bundle_light skips cached payloads but still
+    # reports fresh per-event tolerances.
+    new_pl, tols = asyncio.run(
+        actor_obj.export_apply_bundle_light(
+            [rxn.hash], cached_rxn_keys=[rxn.hash]
+        )
+    )
+    assert new_pl == {}
+    assert tols[rxn.hash] == pytest.approx(0.2)
+
+
+def test_ray_init_local_dashboard_disabled_unless_cluster_or_env(
+    monkeypatch,
+) -> None:
+    """RayRunnerBase._init_ray disables dashboard locally, not on clusters."""
+    from rxnetgen.runner.ray import _runner
+
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(_runner.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(_runner.ray, "init", lambda **kw: calls.append(kw))
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.delenv("RXNETGEN_RAY_DASHBOARD", raising=False)
+
+    runner = object.__new__(_runner.RayRunnerBase)
+    runner.config = SimpleNamespace(parallel_workers=4)
+
+    runner._init_ray()
+    assert calls[-1]["include_dashboard"] is False
+    assert calls[-1]["num_cpus"] == 4
+
+    monkeypatch.setenv("RAY_ADDRESS", "auto")
+    runner._init_ray()
+    assert "include_dashboard" not in calls[-1]
+
+    monkeypatch.delenv("RAY_ADDRESS", raising=False)
+    monkeypatch.setenv("RXNETGEN_RAY_DASHBOARD", "1")
+    runner._init_ray()
+    assert "include_dashboard" not in calls[-1]
+
+
+def test_worker_cache_affinity_and_latest_slot_replacement() -> None:
+    """_WorkerSlotCache + _RayComputeWorker._resolve_arg handle LRU & slots."""
+    worker_cls = _worker_pool._RayComputeWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_cls)
+    worker._lru_cache = _worker_pool.OrderedDict()
+    worker._latest_slots = {}
+
+    obj_a = {"k": "a"}
+    obj_b = {"k": "b"}
+    assert (
+        worker._resolve_arg("cluster", obj_a, {"cluster": ("ref-a", False)})
+        is obj_a
+    )
+    assert (
+        worker._resolve_arg(
+            "cluster",
+            (_worker_pool._CACHE_SENTINEL, None, "ref-a"),
+            None,
+        )
+        is obj_a
+    )
+
+    # Latest-slot replaces superseded snapshot immediately
+    assert (
+        worker._resolve_arg(
+            "known_events", obj_a, {"known_events": ("ev-1", True)}
+        )
+        is obj_a
+    )
+    assert (
+        worker._resolve_arg(
+            "known_events", obj_b, {"known_events": ("ev-2", True)}
+        )
+        is obj_b
+    )
+    assert (
+        worker._resolve_arg(
+            "known_events",
+            (_worker_pool._CACHE_SENTINEL, "known_events", "ev-2"),
+            None,
+        )
+        is obj_b
+    )
+
+    # Affinity picks the idle worker that already holds the primary ref
+    pool = object.__new__(_worker_pool.RayComputeWorkerPool)
+    pool._idle = deque([0, 1])
+    pool._slot_caches = [
+        _worker_pool._WorkerSlotCache(),
+        _worker_pool._WorkerSlotCache(),
+    ]
+    pool._slot_caches[1].apply_updates([("cluster", "ref-a", False)])
+    assert pool._pick_idle_worker("ref-a") == 1
+    assert list(pool._idle) == [0]

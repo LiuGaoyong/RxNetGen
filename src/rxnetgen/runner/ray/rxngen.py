@@ -32,6 +32,8 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
 
     @override
     def _init_run_state(self) -> None:
+        self._apply_payload_cache: dict[str, Any] = {}
+        self._apply_event_ref: Any | None = None
         fname = "match_apply_recorder.json"
         self._match_apply_path = self.path.joinpath(fname)
         if not self.config.restart:
@@ -119,16 +121,38 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
         if not needed_rxns:
             return dct
 
-        payload_store, tol_store = actor_call(
-            self.actor, "export_apply_bundle_light", sorted(needed_rxns)
-        )
-        event_ref = ray.put(payload_store)
+        payload_cache = getattr(self, "_apply_payload_cache", None)
+        if payload_cache is None:
+            payload_cache = {}
+            self._apply_payload_cache = payload_cache
+        cached_needed = [rk for rk in needed_rxns if rk in payload_cache]
+        if cached_needed:
+            new_payloads, tol_store = actor_call(
+                self.actor,
+                "export_apply_bundle_light",
+                sorted(needed_rxns),
+                cached_needed,
+            )
+        else:
+            new_payloads, tol_store = actor_call(
+                self.actor,
+                "export_apply_bundle_light",
+                sorted(needed_rxns),
+            )
+        if new_payloads or getattr(self, "_apply_event_ref", None) is None:
+            payload_cache.update(new_payloads)
+            self._apply_event_ref = ray.put(payload_cache)
+        payload_store = payload_cache
+        event_ref = self._apply_event_ref
         tol_ref = ray.put(tol_store)
         pool = self.worker_pool
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
 
+        reuse_mode = str(
+            getattr(self.config.event, "reuse_mode", "subgraph")
+        ).lower()
         surviving_per_sys: list[
             tuple[str, Any, list[tuple[str, bool, None]]]
         ] = []
@@ -142,7 +166,10 @@ class RayReactionNetworkGenerator(RayExplorationMixin, RayRunnerBase):
                 pl = payload_store[rxn_key]
                 pat = pl.R if is_forward else pl.P
                 if not pattern_can_match_system(
-                    sys_sig, pat, tolerance=tol_store[rxn_key]
+                    sys_sig,
+                    pat,
+                    tolerance=tol_store[rxn_key],
+                    reuse_mode=reuse_mode,
                 ):
                     rec.add((rxn_key, is_forward))
                     continue

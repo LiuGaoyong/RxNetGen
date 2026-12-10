@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import dataclasses as dc
 import types
 from pathlib import Path
@@ -7,7 +8,7 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, NonNegativeFloat, PrivateAttr, model_validator
 
-from graphatoms.dataclasses import OurBaseModel
+from graphatoms.base import OurBaseModel
 from rxnetgen.config import Config, EventConfig
 from rxnetgen.reaction import EventBase, EventInfo
 from graphatoms.system.bonds import matchmode2nmatch
@@ -282,6 +283,7 @@ class MetaData(BaseModel):
         matching_dct: dict[tuple[str, bool], np.ndarray],
         *args,
         env_pressure: dict[str, float] | None = None,
+        nmatched_override: Mapping[tuple[str, bool], int] | None = None,
         **kwargs,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
         """Solve the BKL equation to select the reaction.
@@ -289,6 +291,10 @@ class MetaData(BaseModel):
         Args:
             matching_dct: The dictionary of the matching results.
                 (rxn_key, is_forward) -> the matched np.ndarray
+            env_pressure: Optional gas pressure map (Pa) keyed by gas hash.
+            nmatched_override: Optional per-``(rxn_key, is_forward)`` site
+                multiplicity overrides (used by full-graph isomorphism reuse
+                to count distinct reactive sites rather than automorphisms).
 
         Returns:
             1. The dataframe of the matching results.
@@ -304,7 +310,13 @@ class MetaData(BaseModel):
         for (rxn_key, is_forward), single_match_res in matching_dct.items():
             i: int = self.table.index_of(rxn_key)
             # Eliminate the overestimation caused by permutation symmetry.
-            nmatched = matchmode2nmatch(single_match_res)
+            if (
+                nmatched_override is not None
+                and (rxn_key, is_forward) in nmatched_override
+            ):
+                nmatched = int(nmatched_override[(rxn_key, is_forward)])
+            else:
+                nmatched = matchmode2nmatch(single_match_res)
             if is_forward:
                 rate = self.table.rate_forword[i]
                 key_g = self.table.key_g[i]

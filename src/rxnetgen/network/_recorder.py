@@ -29,7 +29,7 @@ from typing import Annotated, Any, Literal, Self, override
 
 import pydantic
 
-from graphatoms.dataclasses import OurBaseModel
+from graphatoms.base import OurBaseModel
 
 
 class RecorderItemBase(pydantic.BaseModel):

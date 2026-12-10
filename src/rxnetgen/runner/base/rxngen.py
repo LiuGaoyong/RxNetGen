@@ -1,13 +1,14 @@
 """The steps for the on-the-fly KMC simulation."""
 
 from collections import defaultdict
+import math
 from pathlib import Path
 from time import perf_counter
-from typing import override
+from typing import Any, override
 
 from ase import Atoms
 
-from graphatoms.dataclasses import OurBaseModel
+from graphatoms.base import OurBaseModel
 from rxnetgen.config import Config
 from rxnetgen.runner.common._helper import (
     _tolerance_for_cluster,
@@ -41,6 +42,7 @@ class ReactionNetworkGenerator(ExplorationBase):
     @override
     def __init__(self, *, config: Config) -> None:
         super().__init__(config=config)
+        self._apply_payload_cache: dict[str, Any] = {}
         fname = "match_apply_recorder.json"
         self.__path = self.path.joinpath(fname)
         if not self.config.restart:
@@ -133,11 +135,17 @@ class ReactionNetworkGenerator(ExplorationBase):
             return dct
 
         use_tol = float(self.config.geometry.tolerance) > 0.0
-        payload_store = {}
+        reuse_mode = str(
+            getattr(self.config.event, "reuse_mode", "subgraph")
+        ).lower()
+        payload_store = self._apply_payload_cache
         tol_store: dict[str, float] = {}
         for rxn_key in key_rxns:
-            info, payload = self.network.read_event_for_apply(rxn_key)
-            payload_store[rxn_key] = payload
+            if rxn_key not in payload_store:
+                info, payload = self.network.read_event_for_apply(rxn_key)
+                payload_store[rxn_key] = payload
+            else:
+                info = self.network.read_event_info(rxn_key)
             tol_store[rxn_key] = (
                 float(
                     _tolerance_for_cluster(
@@ -152,9 +160,7 @@ class ReactionNetworkGenerator(ExplorationBase):
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
         is_serial = str(self.config.parallel).lower() == "serial"
-        pending_chunks: list[
-            tuple[str, System, list[tuple[str, bool, None]]]
-        ] = []
+        sys_specs: list[tuple[str, System, list[tuple[str, bool, None]]]] = []
         total_pairs = 0
         for sys_key, system in list(dct.items()):
             # `record` is a plain dict after a restart (JSON round trip).
@@ -170,15 +176,42 @@ class ReactionNetworkGenerator(ExplorationBase):
                     pl = payload_store[rxn_key]
                     pat = pl.R if is_forward else pl.P
                     if not pattern_can_match_system(
-                        sys_sig, pat, tolerance=tol_store[rxn_key]
+                        sys_sig,
+                        pat,
+                        tolerance=tol_store[rxn_key],
+                        reuse_mode=reuse_mode,
                     ):
                         record.add((rxn_key, is_forward))
                         continue
                     specs.append((rxn_key, is_forward, None))
-            total_pairs += len(specs)
-            for i in range(0, len(specs), chunk_size):
+            if specs:
+                total_pairs += len(specs)
+                sys_specs.append((sys_key, system, specs))
+
+        eff_workers = (
+            self._window_size()
+            if hasattr(self, "_window_size")
+            else max(1, int(getattr(self.executor, "nworkers", 1)))
+        )
+        min_chunk = 2 if use_tol else 4
+        eff_chunk = (
+            chunk_size
+            if is_serial or eff_workers <= 1 or total_pairs <= min_chunk
+            else max(
+                min_chunk,
+                min(
+                    chunk_size,
+                    math.ceil(total_pairs / max(1, eff_workers * 2)),
+                ),
+            )
+        )
+        pending_chunks: list[
+            tuple[str, System, list[tuple[str, bool, None]]]
+        ] = []
+        for sys_key, system, specs in sys_specs:
+            for i in range(0, len(specs), eff_chunk):
                 pending_chunks.append(
-                    (sys_key, system, specs[i : i + chunk_size])
+                    (sys_key, system, specs[i : i + eff_chunk])
                 )
 
         msg = (
@@ -192,7 +225,7 @@ class ReactionNetworkGenerator(ExplorationBase):
         # execute apply chunks (in-process for serial, pool otherwise)
         # -----------------------------------------------------------
         completed_chunks: list[tuple[str, list]] = []
-        if is_serial or len(pending_chunks) <= 1:
+        if is_serial or eff_workers <= 1 or len(pending_chunks) <= 1:
             for sys_key, system, chunk in pending_chunks:
                 completed_chunks.append(
                     (
@@ -209,13 +242,18 @@ class ReactionNetworkGenerator(ExplorationBase):
                     )
                 )
         else:
+            worker_cfg = (
+                None
+                if getattr(self.executor, "has_worker_config", False)
+                else self.config
+            )
             futures: list = []
             for sys_key, system, chunk in pending_chunks:
                 sub_payloads = {rk: payload_store[rk] for rk, _, _ in chunk}
                 sub_tols = {rk: tol_store[rk] for rk, _, _ in chunk}
                 fut = self.executor.submit(
                     compute_apply_chunk,
-                    self.config,
+                    worker_cfg,
                     system,
                     chunk,
                     sub_payloads,
@@ -224,10 +262,12 @@ class ReactionNetworkGenerator(ExplorationBase):
                     parse_new_system=True,
                 )
                 futures.append(fut)
-            while len(futures) > 0:
-                res_chunk, futures = self.executor.wait(futures)  # type: ignore
-                completed_chunks.append(("", res_chunk))
+            while futures:
+                batch_res, futures = self.executor.wait_batch(futures)
+                for res_chunk in batch_res:
+                    completed_chunks.append(("", res_chunk))
 
+        recon_updated = False
         for sys_key_hint, res_chunk in completed_chunks:
             for rxn_key, forward, apply_result, rmsd in res_chunk:
                 if sys_key_hint:
@@ -255,7 +295,9 @@ class ReactionNetworkGenerator(ExplorationBase):
                         for_cluster=info.for_cluster,
                         rmsd=rmsd,
                         n_atoms=n_recon,
+                        persist=False,
                     )
+                    recon_updated = True
                     if not recon_ok:
                         self.logger.warning(
                             self._reformat_message(
@@ -278,6 +320,13 @@ class ReactionNetworkGenerator(ExplorationBase):
                     msg += f"Its type is {type(apply_result)}."
                     self.logger.error(self._reformat_message(msg))
                     raise AssertionError(msg)
+
+        if (
+            recon_updated
+            and use_tol
+            and bool(self.config.geometry.reconstruction_check)
+        ):
+            self.network.persistence_equivalence()
 
         # Mark all submitted pairs completed after execution finishes.
         for sys_key, _, chunk in pending_chunks:

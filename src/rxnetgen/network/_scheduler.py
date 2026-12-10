@@ -6,7 +6,7 @@ from typing import Any, Self, override
 import numpy as np
 from pydantic import BaseModel, FilePath, NewPath, validate_call
 
-from graphatoms.dataclasses._numpydantic import NDArray
+from graphatoms.base import NDArray
 from graphatoms.system import SysGraph  # type: ignore
 from graphatoms.utils.bytestool import atomic_write
 

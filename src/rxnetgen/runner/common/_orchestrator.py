@@ -14,7 +14,7 @@ from typing import Literal
 
 import numpy as np
 from ase import Atoms
-from graphatoms.system import Cluster, Gas
+from graphatoms.system import Cluster, Gas, System
 
 from rxnetgen.config import Config
 from rxnetgen.network._attempt import (
@@ -49,11 +49,13 @@ __all__ = [
 
 @dc.dataclass
 class OptWorkItem:
-    """One cluster optimization job."""
+    """One cluster or system optimization job."""
 
     cluster_key: str
-    cluster: Cluster
+    cluster: Cluster | System
     labels: list[tuple[str, tuple[bool, int, str]]]
+    target_type: Literal["cluster", "system"] = "cluster"
+    allow_hash_change: bool = False
     kind: Literal["opt"] = "opt"
 
 
@@ -62,7 +64,7 @@ class BulkWorkItem:
     """One bulk Voronoi-edge NEB job."""
 
     cluster_key: str
-    cluster: Cluster
+    cluster: Cluster | System
     candidate_key: str
     intermediate_atoms: Atoms
     final_atoms: Atoms
@@ -82,7 +84,7 @@ class AdsWorkItem:
     cluster_key: str
     gas_key: str
     graph_label: str
-    cluster: Cluster
+    cluster: Cluster | System
     gas: Gas
     for_system: str
     irun: int
@@ -107,7 +109,7 @@ class DimerWorkItem:
     """One surface dimer search job with deterministic attempt metadata."""
 
     cluster_key: str
-    cluster: Cluster
+    cluster: Cluster | System
     spec: AttemptSpec
     kind: Literal["dimer"] = "dimer"
 
@@ -127,7 +129,7 @@ class ClusterPrefixState:
         self,
         *,
         cluster_key: str,
-        cluster: Cluster,
+        cluster: Cluster | System,
         for_system: str,
         maxtry: int,
         batch_size: int,
@@ -302,17 +304,68 @@ class ClusterPrefixState:
         return late
 
 
+def _unique_system_cores(
+    config: Config,
+    system: System,
+    raw_cores: list[np.ndarray],
+) -> list[np.ndarray]:
+    """Deduplicate equivalent site cores on ``system`` by local cluster hash."""
+    seen: set[str] = set()
+    unique_cores: list[np.ndarray] = []
+    for idx_core in raw_cores:
+        try:
+            local_hash = Cluster.from_select(
+                system,
+                idx_core,
+                env_threshold=config.site.env_threshold,
+                max_moved_threshold=config.site.max_moved_threshold,
+                method=config.site.method,
+            ).hash
+        except Exception:
+            local_hash = ",".join(str(int(i)) for i in idx_core)
+        if local_hash in seen:
+            continue
+        seen.add(local_hash)
+        unique_cores.append(idx_core)
+    return unique_cores
+
+
 def build_bulk_candidates(
-    cluster: Cluster,
+    cluster: Cluster | System,
     explored_bulk: set[str],
+    *,
+    config: Config | None = None,
 ) -> list[tuple[str, Atoms, Atoms]]:
-    """Return unexplored Voronoi NEB candidates for one bulk cluster."""
+    """Return unexplored Voronoi NEB candidates for a bulk cluster or system."""
     cluster_key = cluster.get_key_for_metadata(False)
     atoms = cluster.to_ase(
         exclude_bond_attibutes=True,
         exclude_energetics=True,
     ).copy()
     candidates: list[tuple[str, Atoms, Atoms]] = []
+    if isinstance(cluster, System):
+        if cluster.is_outer is None:
+            return []
+        if cluster.is_fix is None:
+            is_moved = np.ones_like(cluster.is_outer, dtype=bool)
+        else:
+            is_moved = np.logical_not(cluster.is_fix)
+        mask = np.logical_and(np.logical_not(cluster.is_outer), is_moved)
+        bulk_indices = [
+            np.array([int(idx)], dtype=int)
+            for idx in np.unique(np.where(mask)).astype(int)
+        ]
+        if config is not None and len(bulk_indices) > 1:
+            bulk_indices = _unique_system_cores(config, cluster, bulk_indices)
+        for core_arr in bulk_indices:
+            index = int(core_arr[0])
+            for key, inter, final in get_voronoi_candidates(atoms, index):
+                cand_key = f"{index}_{key}"
+                if f"{cluster_key}@{cand_key}" in explored_bulk:
+                    continue
+                candidates.append((cand_key, inter, final))
+        return candidates
+
     for index in np.unique(cluster.idx_core):
         for key, inter, final in get_voronoi_candidates(atoms, int(index)):
             if f"{cluster_key}@{key}" in explored_bulk:
@@ -323,45 +376,98 @@ def build_bulk_candidates(
 
 def build_adsorption_items(
     config: Config,
-    cluster: Cluster,
+    cluster: Cluster | System,
     gas: Gas,
     *,
     for_system: str,
 ) -> list[AdsWorkItem]:
-    """Generate the adsorption candidates for one ``(cluster, gas)`` pair."""
+    """Generate the adsorption candidates for one ``(cluster|system, gas)``."""
     cluster_key = cluster.get_key_for_metadata(False)
     gas_key = gas.get_key_for_metadata(False)
     graph_label = f"{cluster_key}_{gas_key}"
-    assert cluster.ncore > 0, "graph must have core"
-    adsorption_helper = AdsorptionHelper(
-        atoms=cluster.to_ase(
-            exclude_bond_attibutes=True,
-            exclude_energetics=True,
-        ).copy(),
-        adsorbate=gas,
-        core=np.unique(cluster.idx_core),
-        nfibonacci=int(config.exploration.nfibonacci),
-        distance_lst=np.arange(
-            config.exploration.min_distance,
-            config.exploration.max_distance,
-            config.exploration.step_distance,
-        ),
-        use_direct=True,
-        use_raw=True,
+    base_atoms = cluster.to_ase(
+        exclude_bond_attibutes=True,
+        exclude_energetics=True,
+    ).copy()
+    distance_lst = np.arange(
+        config.exploration.min_distance,
+        config.exploration.max_distance,
+        config.exploration.step_distance,
     )
+    nfib = int(config.exploration.nfibonacci)
     maxtry = int(config.exploration.maxtry)
-    lst = np.arange(1, adsorption_helper.nrun).astype(int)
     rng_seed = config.exploration.rng_seed
     rng = (
         np.random.default_rng(derive_attempt_seed(rng_seed, graph_label, 0))
         if rng_seed is not None
         else np.random.default_rng()
     )
+    n_base = cluster.natoms
+
+    if isinstance(cluster, System):
+        max_ncore = int(config.exploration.max_ncore_for_surface)
+        raw_cores = [
+            np.unique(np.where(core)).astype(int)  # type: ignore
+            for core in cluster.get_site_core(max_ncore=max_ncore)  # type: ignore
+        ]
+        if not raw_cores:
+            return []
+        unique_cores = _unique_system_cores(config, cluster, raw_cores)
+        all_ads: list[Atoms] = []
+        for idx_core in unique_cores:
+            helper = AdsorptionHelper(
+                atoms=base_atoms.copy(),
+                adsorbate=gas,
+                core=idx_core,
+                nfibonacci=nfib,
+                distance_lst=distance_lst,
+                use_direct=True,
+                use_raw=True,
+            )
+            for local_irun in range(helper.nrun):
+                cand = helper(irun=int(local_irun))
+                all_ads.append(
+                    Atoms(
+                        numbers=cand.numbers[n_base:].copy(),
+                        positions=cand.positions[n_base:].copy(),
+                    )
+                )
+        if not all_ads:
+            return []
+        lst = np.arange(1, len(all_ads)).astype(int)
+        if len(all_ads) > maxtry:
+            lst = rng.choice(lst, size=max(0, maxtry - 1), replace=False)
+        rng.shuffle(lst)
+        lst = np.append([0], lst)
+        return [
+            AdsWorkItem(
+                cluster_key=cluster_key,
+                gas_key=gas_key,
+                graph_label=graph_label,
+                cluster=cluster,
+                gas=gas,
+                adsorbate_atoms=all_ads[int(irun)],
+                for_system=for_system,
+                irun=int(irun),
+            )
+            for irun in lst
+        ]
+
+    assert cluster.ncore > 0, "graph must have core"
+    adsorption_helper = AdsorptionHelper(
+        atoms=base_atoms,
+        adsorbate=gas,
+        core=np.unique(cluster.idx_core),
+        nfibonacci=nfib,
+        distance_lst=distance_lst,
+        use_direct=True,
+        use_raw=True,
+    )
+    lst = np.arange(1, adsorption_helper.nrun).astype(int)
     if adsorption_helper.nrun > maxtry:
         lst = rng.choice(lst, size=maxtry - 1, replace=False)
     rng.shuffle(lst)
     lst = np.append([0], lst)
-    n_base = cluster.natoms
     items: list[AdsWorkItem] = []
     for irun in lst:
         cand = adsorption_helper(irun=int(irun))
@@ -507,17 +613,19 @@ class GlobalExplorationScheduler:
 
     def enqueue_bulk(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
         *,
         explored_bulk: set[str],
         for_system: str,
     ) -> int:
-        """Enqueue unexplored Voronoi NEB candidates for a bulk cluster."""
+        """Enqueue unexplored Voronoi NEB candidates for a bulk target."""
         ck = cluster.get_key_for_metadata(False)
         if ck in self._seen_bulk_clusters:
             return 0
         self._seen_bulk_clusters.add(ck)
-        cands = build_bulk_candidates(cluster, explored_bulk)
+        cands = build_bulk_candidates(
+            cluster, explored_bulk, config=self.config
+        )
         for key, inter, final in cands:
             self.bulk_queue.append(
                 BulkWorkItem(
@@ -533,7 +641,7 @@ class GlobalExplorationScheduler:
 
     def enqueue_adsorption(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
         gas: Gas,
         *,
         finished_adsorptions: set[str],
@@ -560,7 +668,7 @@ class GlobalExplorationScheduler:
 
     def register_surface_cluster(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
         *,
         for_system: str,
         start_dir_id: int = 0,

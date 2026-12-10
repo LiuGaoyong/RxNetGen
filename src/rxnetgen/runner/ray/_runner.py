@@ -9,6 +9,7 @@ runner package are reused for system parsing and cluster enumeration.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from ase.units import _e as _electron_charge
 from ase.units import kB as _boltzmann_constant
 from omegaconf import OmegaConf
 
-from rxnetgen.config import Config
+from rxnetgen.config import Config, validate_search_reuse_modes
 from rxnetgen.runner.common._base import (
     create_logger,
     find_clusters,
@@ -41,6 +42,7 @@ class RayRunnerBase:
     """Base class for the Ray-native runners."""
 
     def __init__(self, *, config: Config) -> None:
+        validate_search_reuse_modes(config)
         self.config: Config = config
         self.path = Path(config.outputs)
         self.path.mkdir(parents=True, exist_ok=True)
@@ -51,6 +53,13 @@ class RayRunnerBase:
         self._config_ref = ray.put(config)
         self._actor: RayNetworkActorHandle = create_network_actor(config)
         self._worker_pool: ComputePoolProtocol | None = None
+        # Cross-step incremental caches shared by RayExplorationMixin
+        self._known_events_cache: dict[str, Any] = {}
+        self._known_events_ref: Any | None = None
+        self._gas_cache: dict[str, Gas] = {}
+        self._gas_cache_ref: Any | None = None
+        self._gas_refs: dict[str, Any] = {}
+        self._cluster_refs: dict[str, Any] = {}
         self._init_gases()
         self._init_gas_numbers()
         self._init_run_state()
@@ -74,10 +83,19 @@ class RayRunnerBase:
         if ray.is_initialized():
             return
         pworkers = int(self.config.parallel_workers)
-        ray.init(
-            ignore_reinit_error=True,
-            num_cpus=None if pworkers <= 0 else pworkers,
-        )
+        init_kwargs: dict[str, Any] = {
+            "ignore_reinit_error": True,
+            "num_cpus": None if pworkers <= 0 else pworkers,
+        }
+        # Disable the local Ray dashboard by default to cut ~1.5-2s startup
+        # latency and avoid background dashboard-agent CPU usage. Never pass
+        # include_dashboard when connecting to an existing cluster.
+        if (
+            "RAY_ADDRESS" not in os.environ
+            and "RXNETGEN_RAY_DASHBOARD" not in os.environ
+        ):
+            init_kwargs["include_dashboard"] = False
+        ray.init(**init_kwargs)
 
     @property
     def actor(self) -> RayNetworkActorHandle:

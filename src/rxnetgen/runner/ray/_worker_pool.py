@@ -7,8 +7,9 @@ reads or writes network storage directly.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
+import dataclasses as dc
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,87 @@ __all__ = [
     "compute_pool_size",
     "create_compute_pool",
 ]
+
+_CACHE_SENTINEL = "__RXNETGEN_WORKER_CACHE__"
+_WORKER_LRU_MAX = 64
+_DRIVER_LRU_MAX = 48
+
+# Method -> (positional slot specs, keyword slot specs, primary affinity pos)
+# Each slot spec is ``(slot_name, is_latest_slot)``:
+# * ``is_latest_slot=True``: single-slot latest-version cache for large dicts
+#   (known_events, gas_cache, pattern_store, event_store, tolerance_store) so
+#   superseded snapshots are freed immediately.
+# * ``is_latest_slot=False``: bounded LRU cache for per-entity objects
+#   (cluster, gas, known_sps, soft_modes, system).
+_METHOD_CACHE_SPEC: dict[
+    str,
+    tuple[
+        dict[int, tuple[str, bool]],
+        dict[str, tuple[str, bool]],
+        int | None,
+    ],
+] = {
+    "run_dimer": (
+        {0: ("cluster", False)},
+        {
+            "known_events": ("known_events", True),
+            "known_sps": ("known_sps", False),
+            "soft_modes": ("soft_modes", False),
+            "gas_cache": ("gas_cache", True),
+        },
+        0,
+    ),
+    "run_adsorption": (
+        {0: ("gas", False), 1: ("cluster", False)},
+        {"known_events": ("known_events", True)},
+        1,
+    ),
+    "run_neb": (
+        {0: ("cluster", False)},
+        {},
+        0,
+    ),
+    "run_match_chunk": (
+        {0: ("system", False), 2: ("pattern_store", True)},
+        {},
+        0,
+    ),
+    "run_match_unique_chunk": (
+        {0: ("system", False), 2: ("pattern_store", True)},
+        {},
+        0,
+    ),
+    "run_apply_chunk": (
+        {
+            0: ("system", False),
+            2: ("event_store", True),
+            3: ("tolerance_store", True),
+        },
+        {},
+        0,
+    ),
+}
+
+
+@dc.dataclass
+class _WorkerSlotCache:
+    """Driver-side mirror of objects currently cached in one compute worker."""
+
+    lru_refs: OrderedDict[str, None] = dc.field(default_factory=OrderedDict)
+    latest_slots: dict[str, str] = dc.field(default_factory=dict)
+
+    def apply_updates(
+        self,
+        updates: list[tuple[str, str, bool]],
+    ) -> None:
+        for slot_name, ref_id, is_latest in updates:
+            if is_latest:
+                self.latest_slots[slot_name] = ref_id
+            else:
+                self.lru_refs[ref_id] = None
+                self.lru_refs.move_to_end(ref_id)
+                while len(self.lru_refs) > _DRIVER_LRU_MAX:
+                    self.lru_refs.popitem(last=False)
 
 
 def _run_match_chunk_impl(
@@ -109,6 +191,8 @@ class _RayComputeWorker:
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        self._lru_cache: OrderedDict[str, Any] = OrderedDict()
+        self._latest_slots: dict[str, tuple[str, Any]] = {}
         if bool(getattr(config, "pin_worker_threads", True)):
             ncpus = max(1, int(getattr(config, "parallel_ncpus_for_tasks", 1)))
             pin_worker_threads(ncpus)
@@ -117,6 +201,40 @@ class _RayComputeWorker:
             get_calculator(config)
         except Exception:
             pass
+
+    def _resolve_arg(
+        self,
+        name: str,
+        val: Any,
+        cache_put: dict[str, tuple[str, bool]] | None,
+    ) -> Any:
+        if (
+            isinstance(val, tuple)
+            and len(val) == 3
+            and val[0] == _CACHE_SENTINEL
+        ):
+            _, slot_name, ref_id = val
+            if slot_name is not None:
+                cached_id, obj = self._latest_slots[slot_name]
+                if cached_id != ref_id:
+                    raise KeyError(
+                        f"Stale worker cache slot {slot_name!r}: "
+                        f"{cached_id} != {ref_id}"
+                    )
+                return obj
+            obj = self._lru_cache[ref_id]
+            self._lru_cache.move_to_end(ref_id)
+            return obj
+        if cache_put and name in cache_put:
+            ref_id, is_latest = cache_put[name]
+            if is_latest:
+                self._latest_slots[name] = (ref_id, val)
+            else:
+                self._lru_cache[ref_id] = val
+                self._lru_cache.move_to_end(ref_id)
+                while len(self._lru_cache) > _WORKER_LRU_MAX:
+                    self._lru_cache.popitem(last=False)
+        return val
 
     def run_optimization(
         self,
@@ -140,21 +258,30 @@ class _RayComputeWorker:
 
     def run_dimer(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System | Any,
         cluster_key: str,
         *,
         attempt_spec: AttemptSpec | None = None,
-        known_events: Mapping[str, KnownEventFingerprint] | None = None,
+        known_events: Mapping[str, KnownEventFingerprint] | Any | None = None,
         known_sps: tuple[list[str], np.ndarray, np.ndarray | None]
+        | Any
         | None = None,
-        soft_modes: np.ndarray | None = None,
-        gas_cache: Mapping[str, Gas] | None = None,
+        soft_modes: np.ndarray | Any | None = None,
+        gas_cache: Mapping[str, Gas] | Any | None = None,
         for_system: str = "",
         allow_fixed_bonds_change: bool = False,
         allow_desorption: bool | str = "all",
         allow_metal_element_in_gas: bool = False,
         deep_copy: bool = True,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> HelperDimerResult:
+        cluster = self._resolve_arg("cluster", cluster, _cache_put)
+        known_events = self._resolve_arg(
+            "known_events", known_events, _cache_put
+        )
+        known_sps = self._resolve_arg("known_sps", known_sps, _cache_put)
+        soft_modes = self._resolve_arg("soft_modes", soft_modes, _cache_put)
+        gas_cache = self._resolve_arg("gas_cache", gas_cache, _cache_put)
         return compute_dimer(
             config=self._config,
             cluster=cluster,
@@ -174,19 +301,25 @@ class _RayComputeWorker:
 
     def run_adsorption(
         self,
-        gas: Gas,
-        graph: Cluster | System,
+        gas: Gas | Any,
+        graph: Cluster | System | Any,
         cluster_key: str,
         gas_key: str,
         *,
         initial_atoms: Atoms | None = None,
         adsorbate_atoms: Atoms | None = None,
         for_system: str = "",
-        known_events: Mapping[str, KnownEventFingerprint] | None = None,
+        known_events: Mapping[str, KnownEventFingerprint] | Any | None = None,
         allow_fixed_atoms_adsorption: bool = False,
         deep_copy: bool = True,
         irun: int = 0,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> HelperAdsorptionResult:
+        gas = self._resolve_arg("gas", gas, _cache_put)
+        graph = self._resolve_arg("cluster", graph, _cache_put)
+        known_events = self._resolve_arg(
+            "known_events", known_events, _cache_put
+        )
         return compute_adsorption(
             gas=gas,
             config=self._config,
@@ -205,7 +338,7 @@ class _RayComputeWorker:
 
     def run_neb(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System | Any,
         cluster_key: str,
         intermediate_atoms: Atoms,
         final_atoms: Atoms,
@@ -215,7 +348,9 @@ class _RayComputeWorker:
         allow_fixed_bonds_change: bool = False,
         nimages: int = 5,
         deep_copy: bool = True,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> HelperNebResult:
+        cluster = self._resolve_arg("cluster", cluster, _cache_put)
         return compute_neb(
             config=self._config,
             cluster=cluster,
@@ -232,10 +367,16 @@ class _RayComputeWorker:
 
     def run_match_chunk(
         self,
-        system: System,
+        system: System | Any,
         chunk_specs: list[tuple[str, bool, str, float]],
-        pattern_store: Mapping[str, SysGraph],
+        pattern_store: Mapping[str, SysGraph] | Any,
+        *,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> list[tuple[str, bool, np.ndarray | None]]:
+        system = self._resolve_arg("system", system, _cache_put)
+        pattern_store = self._resolve_arg(
+            "pattern_store", pattern_store, _cache_put
+        )
         return _run_match_chunk_impl(
             self._config,
             system,
@@ -245,10 +386,16 @@ class _RayComputeWorker:
 
     def run_match_unique_chunk(
         self,
-        system: System,
+        system: System | Any,
         unique_specs: list[tuple[str, float]],
-        pattern_store: Mapping[str, SysGraph],
+        pattern_store: Mapping[str, SysGraph] | Any,
+        *,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> list[tuple[str, float, np.ndarray | None]]:
+        system = self._resolve_arg("system", system, _cache_put)
+        pattern_store = self._resolve_arg(
+            "pattern_store", pattern_store, _cache_put
+        )
         return _run_match_unique_chunk_impl(
             self._config,
             system,
@@ -258,14 +405,20 @@ class _RayComputeWorker:
 
     def run_apply_chunk(
         self,
-        system: System | Atoms,
+        system: System | Atoms | Any,
         chunk_specs: list[tuple[str, bool, np.ndarray | None]],
-        event_store: Mapping[str, EventBase | ApplyPayload],
-        tolerance_store: Mapping[str, float],
+        event_store: Mapping[str, EventBase | ApplyPayload] | Any,
+        tolerance_store: Mapping[str, float] | Any,
         *,
         raise_when_fail: bool = False,
         parse_new_system: bool = False,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
     ) -> list[tuple[str, bool, Atoms | System | str, float]]:
+        system = self._resolve_arg("system", system, _cache_put)
+        event_store = self._resolve_arg("event_store", event_store, _cache_put)
+        tolerance_store = self._resolve_arg(
+            "tolerance_store", tolerance_store, _cache_put
+        )
         return _run_apply_chunk_impl(
             self._config,
             system,
@@ -424,8 +577,13 @@ class RayComputeWorkerPool(ComputePoolProtocol):
         self._workers: list[Any] = [
             self._spawn_worker() for _ in range(self._size)
         ]
+        self._slot_caches: list[_WorkerSlotCache] = [
+            _WorkerSlotCache() for _ in range(self._size)
+        ]
         self._idle: deque[int] = deque(range(self._size))
-        self._inflight: dict[Any, tuple[int, Any]] = {}
+        self._inflight: dict[
+            Any, tuple[int, Any, list[tuple[str, str, bool]]]
+        ] = {}
         self._closed = False
 
     def _spawn_worker(self) -> Any:
@@ -436,6 +594,79 @@ class RayComputeWorkerPool(ComputePoolProtocol):
         if self._ngpus > 0.0:
             opts["num_gpus"] = self._ngpus
         return _RayComputeWorker.options(**opts).remote(self._config_ref)
+
+    def _pick_idle_worker(self, affinity_ref_id: str | None) -> int:
+        """Select an idle worker, preferring one with ``affinity_ref_id``."""
+        if affinity_ref_id is not None and len(self._idle) > 1:
+            for idx in self._idle:
+                if affinity_ref_id in self._slot_caches[idx].lru_refs:
+                    self._idle.remove(idx)
+                    return idx
+        return self._idle.popleft()
+
+    def _prepare_cached_call(
+        self,
+        worker_idx: int,
+        method: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any], list[tuple[str, str, bool]]]:
+        """Elide Plasma ObjectRefs already cached in ``worker_idx``."""
+        spec = _METHOD_CACHE_SPEC.get(method)
+        if spec is None:
+            return args, kwargs, []
+        pos_spec, kw_spec, _ = spec
+        slot_cache = self._slot_caches[worker_idx]
+        new_args = list(args)
+        new_kwargs = dict(kwargs)
+        cache_put: dict[str, tuple[str, bool]] = {}
+        pending_updates: list[tuple[str, str, bool]] = []
+
+        for pos_idx, (slot_name, is_latest) in pos_spec.items():
+            if pos_idx >= len(new_args):
+                continue
+            val = new_args[pos_idx]
+            if not isinstance(val, ray.ObjectRef):
+                continue
+            ref_id = val.hex()
+            if is_latest:
+                if slot_cache.latest_slots.get(slot_name) == ref_id:
+                    new_args[pos_idx] = (_CACHE_SENTINEL, slot_name, ref_id)
+                else:
+                    cache_put[slot_name] = (ref_id, True)
+                    pending_updates.append((slot_name, ref_id, True))
+            else:
+                if ref_id in slot_cache.lru_refs:
+                    new_args[pos_idx] = (_CACHE_SENTINEL, None, ref_id)
+                    pending_updates.append((slot_name, ref_id, False))
+                else:
+                    cache_put[slot_name] = (ref_id, False)
+                    pending_updates.append((slot_name, ref_id, False))
+
+        for kw_name, (slot_name, is_latest) in kw_spec.items():
+            if kw_name not in new_kwargs:
+                continue
+            val = new_kwargs[kw_name]
+            if not isinstance(val, ray.ObjectRef):
+                continue
+            ref_id = val.hex()
+            if is_latest:
+                if slot_cache.latest_slots.get(slot_name) == ref_id:
+                    new_kwargs[kw_name] = (_CACHE_SENTINEL, slot_name, ref_id)
+                else:
+                    cache_put[slot_name] = (ref_id, True)
+                    pending_updates.append((slot_name, ref_id, True))
+            else:
+                if ref_id in slot_cache.lru_refs:
+                    new_kwargs[kw_name] = (_CACHE_SENTINEL, None, ref_id)
+                    pending_updates.append((slot_name, ref_id, False))
+                else:
+                    cache_put[slot_name] = (ref_id, False)
+                    pending_updates.append((slot_name, ref_id, False))
+
+        if cache_put:
+            new_kwargs["_cache_put"] = cache_put
+        return tuple(new_args), new_kwargs, pending_updates
 
     @property
     def size(self) -> int:
@@ -457,10 +688,21 @@ class RayComputeWorkerPool(ComputePoolProtocol):
     ) -> Any:
         if not self._idle:
             raise RuntimeError("No idle compute worker available in pool.")
-        worker_idx = self._idle.popleft()
+        affinity_ref_id: str | None = None
+        spec = _METHOD_CACHE_SPEC.get(method)
+        if spec is not None:
+            aff_pos = spec[2]
+            if aff_pos is not None and aff_pos < len(args):
+                aff_val = args[aff_pos]
+                if isinstance(aff_val, ray.ObjectRef):
+                    affinity_ref_id = aff_val.hex()
+        worker_idx = self._pick_idle_worker(affinity_ref_id)
         worker = self._workers[worker_idx]
-        ref = getattr(worker, method).remote(*args, **kwargs)
-        self._inflight[ref] = (worker_idx, meta)
+        call_args, call_kwargs, cache_updates = self._prepare_cached_call(
+            worker_idx, method, args, kwargs
+        )
+        ref = getattr(worker, method).remote(*call_args, **call_kwargs)
+        self._inflight[ref] = (worker_idx, meta, cache_updates)
         return ref
 
     def wait_batch(
@@ -485,26 +727,35 @@ class RayComputeWorkerPool(ComputePoolProtocol):
             values = None
         if values is not None:
             out: list[tuple[Any, Any, BaseException | None]] = []
-            for (worker_idx, meta), res in zip(entries, values, strict=True):
+            for (worker_idx, meta, cache_updates), res in zip(
+                entries, values, strict=True
+            ):
+                if cache_updates:
+                    self._slot_caches[worker_idx].apply_updates(cache_updates)
                 self._idle.append(worker_idx)
                 out.append((res, meta, None))
             return out
 
         out = []
-        for ref, (worker_idx, meta) in zip(done, entries, strict=True):
+        for ref, (worker_idx, meta, cache_updates) in zip(
+            done, entries, strict=True
+        ):
             try:
                 res = ray.get(ref)
+                if cache_updates:
+                    self._slot_caches[worker_idx].apply_updates(cache_updates)
                 self._idle.append(worker_idx)
                 out.append((res, meta, None))
             except ray.exceptions.RayActorError as exc:
                 # Worker crashed (e.g. calculator segfault/OOM): replace it
-                # so the pool retains full capacity.
+                # so the pool retains full capacity and reset its cache mirror.
                 try:
                     ray.kill(self._workers[worker_idx], no_restart=True)
                 except Exception:
                     pass
                 if not self._closed:
                     self._workers[worker_idx] = self._spawn_worker()
+                    self._slot_caches[worker_idx] = _WorkerSlotCache()
                     self._idle.append(worker_idx)
                 out.append((None, meta, exc))
             except Exception as exc:
@@ -525,9 +776,14 @@ class RayComputeWorkerPool(ComputePoolProtocol):
             raise RuntimeError("No idle compute worker available in pool.")
         worker_idx = self._idle.popleft()
         worker = self._workers[worker_idx]
-        ref = getattr(worker, method).remote(*args, **kwargs)
+        call_args, call_kwargs, cache_updates = self._prepare_cached_call(
+            worker_idx, method, args, kwargs
+        )
+        ref = getattr(worker, method).remote(*call_args, **call_kwargs)
         try:
             res = ray.get(ref)
+            if cache_updates:
+                self._slot_caches[worker_idx].apply_updates(cache_updates)
             self._idle.append(worker_idx)
             return res
         except ray.exceptions.RayActorError:
@@ -537,6 +793,7 @@ class RayComputeWorkerPool(ComputePoolProtocol):
                 pass
             if not self._closed:
                 self._workers[worker_idx] = self._spawn_worker()
+                self._slot_caches[worker_idx] = _WorkerSlotCache()
                 self._idle.append(worker_idx)
             raise
         except Exception:
@@ -556,6 +813,7 @@ class RayComputeWorkerPool(ComputePoolProtocol):
                 except Exception:
                     pass
             self._workers.clear()
+            self._slot_caches.clear()
             self._idle.clear()
 
 

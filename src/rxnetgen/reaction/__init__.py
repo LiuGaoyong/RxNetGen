@@ -5,6 +5,9 @@ from rxnetgen.reaction._event import (
     EventBase,
     EventInfo,
     compute_event_hash,
+    count_distinct_graph_matches,
+    graph_isomorphism_match,
+    moved_reactant_atoms,
     simplify_rtgp_graphs,
 )
 from rxnetgen.reaction.reaction import Reaction, ReactionER, ReactionLH
@@ -15,6 +18,9 @@ __all__ = [
     "EventBase",
     "EventInfo",
     "compute_event_hash",
+    "count_distinct_graph_matches",
+    "graph_isomorphism_match",
+    "moved_reactant_atoms",
     "simplify_rtgp_graphs",
     "Adsorption",
     "Desorption",

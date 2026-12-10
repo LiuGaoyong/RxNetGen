@@ -95,45 +95,93 @@ class RayExplorationMixin:
             pool_size=pool.size,
         )
 
-        all_raw_clusters: dict[str, Cluster] = {}
+        search_mode = str(getattr(expl_cfg, "search_mode", "cluster")).lower()
+        all_raw_clusters: dict[str, Cluster | System] = {}
         cluster_meta: dict[str, list[tuple[str, tuple[bool, int, str]]]] = (
             defaultdict(list)
         )
+        sys_req_keys: dict[str, list[str]] = defaultdict(list)
 
-        from ._runner import RayRunnerBase
-
-        use_batch_analysis = (
-            len(systems) > 1
-            and hasattr(self, "analysis_batch")
-            and getattr(type(self), "analysis", None) is RayRunnerBase.analysis
-        )
-        if use_batch_analysis:
-            analyzed = self.analysis_batch(systems)  # type: ignore[attr-defined]
+        if search_mode == "system":
+            for req_key, sys_obj in systems.items():
+                sys_parsed = (
+                    sys_obj
+                    if isinstance(sys_obj, System)
+                    else self.get_system_for(sys_obj)  # type: ignore[attr-defined]
+                )
+                sk = sys_parsed.get_key_for_metadata(False)
+                if sk not in all_raw_clusters:
+                    all_raw_clusters[sk] = sys_parsed
+                cluster_meta[sk].append((sk, (True, 1, sk)))
+                sys_req_keys[sk].append(req_key)
         else:
-            analyzed = {
-                req_key: self.analysis(sys_obj)  # type: ignore[attr-defined]
-                for req_key, sys_obj in systems.items()
-            }
+            from ._runner import RayRunnerBase
 
-        for req_key, (dct, system_key, energy) in analyzed.items():
-            if system_key == "":
-                outcomes[req_key] = (False, energy)
-                continue
-            outcomes[req_key] = (True, energy)
-            for label, cluster in dct.items():
-                ck = cluster.get_key_for_metadata(False)
-                if ck not in all_raw_clusters:
-                    all_raw_clusters[ck] = cluster
-                cluster_meta[ck].append((system_key, label))
+            use_batch_analysis = (
+                len(systems) > 1
+                and hasattr(self, "analysis_batch")
+                and getattr(type(self), "analysis", None)
+                is RayRunnerBase.analysis
+            )
+            if use_batch_analysis:
+                analyzed = self.analysis_batch(systems)  # type: ignore[attr-defined]
+            else:
+                analyzed = {
+                    req_key: self.analysis(sys_obj)  # type: ignore[attr-defined]
+                    for req_key, sys_obj in systems.items()
+                }
+
+            for req_key, (dct, system_key, energy) in analyzed.items():
+                if system_key == "":
+                    outcomes[req_key] = (False, energy)
+                    continue
+                outcomes[req_key] = (True, energy)
+                for label, cluster in dct.items():
+                    ck = cluster.get_key_for_metadata(False)
+                    if ck not in all_raw_clusters:
+                        all_raw_clusters[ck] = cluster
+                    cluster_meta[ck].append((system_key, label))
 
         if not all_raw_clusters:
             return outcomes
 
-        cached_map, snapshot = actor_call(
-            self.actor,
-            "prepare_exploration_batch",
-            all_raw_clusters,
+        # Reuse Driver-side incremental caches across steps so long KMC/RxnGen
+        # runs only fetch new event fingerprints and gas objects from the actor.
+        known_events: dict[str, KnownEventFingerprint] | None = getattr(
+            self, "_known_events_cache", None
         )
+        if known_events is None:
+            known_events = {}
+            self._known_events_cache = known_events
+        gas_cache: dict[str, Gas] | None = getattr(self, "_gas_cache", None)
+        if gas_cache is None:
+            gas_cache = {}
+            self._gas_cache = gas_cache
+        gas_refs: dict[str, Any] | None = getattr(self, "_gas_refs", None)
+        if gas_refs is None:
+            gas_refs = {}
+            self._gas_refs = gas_refs
+        cluster_refs: dict[str, Any] | None = getattr(
+            self, "_cluster_refs", None
+        )
+        if cluster_refs is None:
+            cluster_refs = {}
+            self._cluster_refs = cluster_refs
+
+        if known_events or gas_cache:
+            cached_map, snapshot = actor_call(
+                self.actor,
+                "prepare_exploration_batch",
+                all_raw_clusters,
+                list(known_events.keys()),
+                list(gas_cache.keys()),
+            )
+        else:
+            cached_map, snapshot = actor_call(
+                self.actor,
+                "prepare_exploration_batch",
+                all_raw_clusters,
+            )
 
         finished_clusters: set[str] = snapshot["finished_clusters"]
         cluster_next_dir_ids: dict[str, int] = snapshot["cluster_next_dir_ids"]
@@ -145,48 +193,73 @@ class RayExplorationMixin:
         )
         finished_adsorptions: set[str] = snapshot["finished_adsorptions"]
         explored_bulk: set[str] = snapshot["explored_bulk"]
-        known_events: dict[str, KnownEventFingerprint] = snapshot[
+
+        new_known_events: dict[str, KnownEventFingerprint] = snapshot[
             "known_events"
         ]
+        known_events_ref = getattr(self, "_known_events_ref", None)
+        if new_known_events or known_events_ref is None:
+            known_events.update(new_known_events)
+            known_events_ref = ray.put(known_events)
+            self._known_events_ref = known_events_ref
+
         known_sps: dict[
             str, tuple[list[str], np.ndarray, np.ndarray | None]
         ] = snapshot["known_sps"]
         soft_modes_map: dict[str, np.ndarray] = snapshot.get("soft_modes", {})
-        gas_cache: dict[str, Gas] = snapshot["gas_cache"]
-        for g in self.gas_lst:
-            gas_cache.setdefault(g.get_key_for_metadata(False), g)
 
-        # Shared read-only Plasma Object Store refs
-        known_events_ref = ray.put(known_events)
+        new_gases: dict[str, Gas] = snapshot["gas_cache"]
+        gas_added = bool(new_gases)
+        if new_gases:
+            gas_cache.update(new_gases)
+        for g in self.gas_lst:
+            gk = g.get_key_for_metadata(False)
+            if gk not in gas_cache:
+                gas_cache[gk] = g
+                gas_added = True
+            if gk not in gas_refs:
+                gas_refs[gk] = ray.put(g)
+
+        gas_cache_ref = getattr(self, "_gas_cache_ref", None)
+        if gas_added or gas_cache_ref is None:
+            gas_cache_ref = ray.put(gas_cache)
+            self._gas_cache_ref = gas_cache_ref
+
+        # Per-step Plasma Object Store refs (scoped to active clusters)
         known_sps_refs: dict[str, Any] = {
             ck: ray.put(v) for ck, v in known_sps.items()
         }
         soft_modes_refs: dict[str, Any] = {
             ck: ray.put(v) for ck, v in soft_modes_map.items()
         }
-        gas_cache_ref = ray.put(gas_cache)
-        gas_refs: dict[str, Any] = {
-            g.get_key_for_metadata(False): ray.put(g) for g in self.gas_lst
-        }
-        cluster_refs: dict[str, Any] = {}
 
         def _enqueue_cluster(
             ck: str,
-            cluster: Cluster,
+            cluster: Cluster | System,
             meta_list: list[tuple[str, tuple[bool, int, str]]],
+            *,
+            from_cache: bool = False,
         ) -> None:
-            cluster_refs[ck] = ray.put(cluster)
-            for_sys = meta_list[0][0]
-            need_bulk = False
-            need_surface = False
-            need_ads = False
-            for _, (is_surface, ncore, _) in meta_list:
-                b, s, a = _classify_single_cluster(
-                    self.config, is_surface, ncore
-                )
-                need_bulk = need_bulk or b
-                need_surface = need_surface or s
-                need_ads = need_ads or a
+            if not from_cache or ck not in cluster_refs:
+                if len(cluster_refs) >= 256:
+                    cluster_refs.pop(next(iter(cluster_refs)))
+                cluster_refs[ck] = ray.put(cluster)
+            for_sys = ck if isinstance(cluster, System) else meta_list[0][0]
+            if isinstance(cluster, System):
+                need_bulk = bool(self.config.exploration.allow_explore_bulk)
+                need_surface = True
+                need_ads = len(self.gas_lst) > 0
+            else:
+                need_bulk = False
+                need_surface = False
+                need_ads = False
+                for _, (is_surface, ncore, _) in meta_list:
+                    b, s, a = _classify_single_cluster(
+                        self.config, is_surface, ncore
+                    )
+                    need_bulk = need_bulk or b
+                    need_surface = need_surface or s
+                    need_ads = need_ads or a
             if need_bulk:
                 n_b = scheduler.enqueue_bulk(
                     cluster,
@@ -232,14 +305,25 @@ class RayExplorationMixin:
             if ck in cached_map:
                 opt_c = cached_map[ck]
                 self.logger.info(f"Read '{ck}' from the DB for {opt_c}.")
-                _enqueue_cluster(ck, opt_c, cluster_meta[ck])
+                if isinstance(opt_c, System):
+                    e_val = (
+                        float("nan")
+                        if opt_c.energy is None
+                        else float(opt_c.energy)
+                    )
+                    for rk in sys_req_keys.pop(ck, []):
+                        outcomes[rk] = (True, e_val)
+                _enqueue_cluster(ck, opt_c, cluster_meta[ck], from_cache=True)
             else:
                 pending_opt_meta[ck] = cluster_meta[ck]
+                is_sys = isinstance(raw_cluster, System)
                 scheduler.enqueue_optimization(
                     OptWorkItem(
                         cluster_key=ck,
                         cluster=raw_cluster,
                         labels=cluster_meta[ck],
+                        target_type="system" if is_sys else "cluster",
+                        allow_hash_change=is_sys,
                     )
                 )
         scheduler.sort_optimizations_lpt()
@@ -256,7 +340,7 @@ class RayExplorationMixin:
                     item.cluster,
                     item.cluster_key,
                     meta=item,
-                    allow_hash_change=False,
+                    allow_hash_change=item.allow_hash_change,
                     allow_not_connected=False,
                     run_vibration=True,
                     deep_copy=True,
@@ -412,7 +496,7 @@ class RayExplorationMixin:
                 timeout=0.0,
             )
             actor_ops: list[dict[str, Any]] = []
-            opt_newly_ready: list[tuple[str, Cluster]] = []
+            opt_newly_ready: list[tuple[str, str, Cluster | System]] = []
             touched_dimer_clusters: set[str] = set()
             closing_batch_clusters: set[str] = set()
             gas_cache_dirty = False
@@ -435,22 +519,35 @@ class RayExplorationMixin:
                         if isinstance(meta, OptWorkItem)
                         else ""
                     )
-                    if isinstance(res.result, Cluster):
+                    req_keys_for_sys = sys_req_keys.pop(ck, [])
+                    if isinstance(res.result, Cluster | System):
+                        is_sys = isinstance(res.result, System)
+                        res_key = res.result.get_key_for_metadata(False)
                         actor_ops.append(
                             {
                                 "op": "write_sysgraph",
                                 "graph": res.result,
-                                "type": "cluster",
-                                "cluster_key": ck,
+                                "type": "system" if is_sys else "cluster",
+                                "cluster_key": res_key,
                                 "soft_modes": res.soft_modes,
                             }
                         )
+                        if is_sys:
+                            e_val = (
+                                float("nan")
+                                if res.result.energy is None
+                                else float(res.result.energy)
+                            )
+                            for rk in req_keys_for_sys:
+                                outcomes[rk] = (True, e_val)
                         if res.soft_modes is not None:
-                            soft_modes_map[ck] = res.soft_modes
-                            soft_modes_refs[ck] = ray.put(res.soft_modes)
-                        opt_newly_ready.append((ck, res.result))
+                            soft_modes_map[res_key] = res.soft_modes
+                            soft_modes_refs[res_key] = ray.put(res.soft_modes)
+                        opt_newly_ready.append((ck, res_key, res.result))
                     else:
                         pending_opt_meta.pop(ck, None)
+                        for rk in req_keys_for_sys:
+                            outcomes[rk] = (False, float("nan"))
 
                 elif isinstance(res, HelperDimerResult):
                     ck = res.for_cluster
@@ -840,16 +937,18 @@ class RayExplorationMixin:
                         persist=False,
                     )
 
-            # Enqueue newly optimized clusters immediately (pipelining)
-            for ck, opt_cluster in opt_newly_ready:
-                meta_list = pending_opt_meta.pop(ck, [])
+            # Enqueue newly optimized clusters/systems immediately (pipelining)
+            for orig_ck, res_key, opt_cluster in opt_newly_ready:
+                meta_list = pending_opt_meta.pop(orig_ck, [])
                 if meta_list:
-                    _enqueue_cluster(ck, opt_cluster, meta_list)
+                    _enqueue_cluster(res_key, opt_cluster, meta_list)
 
             if known_events_dirty:
                 known_events_ref = ray.put(known_events)
+                self._known_events_ref = known_events_ref
             if gas_cache_dirty:
                 gas_cache_ref = ray.put(gas_cache)
+                self._gas_cache_ref = gas_cache_ref
 
         unfinished_keys = [
             ck for ck, st in scheduler.dimer_states.items() if not st.stopped

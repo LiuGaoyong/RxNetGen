@@ -25,7 +25,38 @@ def pin_worker_threads(ncpus: int) -> None:
             pass
 
 
+def _mp_init_worker(
+    worker_ncpus: int | None = None,
+    worker_config: Any = None,
+) -> None:
+    """Initialize a multiprocessing worker: pin threads & warm calculator."""
+    if worker_ncpus is not None and int(worker_ncpus) > 0:
+        pin_worker_threads(int(worker_ncpus))
+    if worker_config is not None:
+        try:
+            from rxnetgen.runner.common._helper import (
+                get_calculator,
+                set_worker_config,
+            )
+
+            set_worker_config(worker_config)
+            if getattr(worker_config, "calculator", None) is not None:
+                get_calculator(worker_config)
+        except Exception:
+            pass
+
+
 class ParallelExecutorABC(ABC):
+    @property
+    def nworkers(self) -> int:
+        """Number of concurrent worker slots exposed by this executor."""
+        return 1
+
+    @property
+    def has_worker_config(self) -> bool:
+        """Whether workers already cached the run's ``Config`` in-process."""
+        return False
+
     @abstractmethod
     def __init__(self, *, nworkers: int | None = None, **kwargs) -> None:
         """Initialize the parallel executor.
@@ -94,6 +125,20 @@ class ParallelExecutorABC(ABC):
             Exception: If fn(*args) raises for any values.
         """
 
+    def wait_batch(
+        self,
+        futures: list[object],
+        *,
+        max_returns: int = 16,
+        timeout: float | None = None,
+        **kwargs,
+    ) -> tuple[list[Any], list[object]]:
+        """Wait for one or more completed tasks without artificial sleep."""
+        if not futures:
+            return [], []
+        res, remaining = self.wait(futures, timeout=timeout, **kwargs)
+        return [res], remaining
+
     def shutdown(self, wait: bool = True) -> None:
         """Release resources held by the executor."""
 
@@ -111,19 +156,42 @@ class MultiprocessingExecutor(ParallelExecutorABC):
         *,
         nworkers: int | None = None,
         worker_ncpus: int | None = None,
+        worker_config: Any = None,
         **kwargs,
     ) -> None:
-        if (
-            worker_ncpus is not None
-            and int(worker_ncpus) > 0
-            and "initializer" not in kwargs
+        eff_workers = (
+            max(1, int(nworkers))
+            if nworkers is not None and int(nworkers) > 0
+            else max(1, os.cpu_count() or 1)
+        )
+        self._nworkers = eff_workers
+        self._has_worker_config = False
+        if "initializer" not in kwargs and (
+            (worker_ncpus is not None and int(worker_ncpus) > 0)
+            or worker_config is not None
         ):
-            kwargs["initializer"] = pin_worker_threads
-            kwargs["initargs"] = (int(worker_ncpus),)
+            kwargs["initializer"] = _mp_init_worker
+            kwargs["initargs"] = (
+                int(worker_ncpus)
+                if worker_ncpus is not None and int(worker_ncpus) > 0
+                else None,
+                worker_config,
+            )
+            self._has_worker_config = worker_config is not None
         self.__executor = cf.ProcessPoolExecutor(
-            max_workers=nworkers,
+            max_workers=eff_workers,
             **kwargs,
         )
+
+    @property
+    @override
+    def nworkers(self) -> int:
+        return self._nworkers
+
+    @property
+    @override
+    def has_worker_config(self) -> bool:
+        return self._has_worker_config
 
     @override
     def submit(self, func, *args, **kwargs) -> cf.Future:
@@ -164,6 +232,34 @@ class MultiprocessingExecutor(ParallelExecutorABC):
         return self.get(done[0]), list(undone) + done[1:]  # type: ignore[override]
 
     @override
+    def wait_batch(  # type: ignore[override]
+        self,
+        futures: list[cf.Future],
+        *,
+        max_returns: int = 16,
+        timeout: float | None = None,
+        **kwargs,
+    ) -> tuple[list[Any], list[cf.Future]]:
+        """Drain all already-completed futures in one batch without sleeping."""
+        if not futures:
+            return [], []
+        done, undone = cf.wait(
+            futures,
+            return_when=cf.FIRST_COMPLETED,
+            timeout=timeout,
+        )
+        if len(done) == 0:
+            raise TimeoutError(
+                "concurrent.futures.wait() returned no finished task "
+                f"within timeout={timeout!r}."
+            )
+        done_list = list(done)
+        limit = max(1, int(max_returns))
+        ready = done_list[:limit]
+        overflow = done_list[limit:]
+        return [self.get(f) for f in ready], list(undone) + overflow
+
+    @override
     def map(self, fn, *iterables, timeout=None, chunksize=1) -> list[Any]:
         return list(
             self.__executor.map(
@@ -179,17 +275,141 @@ class MultiprocessingExecutor(ParallelExecutorABC):
         self.__executor.shutdown(wait=wait)
 
 
-class SerialExecutor(MultiprocessingExecutor):
-    """Run tasks one at a time.
+class _SerialFuture:
+    """Lightweight lazy in-process Future for :class:`SerialExecutor`."""
 
-    .. warning::
-        This is *not* an in-process executor: it delegates to a
-        single-worker :class:`~concurrent.futures.ProcessPoolExecutor`, so
-        every task and its arguments must be picklable and each call runs in a
-        forked child process.  See the project bug report for the implications
-        under Slurm.
+    __slots__ = (
+        "_fn",
+        "_args",
+        "_kwargs",
+        "_executed",
+        "_cancelled",
+        "_result",
+        "_exception",
+    )
+
+    def __init__(self, fn, args: tuple[Any, ...], kwargs: dict[str, Any]):
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+        self._executed = False
+        self._cancelled = False
+        self._result: Any = None
+        self._exception: BaseException | None = None
+
+    def _run(self) -> None:
+        if self._executed or self._cancelled:
+            return
+        self._executed = True
+        fn = self._fn
+        args = self._args
+        kwargs = self._kwargs
+        # Release input references once executed so memory is freed promptly.
+        self._fn = None
+        self._args = ()
+        self._kwargs = {}
+        try:
+            self._result = fn(*args, **kwargs)
+        except BaseException as exc:
+            self._exception = exc
+
+    def cancel(self) -> bool:
+        if self._executed:
+            return False
+        self._cancelled = True
+        self._fn = None
+        self._args = ()
+        self._kwargs = {}
+        return True
+
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+    def done(self) -> bool:
+        return self._executed or self._cancelled
+
+    def result(self, timeout: float | None = None) -> Any:
+        del timeout
+        if self._cancelled:
+            raise cf.CancelledError()
+        self._run()
+        if self._exception is not None:
+            raise self._exception
+        return self._result
+
+    def exception(self, timeout: float | None = None) -> BaseException | None:
+        del timeout
+        if self._cancelled:
+            raise cf.CancelledError()
+        self._run()
+        return self._exception
+
+
+class SerialExecutor(ParallelExecutorABC):
+    """True zero-overhead in-process serial executor.
+
+    Executes submitted tasks directly in the current Python process without
+    spawning a child process or pickling arguments/results, sharing the warm
+    in-process calculator cache and allowing unexecuted futures to be canceled.
     """
 
     @override
-    def __init__(self, *a, **kw) -> None:
-        super().__init__(nworkers=1)
+    def __init__(self, *args, **kwargs) -> None:
+        del args, kwargs
+
+    @property
+    @override
+    def nworkers(self) -> int:
+        return 1
+
+    @override
+    def submit(self, func, *args, **kwargs) -> _SerialFuture:
+        return _SerialFuture(func, args, kwargs)
+
+    @override
+    def get(self, future: _SerialFuture) -> Any:  # type: ignore[override]
+        return future.result()
+
+    @override
+    def cancel(self, future: _SerialFuture) -> None:  # type: ignore[override]
+        future.cancel()
+
+    @override
+    def wait(  # type: ignore[override]
+        self,
+        futures: list[_SerialFuture],
+        *,
+        timeout: float | None = None,
+        **kwargs,
+    ) -> tuple[Any, list[_SerialFuture]]:
+        del timeout, kwargs
+        if not futures:
+            raise ValueError("futures list is empty.")
+        head = futures[0]
+        return head.result(), list(futures[1:])
+
+    @override
+    def wait_batch(  # type: ignore[override]
+        self,
+        futures: list[_SerialFuture],
+        *,
+        max_returns: int = 16,
+        timeout: float | None = None,
+        **kwargs,
+    ) -> tuple[list[Any], list[_SerialFuture]]:
+        del max_returns, timeout, kwargs
+        if not futures:
+            return [], []
+        # Execute one task per call so callers can check early-stopping
+        # criteria immediately without running superfluous queued tasks.
+        head = futures[0]
+        return [head.result()], list(futures[1:])
+
+    @override
+    def map(self, fn, *iterables, timeout=None, chunksize=1) -> list[Any]:
+        del timeout, chunksize
+        return [fn(*args) for args in zip(*iterables)]
+
+    @override
+    def shutdown(self, wait: bool = True) -> None:
+        del wait

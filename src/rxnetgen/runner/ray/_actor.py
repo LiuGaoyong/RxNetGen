@@ -38,9 +38,13 @@ from rxnetgen.network._metadata import (
 from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.network._stopping import build_stopping_rule
 from rxnetgen.reaction import EventBase, EventInfo
-from rxnetgen.runner.common._base import find_clusters
+from rxnetgen.runner.common._base import (
+    find_clusters,
+    system_is_ready_for_exploration,
+)
 from rxnetgen.runner.common._helper import (
     _tolerance_for_cluster,
+    compute_bkl_nmatched_override,
     record_reconstruction,
 )
 from graphatoms.system import Cluster, Gas, SysGraph, System
@@ -119,6 +123,23 @@ class _RayNetworkActor:
     async def read_event(self, key: str) -> tuple[EventInfo, EventBase]:
         return self._network.read_event(key)
 
+    async def read_event_apply_info(
+        self,
+        key: str,
+    ) -> tuple[EventInfo, Any, float]:
+        """Read TS-free ``(info, ApplyPayload, tolerance)`` in a single RPC."""
+        info, payload = self._network.read_event_for_apply(key)
+        tol = (
+            float(
+                _tolerance_for_cluster(
+                    self._config, self._network, info.for_cluster
+                )
+            )
+            if float(self._config.geometry.tolerance) > 0.0
+            else 0.0
+        )
+        return info, payload, tol
+
     async def object_has_been_optimized(
         self,
         graph: Cluster | Gas | System,
@@ -163,9 +184,16 @@ class _RayNetworkActor:
         matching_dct: dict[tuple[str, bool], np.ndarray],
         env_pressure: dict[str, float],
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
+        reuse_mode = str(
+            getattr(self._config.event, "reuse_mode", "subgraph")
+        ).lower()
+        nmatched_override = compute_bkl_nmatched_override(
+            self._network, matching_dct, reuse_mode=reuse_mode
+        )
         return self._network.metadata.bkl_solver(
             matching_dct=matching_dct,
             env_pressure=env_pressure,
+            nmatched_override=nmatched_override,
         )
 
     # ------------------------------------------------------------------
@@ -222,18 +250,25 @@ class _RayNetworkActor:
 
     def _collect_cached_clusters(
         self,
-        graphs: dict[Any, Cluster],
-    ) -> dict[Any, Cluster]:
-        found: dict[Any, Cluster] = {}
+        graphs: dict[Any, Cluster | System],
+    ) -> dict[Any, Cluster | System]:
+        found: dict[Any, Cluster | System] = {}
         for key, graph in graphs.items():
             cached = self._network.object_has_been_optimized(graph)
             if isinstance(cached, Cluster):
+                found[key] = cached
+            elif isinstance(cached, System) and system_is_ready_for_exploration(
+                self._config, cached
+            ):
                 found[key] = cached
         return found
 
     def _build_exploration_snapshot(
         self,
         cluster_keys: list[str] | None = None,
+        *,
+        known_event_keys: set[str] | list[str] | None = None,
+        known_gas_keys: set[str] | list[str] | None = None,
     ) -> dict[str, Any]:
         stopping_rule = build_stopping_rule(self._config.exploration)
         confidence = float(self._config.exploration.maxconfidence)
@@ -262,10 +297,32 @@ class _RayNetworkActor:
                 cluster_next_dir_ids[ck] = 0
                 cluster_ip_sps_disabled[ck] = False
                 cluster_pre_ts_vib_disabled[ck] = False
-        gas_cache: dict[str, Gas] = {
-            gk: Gas.from_ase(self._network.db_gas[gk])
-            for gk in self._network.db_gas
-        }
+
+        skip_gases = set(known_gas_keys) if known_gas_keys else set()
+        gas_cache: dict[str, Gas] = {}
+        for gk in self._network.db_gas:
+            if gk in skip_gases:
+                continue
+            loaded_g = self._network.read_sysgraph(gk, "gas")
+            assert isinstance(loaded_g, Gas)
+            gas_cache[gk] = loaded_g
+
+        if cluster_keys is not None:
+            known_sps: dict[
+                str, tuple[list[str], np.ndarray, np.ndarray | None]
+            ] = {}
+            soft_modes: dict[str, np.ndarray] = {}
+            for ck in keys_to_check:
+                sp = self._network.scheduler.get_known_sps(ck)
+                if sp is not None:
+                    known_sps[ck] = sp
+                sm = self._network.scheduler.get_soft_modes(ck)
+                if sm is not None:
+                    soft_modes[ck] = sm
+        else:
+            known_sps = self._network.scheduler.export_all_known_sps()
+            soft_modes = self._network.scheduler.export_all_soft_modes()
+
         return {
             "finished_clusters": finished_clusters,
             "cluster_next_dir_ids": cluster_next_dir_ids,
@@ -273,9 +330,11 @@ class _RayNetworkActor:
             "cluster_pre_ts_vib_disabled": cluster_pre_ts_vib_disabled,
             "finished_adsorptions": set(self._network.recorder.adsorption),
             "explored_bulk": set(self._network.recorder.bulk),
-            "known_events": self._network.get_known_event_fingerprints(),
-            "known_sps": self._network.scheduler.export_all_known_sps(),
-            "soft_modes": self._network.scheduler.export_all_soft_modes(),
+            "known_events": self._network.get_known_event_fingerprints(
+                exclude_keys=known_event_keys
+            ),
+            "known_sps": known_sps,
+            "soft_modes": soft_modes,
             "gas_cache": gas_cache,
         }
 
@@ -289,17 +348,29 @@ class _RayNetworkActor:
     async def get_exploration_snapshot(
         self,
         cluster_keys: list[str] | None = None,
+        known_event_keys: set[str] | list[str] | None = None,
+        known_gas_keys: set[str] | list[str] | None = None,
     ) -> dict[str, Any]:
         """Export exploration state, known events, Known-SPs & gas cache."""
-        return self._build_exploration_snapshot(cluster_keys)
+        return self._build_exploration_snapshot(
+            cluster_keys,
+            known_event_keys=known_event_keys,
+            known_gas_keys=known_gas_keys,
+        )
 
     async def prepare_exploration_batch(
         self,
-        graphs: dict[Any, Cluster],
-    ) -> tuple[dict[Any, Cluster], dict[str, Any]]:
+        graphs: dict[Any, Cluster | System],
+        known_event_keys: set[str] | list[str] | None = None,
+        known_gas_keys: set[str] | list[str] | None = None,
+    ) -> tuple[dict[Any, Cluster | System], dict[str, Any]]:
         """Fuse cluster optimization cache check and exploration snapshot."""
         cached = self._collect_cached_clusters(graphs)
-        snapshot = self._build_exploration_snapshot(list(graphs.keys()))
+        snapshot = self._build_exploration_snapshot(
+            list(graphs.keys()),
+            known_event_keys=known_event_keys,
+            known_gas_keys=known_gas_keys,
+        )
         return cached, snapshot
 
     async def finish_exploration_batch(
@@ -339,7 +410,7 @@ class _RayNetworkActor:
                         item["graph"], item["type"]
                     )
                     if (
-                        item["type"] == "cluster"
+                        item["type"] in ("cluster", "system")
                         and item.get("soft_modes") is not None
                     ):
                         ck_sm = item.get("cluster_key") or (
@@ -530,9 +601,7 @@ class _RayNetworkActor:
                             stopped_in_batch[ck] = item.get("dir_id")
                             cov = self._network.coverage_stats(ck)
                     fp = (
-                        self._network.get_known_event_fingerprints().get(
-                            ev_hash
-                        )
+                        self._network.get_event_fingerprint(ev_hash)
                         if ev_hash and label.startswith("new")
                         else None
                     )
@@ -643,19 +712,29 @@ class _RayNetworkActor:
     async def export_apply_bundle_light(
         self,
         rxn_keys: list[str] | None = None,
+        cached_rxn_keys: list[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, float]]:
-        """Export TS-free ``ApplyPayload`` objects and tolerances in 1 RPC."""
+        """Export TS-free ``ApplyPayload`` objects and tolerances in 1 RPC.
+
+        When ``cached_rxn_keys`` is provided, only uncached ``ApplyPayload``
+        objects are returned while ``tol_store`` still includes the latest
+        per-event tolerances for all requested ``rxn_keys``.
+        """
         keys = (
             list(rxn_keys)
             if rxn_keys is not None
             else list(self._network.metadata.table.key_rxn)
         )
+        cached_set = set(cached_rxn_keys) if cached_rxn_keys else set()
         payload_store: dict[str, Any] = {}
         tol_store: dict[str, float] = {}
         use_tol = float(self._config.geometry.tolerance) > 0.0
         for rxn_key in keys:
-            info, payload = self._network.read_event_for_apply(rxn_key)
-            payload_store[rxn_key] = payload
+            if rxn_key in cached_set:
+                info = self._network.read_event_info(rxn_key)
+            else:
+                info, payload = self._network.read_event_for_apply(rxn_key)
+                payload_store[rxn_key] = payload
             tol_store[rxn_key] = (
                 float(
                     _tolerance_for_cluster(

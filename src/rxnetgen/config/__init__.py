@@ -38,6 +38,7 @@ class GeometryConfig:
 
 @dataclass
 class ExplConfig:
+    search_mode: str = "cluster"  # cluster, system
     maxtry: int = 1000
     maxconfidence: float = 10
     max_ncore_for_surface: int = 3  # 4, 5, 6
@@ -80,6 +81,7 @@ class ExplConfig:
 @dataclass
 class EventConfig:
     db_format: str = "folder"
+    reuse_mode: str = "subgraph"  # subgraph, graph
     check_frequency: bool = True  # whether to check the frequency
     max_force: float = 0.05  # eV / Angstrom
     min_frequency: float = 10.0  # cm^-1
@@ -140,6 +142,51 @@ class Config:
     exploration: ExplConfig = field(default_factory=ExplConfig)
     event: EventConfig = field(default_factory=EventConfig)
     optimizer: OptConfig = field(default_factory=OptConfig)
+
+
+def validate_search_reuse_modes(config: Config) -> tuple[str, str]:
+    """Validate and normalize ``search_mode`` and ``reuse_mode``.
+
+    Returns:
+        ``(search_mode, reuse_mode)`` in lowercase.
+    """
+    search_mode = str(
+        getattr(config.exploration, "search_mode", "cluster")
+    ).lower()
+    reuse_mode = str(getattr(config.event, "reuse_mode", "subgraph")).lower()
+    if search_mode not in ("cluster", "system"):
+        raise ValueError(
+            f"Invalid exploration.search_mode={search_mode!r}. "
+            "Choose 'cluster' or 'system'."
+        )
+    if reuse_mode not in ("subgraph", "graph"):
+        raise ValueError(
+            f"Invalid event.reuse_mode={reuse_mode!r}. "
+            "Choose 'subgraph' or 'graph'."
+        )
+    if search_mode == "cluster" and reuse_mode == "graph":
+        raise ValueError(
+            "Invalid mode combination: exploration.search_mode='cluster' "
+            "cannot be combined with event.reuse_mode='graph'."
+        )
+    if (
+        search_mode == "system"
+        and reuse_mode == "subgraph"
+        and float(config.event.simplified_threshold) <= 0.0
+    ):
+        raise ValueError(
+            "exploration.search_mode='system' with event.reuse_mode='subgraph' "
+            "requires event.simplified_threshold > 0 (or set "
+            "event.reuse_mode='graph')."
+        )
+    return search_mode, reuse_mode
+
+
+def effective_simplified_threshold(event_cfg: EventConfig) -> float:
+    """Return effective simplification radius (0.0 for full-graph reuse)."""
+    if str(getattr(event_cfg, "reuse_mode", "subgraph")).lower() == "graph":
+        return 0.0
+    return float(event_cfg.simplified_threshold)
 
 
 cs = ConfigStore.instance()

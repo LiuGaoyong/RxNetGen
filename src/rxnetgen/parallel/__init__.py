@@ -44,6 +44,8 @@ def get_executor(
         An executor instance.
     """
     backend = str(backend).lower()
+    worker_config = kwargs.pop("worker_config", None)
+    reserve_driver_cpus = int(kwargs.pop("reserve_driver_cpus", -1))
     if backend in ("ray",):
         return RayExecutor(nworkers=nworkers, **kwargs)  # type: ignore[arg-type]
     # `ncpus_for_tasks` / `pin_worker_threads` control per-worker threading.
@@ -52,21 +54,25 @@ def get_executor(
     if backend in ("serial",):
         return SerialExecutor(**kwargs)  # type: ignore[call-arg]
     elif backend in ("multiprocessing",):
-        if nworkers is None or nworkers <= 0:
-            nworkers = None
-        if pin_threads and "worker_ncpus" not in kwargs:
-            import os
+        import os
 
-            eff_workers = (
-                nworkers if nworkers is not None else (os.cpu_count() or 1)
-            )
+        total_cpus = os.cpu_count() or 1
+        if nworkers is None or nworkers <= 0:
+            if reserve_driver_cpus > 0:
+                nworkers = max(1, total_cpus - reserve_driver_cpus)
+            elif reserve_driver_cpus < 0 and total_cpus >= 4:
+                nworkers = max(1, total_cpus - 1)
+            else:
+                nworkers = total_cpus
+        if pin_threads and "worker_ncpus" not in kwargs:
+            eff_workers = max(1, int(nworkers))
             if eff_workers > 1:
                 if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0:
                     kwargs["worker_ncpus"] = int(ncpus_for_tasks)
                 else:
-                    kwargs["worker_ncpus"] = max(
-                        1, (os.cpu_count() or 1) // eff_workers
-                    )
+                    kwargs["worker_ncpus"] = max(1, total_cpus // eff_workers)
+        if worker_config is not None and "worker_config" not in kwargs:
+            kwargs["worker_config"] = worker_config
         return MultiprocessingExecutor(nworkers=nworkers, **kwargs)  # type: ignore[call-arg]
     else:
         raise ValueError(

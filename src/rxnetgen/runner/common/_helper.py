@@ -17,7 +17,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.io.extxyz import write_xyz as write_extxyz
 
-from rxnetgen.config import Config
+from rxnetgen.config import Config, effective_simplified_threshold
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._attempt import (
     AttemptSpec,
@@ -36,6 +36,9 @@ from rxnetgen.reaction import (
     EventBase,
     Reaction,
     compute_event_hash,
+    count_distinct_graph_matches,
+    graph_isomorphism_match,
+    moved_reactant_atoms,
     simplify_rtgp_graphs,
 )
 from graphatoms.system import Cluster, Gas, SysGraph, System
@@ -48,18 +51,56 @@ from graphatoms.utils.parser import hydra_parse
 from ._errors import CheckVibrationFailed, HelperException, OptimizationFailed
 
 _CALCULATOR_CACHE: dict[str, Calculator] = {}
+_CALCULATOR_FAST_REF: tuple[int, Any, str] | None = None
 _NEB_CALCULATOR_POOL: dict[tuple[str, int], list[Calculator]] = {}
+_PINNED_NCPUS: int | None = None
+_WORKER_CONFIG: Config | None = None
+
+
+def set_worker_config(config: Config | None) -> None:
+    """Cache the process-wide ``Config`` inside a multiprocessing worker."""
+    global _WORKER_CONFIG
+    _WORKER_CONFIG = config
+
+
+def resolve_worker_config(config: Config | None) -> Config:
+    """Return ``config`` if given, else fall back to the worker's cached one."""
+    if config is not None:
+        return config
+    if _WORKER_CONFIG is None:
+        raise RuntimeError(
+            "Worker config is not initialized; pass `config` explicitly."
+        )
+    return _WORKER_CONFIG
 
 
 def _maybe_pin_threads(config: Config) -> None:
-    """Pin OpenMP/BLAS/PyTorch threads for multi-worker execution."""
+    """Pin OpenMP/BLAS/PyTorch threads once per worker process."""
+    global _PINNED_NCPUS
     if not bool(getattr(config, "pin_worker_threads", True)):
         return
     parallel = str(getattr(config, "parallel", "serial")).lower()
     if parallel == "serial":
         return
-    ncpus = int(getattr(config, "parallel_ncpus_for_tasks", 1) or 1)
-    pin_worker_threads(max(1, ncpus))
+    ncpus = max(1, int(getattr(config, "parallel_ncpus_for_tasks", 1) or 1))
+    if _PINNED_NCPUS == ncpus:
+        return
+    pin_worker_threads(ncpus)
+    _PINNED_NCPUS = ncpus
+
+
+def _calculator_cache_key(calc_cfg: Any) -> str:
+    """Return a canonical YAML cache key for ``config.calculator``."""
+    global _CALCULATOR_FAST_REF
+    cfg_id = id(calc_cfg)
+    ref = _CALCULATOR_FAST_REF
+    if ref is not None and ref[0] == cfg_id and ref[1] is calc_cfg:
+        return ref[2]
+    from omegaconf import OmegaConf
+
+    key = OmegaConf.to_yaml(calc_cfg, resolve=True)  # type: ignore
+    _CALCULATOR_FAST_REF = (cfg_id, calc_cfg, key)
+    return key
 
 
 def get_calculator(config: Config) -> Calculator:
@@ -70,10 +111,8 @@ def get_calculator(config: Config) -> Calculator:
     `calc.reset()` before use (NEB uses ``get_neb_calculators``), so reusing
     one instance per process and per calculator config does not change results.
     """
-    from omegaconf import OmegaConf
-
     _maybe_pin_threads(config)
-    key = OmegaConf.to_yaml(config.calculator, resolve=True)  # type: ignore
+    key = _calculator_cache_key(config.calculator)
     calc = _CALCULATOR_CACHE.get(key)
     if calc is None:
         calc = hydra_parse(config.calculator, Calculator)  # type: ignore
@@ -88,11 +127,9 @@ def get_neb_calculators(config: Config, nimages: int) -> list[Calculator]:
     ``deepcopy`` first (fast for EMT) and fall back to ``hydra_parse`` once
     per worker process so compiled MLIP models are not reloaded every NEB call.
     """
-    from omegaconf import OmegaConf
-
     n = max(1, int(nimages))
     base = get_calculator(config)
-    key = (OmegaConf.to_yaml(config.calculator, resolve=True), n)  # type: ignore
+    key = (_calculator_cache_key(config.calculator), n)
     pool = _NEB_CALCULATOR_POOL.get(key)
     if pool is not None and len(pool) == n:
         return pool
@@ -359,7 +396,10 @@ def helper_optimization_detailed(
             vib_indices=vib_indices,
         )
         soft_modes: np.ndarray | None = None
-        if isinstance(result, Cluster) and result.frequencies is not None:
+        if (
+            isinstance(result, Cluster | System)
+            and result.frequencies is not None
+        ):
             max_sm = int(
                 getattr(config.exploration, "local_bank_soft_modes", 8)
             )
@@ -886,8 +926,8 @@ def helper_dimer_detailed(
                                 p=fast_p,
                                 t=ts_for_fp,
                                 g=None,
-                                simplified_threshold=float(
-                                    config.event.simplified_threshold
+                                simplified_threshold=effective_simplified_threshold(
+                                    config.event
                                 ),
                             )
                             if (
@@ -1085,18 +1125,38 @@ def helper_dimer_detailed(
         assert isinstance(gas, Gas), "Impossible !!!!"
         assert _gas_complete, "Impossible !!!!"
 
-        assert isinstance(product_result, Cluster), "Impossible !!!!"
+        assert isinstance(product_result, Cluster | System), "Impossible !!!!"
         try:
+            if isinstance(product_result, Cluster):
+                host_sub: Cluster | System = Cluster.select(
+                    product_result, conn_comp[0]
+                )
+            else:
+                keep_idx = np.asarray(conn_comp[0], dtype=int)
+                host_atoms = product_result.to_ase(
+                    exclude_energetics=True,
+                    exclude_bond_attibutes=True,
+                )[keep_idx]
+                host_atoms.info.pop("is_outer", None)
+                for field_name in ("is_fix", "is_adsorbate", "is_core"):
+                    arr = getattr(product_result, field_name, None)
+                    if arr is not None:
+                        host_atoms.info[field_name] = np.asarray(arr)[keep_idx]
+                host_sub = System.from_ase(
+                    host_atoms,
+                    parse_bonds=config.bonds,  # type: ignore
+                    parse_atoms_is_outer_or_not=True,
+                )
             product, _, _ = helper_optimization(
                 config=config,
-                graph=Cluster.select(product_result, conn_comp[0]),
+                graph=host_sub,
                 allow_hash_change=True,
                 raise_when_fail=True,
                 deep_copy=deep_copy,
                 run_vibration=False,
                 **kwargs,
             )
-            assert isinstance(product, Cluster), "Impossible !!!!"
+            assert isinstance(product, Cluster | System), "Impossible !!!!"
         except Exception as e:
             key = product_result.get_key_for_metadata(use_positions_uuid=True)
             msg = f"The product({key}) is not optimized. Fail reason: {str(e)}"
@@ -1161,7 +1221,7 @@ def helper_dimer_detailed(
             p=product_result,
             t=None if gas is not None else ts,
             g=gas,
-            simplified_threshold=float(config.event.simplified_threshold),
+            simplified_threshold=effective_simplified_threshold(config.event),
         )
         if prov_hash is not None and _matches_known_fingerprint(
             prov_hash,
@@ -1225,9 +1285,10 @@ def helper_dimer_detailed(
         else:
             rxn = Desorption(R=graph, P=product_result, G=gas)
         already_simplified = False
-        if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+        eff_thresh = effective_simplified_threshold(config.event)
+        if simplify_in_worker and eff_thresh > 0:
             rxn = rxn.simplify(
-                env_radius=float(config.event.simplified_threshold),
+                env_radius=eff_thresh,
             )
             already_simplified = True
         return DimerComputeDetail(
@@ -1292,7 +1353,7 @@ def helper_dimer(
 
 def helper_neb(
     config: Config,
-    graph: Cluster,
+    graph: Cluster | System,
     intermediate_atoms: Atoms,
     final_atoms: Atoms,
     *,
@@ -1414,7 +1475,7 @@ def helper_neb(
     try:
         # the initial state of the band is the input graph, so the (already
         # checked) graph is used as the reactant for free.
-        reactant: Cluster = graph
+        reactant: Cluster | System = graph
         ts = graph.update_geometry(
             new_positions=band[idx_ts].positions,
             parse_bonds=config.bonds,  # type: ignore
@@ -1508,6 +1569,7 @@ def helper_adsorption_detailed(
     irun: int | None = None,
     initial_atoms: Atoms | None = None,
     adsorbate_atoms: Atoms | None = None,
+    core: np.ndarray | list[int] | None = None,
     allow_fixed_atoms_adsorption: bool = False,
     graph_label: Any | None = None,
     raise_when_fail: bool = False,
@@ -1522,18 +1584,23 @@ def helper_adsorption_detailed(
         graph_label = graph.get_key_for_metadata()
         graph_label += f"_{gas.get_key_for_metadata()}"
 
-    assert graph.ncore > 0, "graph must have core"
     if adsorbate_atoms is not None:
         ads_only = adsorbate_atoms
     else:
         if initial_atoms is None:
+            eff_core = (
+                np.unique(np.asarray(core, dtype=int))
+                if core is not None
+                else np.unique(graph.idx_core)
+            )
+            assert len(eff_core) > 0, "graph must have core"
             adsorption_helper = Helper(
                 atoms=graph.to_ase(
                     exclude_bond_attibutes=True,
                     exclude_energetics=True,
                 ).copy(),
                 adsorbate=gas,
-                core=np.unique(graph.idx_core),
+                core=eff_core,
                 nfibonacci=int(config.exploration.nfibonacci),
                 use_direct=True,
                 use_raw=True,
@@ -1621,7 +1688,7 @@ def helper_adsorption_detailed(
             p=product_result,
             t=None,
             g=gas,
-            simplified_threshold=float(config.event.simplified_threshold),
+            simplified_threshold=effective_simplified_threshold(config.event),
         )
         if prov_hash is not None and _matches_known_fingerprint(
             prov_hash,
@@ -1665,9 +1732,10 @@ def helper_adsorption_detailed(
     try:
         rxn = Adsorption(R=graph, P=product_result, G=gas)
         already_simplified = False
-        if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+        eff_thresh = effective_simplified_threshold(config.event)
+        if simplify_in_worker and eff_thresh > 0:
             rxn = rxn.simplify(
-                env_radius=float(config.event.simplified_threshold),
+                env_radius=eff_thresh,
             )
             already_simplified = True
     except Exception as e:
@@ -1797,10 +1865,11 @@ class SystemMatchSignature:
     elem_counts: dict[int, int]
     color_counts: dict[str, int] | None
     nbonds: int
+    graph_hash: str | None = None
 
 
 def system_match_signature(system: System) -> SystemMatchSignature | None:
-    """Compute element/color multiset & bond count for ``system`` once."""
+    """Compute element/color multiset, bond count & hash for ``system`` once."""
     numbers = getattr(system, "numbers", None)
     if numbers is None:
         return None
@@ -1811,11 +1880,13 @@ def system_match_signature(system: System) -> SystemMatchSignature | None:
     )
     pair = getattr(system, "pair", None)
     nbonds = len(pair) if pair is not None else 0
+    graph_hash = getattr(system, "hash", None)
     return SystemMatchSignature(
         natoms=int(len(numbers)),
         elem_counts=dict(elem_counts),
         color_counts=dict(color_counts) if color_counts is not None else None,
         nbonds=int(nbonds),
+        graph_hash=str(graph_hash) if graph_hash is not None else None,
     )
 
 
@@ -1823,18 +1894,42 @@ def pattern_can_match_system(
     sys_sig: SystemMatchSignature | None,
     pattern: SysGraph,
     tolerance: float = 0.0,
+    reuse_mode: str = "subgraph",
 ) -> bool:
-    """Zero-false-negative pre-filter before LAD subgraph matching.
+    """Zero-false-negative pre-filter before subgraph or full-graph matching.
 
     Checks necessary multiset conditions valid under both exact (``tol == 0``)
     and tolerant ITLEE (``tol > 0``) matching so impossible patterns are
-    rejected in microseconds without invoking igraph/LAD.
+    rejected in microseconds without invoking igraph.
     """
     if sys_sig is None:
         return True
     pat_numbers = getattr(pattern, "numbers", None)
     if pat_numbers is None:
         return True
+    mode = str(reuse_mode).lower()
+    if mode == "graph":
+        if int(len(pat_numbers)) != sys_sig.natoms:
+            return False
+        if Counter(int(x) for x in pat_numbers) != sys_sig.elem_counts:
+            return False
+        if float(tolerance) <= 0.0:
+            pat_pair = getattr(pattern, "pair", None)
+            if pat_pair is not None and len(pat_pair) != sys_sig.nbonds:
+                return False
+            pat_hash = getattr(pattern, "hash", None)
+            if (
+                sys_sig.graph_hash is not None
+                and pat_hash is not None
+                and str(pat_hash) != sys_sig.graph_hash
+            ):
+                return False
+            pat_colors = getattr(pattern, "_BondGraph__COLOR", None)
+            if pat_colors is not None and sys_sig.color_counts is not None:
+                if Counter(str(c) for c in pat_colors) != sys_sig.color_counts:
+                    return False
+        return True
+
     if int(len(pat_numbers)) > sys_sig.natoms:
         return False
     for z, cnt in Counter(int(x) for x in pat_numbers).items():
@@ -1852,6 +1947,120 @@ def pattern_can_match_system(
     return True
 
 
+def _match_graph_isomorphism(
+    config: Config,
+    system: System,
+    pattern: SysGraph,
+    *,
+    tolerance: float = 0.0,
+) -> np.ndarray | None:
+    """Match ``pattern`` against ``system`` via full-graph isomorphism."""
+    if len(system) != len(pattern):
+        return None
+    _, allow_reflection, max_branches = _geometry_settings(config)
+    if float(tolerance) <= 0.0:
+        return graph_isomorphism_match(system, pattern)
+
+    # Tolerant full-graph matching: try exact VF2 first (preserving all
+    # symmetry-equivalent automorphisms), filter by L2 tolerance if
+    # non-periodic, and fall back to ITLEE point-cloud equivalence.
+    exact = graph_isomorphism_match(system, pattern)
+    if exact is not None:
+        if system.is_periodic or pattern.is_periodic:
+            return exact
+        from graphatoms.geometry.rotation import kabsch
+
+        pos_pat = pattern.positions
+        pos_sys = system.positions
+        n_atoms = len(pattern)
+        valid_rows: list[np.ndarray] = []
+        for row in exact:
+            inv_map = np.empty(n_atoms, dtype=int)
+            inv_map[row] = np.arange(n_atoms, dtype=int)
+            _, _, rmsd = kabsch(A=pos_pat, B=pos_sys[inv_map])
+            if (
+                float(rmsd) * float(np.sqrt(n_atoms))
+                <= float(tolerance) + 1e-12
+            ):
+                valid_rows.append(row)
+        if valid_rows:
+            return np.asarray(valid_rows, dtype=int)
+
+    if system.is_periodic or pattern.is_periodic:
+        return None
+    itlee_res = pattern.get_itlee_equiv(
+        system,
+        tolerance=float(tolerance),
+        allow_reflection=allow_reflection,
+        max_branches=max_branches,
+    )
+    if itlee_res is None:
+        return None
+    perm = np.asarray(itlee_res.permutation, dtype=int)
+    matched = np.empty(len(system), dtype=int)
+    matched[perm] = np.arange(len(pattern), dtype=int)
+    return matched.reshape(1, -1)
+
+
+def _reuse_mode_from_config(config: Any) -> str:
+    """Safely extract ``event.reuse_mode`` (defaults to ``'subgraph'``)."""
+    event_cfg = getattr(config, "event", None)
+    return str(getattr(event_cfg, "reuse_mode", "subgraph")).lower()
+
+
+def _match_pattern(
+    config: Config,
+    system: System,
+    pattern: SysGraph,
+    *,
+    tolerance: float = 0.0,
+) -> np.ndarray | None:
+    """Dispatch pattern matching according to ``config.event.reuse_mode``."""
+    reuse_mode = _reuse_mode_from_config(config)
+    check_induced = getattr(pattern, "check_induced_graph", None)
+    if reuse_mode == "graph" or (
+        callable(check_induced) and not check_induced()
+    ):
+        return _match_graph_isomorphism(
+            config, system, pattern, tolerance=tolerance
+        )
+    _, allow_reflection, max_branches = _geometry_settings(config)
+    result = system.get_match_mode(  # type: ignore
+        pattern=pattern,
+        algorithm="lad",
+        return_match_target=True,
+        only_number_color=False,
+        only_count=False,
+        tolerance=tolerance if tolerance > 0 else None,
+        other_tolerance=tolerance if tolerance > 0 else None,
+        allow_reflection=allow_reflection,
+        max_branches=max_branches,
+    )
+    assert not isinstance(result, int)
+    return result
+
+
+def compute_bkl_nmatched_override(
+    network: ReactionNetwork,
+    matching_dct: Mapping[tuple[str, bool], np.ndarray],
+    reuse_mode: str = "subgraph",
+) -> dict[tuple[str, bool], int] | None:
+    """Compute per-event site multiplicity overrides for ``reuse_mode='graph'``.
+
+    Returns ``None`` in ``'subgraph'`` mode so :meth:`MetaData.bkl_solver`
+    keeps its legacy ``matchmode2nmatch`` behaviour unchanged.
+    """
+    if str(reuse_mode).lower() != "graph":
+        return None
+    out: dict[tuple[str, bool], int] = {}
+    for (rxn_key, is_forward), mm in matching_dct.items():
+        _, payload = network.read_event_for_apply(rxn_key)
+        eff = payload if is_forward else payload.reversed
+        moved = moved_reactant_atoms(r=eff.R, p=eff.P, g=eff.G)
+        out[(rxn_key, is_forward)] = count_distinct_graph_matches(mm, moved)
+    return out
+
+
 def compute_match(
     config: Config,
     system: System,
@@ -1866,38 +2075,30 @@ def compute_match(
     `tolerance` is the per-cluster ITLEE delta (0 disables tolerant
     matching); callers resolve it so that local and Ray paths agree.
     """
+    reuse_mode = _reuse_mode_from_config(config)
     sig = sys_sig if sys_sig is not None else system_match_signature(system)
-    if not pattern_can_match_system(sig, pattern, tolerance=tolerance):
+    if not pattern_can_match_system(
+        sig, pattern, tolerance=tolerance, reuse_mode=reuse_mode
+    ):
         return rxn_key, rxn_is_forward, None
-    _, allow_reflection, max_branches = _geometry_settings(config)
-    result = system.get_match_mode(  # type: ignore
-        pattern=pattern,
-        algorithm="lad",
-        return_match_target=True,
-        only_number_color=False,
-        only_count=False,
-        tolerance=tolerance if tolerance > 0 else None,
-        other_tolerance=tolerance if tolerance > 0 else None,
-        allow_reflection=allow_reflection,
-        max_branches=max_branches,
-    )
-    assert not isinstance(result, int)
+    result = _match_pattern(config, system, pattern, tolerance=tolerance)
     return rxn_key, rxn_is_forward, result
 
 
 def compute_match_unique_chunk(
-    config: Config,
+    config: Config | None,
     system: System,
     unique_specs: Sequence[tuple[str, float]],
     pattern_store: Mapping[str, SysGraph],
 ) -> list[tuple[str, float, np.ndarray | None]]:
     """Match deduplicated ``(pat_key, tolerance)`` pairs against ``system``."""
+    cfg = resolve_worker_config(config)
     sys_sig = system_match_signature(system)
     out: list[tuple[str, float, np.ndarray | None]] = []
     for pat_key, tol in unique_specs:
         pattern = pattern_store[pat_key]
         _, _, res = compute_match(
-            config=config,
+            config=cfg,
             system=system,
             rxn_is_forward=True,
             rxn_key=pat_key,
@@ -1927,6 +2128,7 @@ def compute_apply(
     """
     if not forward:
         rxn = rxn.reversed
+    reuse_mode = _reuse_mode_from_config(config)
     try:
         if match_mode is None:
             if isinstance(system, System):
@@ -1936,7 +2138,7 @@ def compute_apply(
                     else system_match_signature(system)
                 )
                 if not pattern_can_match_system(
-                    sig, rxn.R, tolerance=tolerance
+                    sig, rxn.R, tolerance=tolerance, reuse_mode=reuse_mode
                 ):
                     msg = (
                         "no tolerant graph match"
@@ -1946,27 +2148,22 @@ def compute_apply(
                     if raise_when_fail:
                         raise ValueError(msg)
                     return rxn_key, forward, msg, np.inf
-            if tolerance > 0:
-                assert isinstance(system, System)
-                _, allow_reflection, max_branches = _geometry_settings(config)
-                match_mode = system.get_match_mode(  # type: ignore
-                    pattern=rxn.R,
-                    algorithm="lad",
-                    return_match_target=True,
-                    only_number_color=False,
-                    only_count=False,
-                    tolerance=tolerance,
-                    other_tolerance=tolerance,
-                    allow_reflection=allow_reflection,
-                    max_branches=max_branches,
-                )
-                if match_mode is None:
-                    return (
-                        rxn_key,
-                        forward,
-                        "no tolerant graph match",
-                        np.inf,
+                if tolerance > 0 or reuse_mode == "graph":
+                    match_mode = _match_pattern(
+                        config, system, rxn.R, tolerance=tolerance
                     )
+                    if match_mode is None:
+                        msg = (
+                            "no tolerant graph match"
+                            if tolerance > 0
+                            else "no graph match"
+                        )
+                        if tolerance > 0 or not raise_when_fail:
+                            return rxn_key, forward, msg, np.inf
+                        raise ValueError(msg)
+                else:
+                    atoms, rmsd = rxn.apply(system)
+                    return rxn_key, forward, atoms, rmsd
             else:
                 atoms, rmsd = rxn.apply(system)
                 return rxn_key, forward, atoms, rmsd
@@ -1980,7 +2177,7 @@ def compute_apply(
 
 
 def compute_apply_chunk(
-    config: Config,
+    config: Config | None,
     system: System | Atoms,
     chunk_specs: Sequence[tuple[str, bool, np.ndarray | None]],
     event_store: Mapping[str, EventBase | ApplyPayload],
@@ -1992,14 +2189,15 @@ def compute_apply_chunk(
     """Apply a chunk of reactions to ``system`` with local match reuse.
 
     When ``match_mode`` is ``None`` for multiple reactions sharing the exact
-    same reactant pattern key and tolerance within this chunk, LAD subgraph
+    same reactant pattern key and tolerance within this chunk, graph/subgraph
     matching is executed only once and reused across all of them.
     """
+    cfg = resolve_worker_config(config)
+    reuse_mode = _reuse_mode_from_config(cfg)
     sys_sig = (
         system_match_signature(system) if isinstance(system, System) else None
     )
     local_match_cache: dict[tuple[str, float], np.ndarray | None] = {}
-    _, allow_reflection, max_branches = _geometry_settings(config)
     results: list[tuple[str, bool, Atoms | System | str, float]] = []
 
     for rxn_key, forward, match_mode in chunk_specs:
@@ -2012,23 +2210,13 @@ def compute_apply_chunk(
             cache_k = (pat_key, tol)
             if cache_k not in local_match_cache:
                 if sys_sig is not None and not pattern_can_match_system(
-                    sys_sig, pat, tolerance=tol
+                    sys_sig, pat, tolerance=tol, reuse_mode=reuse_mode
                 ):
                     local_match_cache[cache_k] = None
                 else:
-                    m = system.get_match_mode(  # type: ignore
-                        pattern=pat,
-                        algorithm="lad",
-                        return_match_target=True,
-                        only_number_color=False,
-                        only_count=False,
-                        tolerance=tol if tol > 0 else None,
-                        other_tolerance=tol if tol > 0 else None,
-                        allow_reflection=allow_reflection,
-                        max_branches=max_branches,
+                    local_match_cache[cache_k] = _match_pattern(
+                        cfg, system, pat, tolerance=tol
                     )
-                    assert not isinstance(m, int)
-                    local_match_cache[cache_k] = m
             eff_match = local_match_cache[cache_k]
             if eff_match is None:
                 msg = "no tolerant graph match" if tol > 0 else "no graph match"
@@ -2038,7 +2226,7 @@ def compute_apply_chunk(
                 continue
 
         rk, fwd, apply_res, rmsd = compute_apply(
-            config=config,
+            config=cfg,
             system=system,
             rxn_key=rxn_key,
             forward=forward,
@@ -2051,7 +2239,7 @@ def compute_apply_chunk(
         if parse_new_system and isinstance(apply_res, Atoms):
             parsed: Atoms | System = System.from_ase(
                 apply_res,
-                parse_bonds=config.bonds,  # type: ignore
+                parse_bonds=cfg.bonds,  # type: ignore
                 parse_atoms_is_outer_or_not=True,
             )
             results.append((rk, fwd, parsed, rmsd))

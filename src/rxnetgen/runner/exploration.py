@@ -13,6 +13,10 @@ from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.network._stopping import build_stopping_rule
 from rxnetgen.parallel import executor_map
 from rxnetgen.runner.base._expl import ExplorationBase as _Base
+from rxnetgen.runner.common._base import (
+    RunnerABC,
+    system_is_ready_for_exploration,
+)
 from rxnetgen.runner.common._helper_tasks import (
     HelperAdsorptionResult,
     HelperDimerResult,
@@ -87,6 +91,9 @@ class ExplorationBase(_Base):
     def _window_size(self) -> int:
         if str(self.config.parallel).lower() == "serial":
             return 1
+        exec_nw = getattr(self.executor, "nworkers", None)
+        if isinstance(exec_nw, int) and exec_nw > 0:
+            return exec_nw
         p = int(self.config.parallel_workers)
         if p <= 0:
             p = os.cpu_count() or 1
@@ -120,43 +127,108 @@ class ExplorationBase(_Base):
         scheduler = GlobalExplorationScheduler(
             self.config,
             max_inflight_per_cluster=max_inflight_cluster,
+            pool_size=window,
         )
 
-        # Track cluster optimization deduplication across systems:
-        # cluster_key -> list of (system_key, (is_surface, ncore, hash))
+        search_mode = str(
+            getattr(self.config.exploration, "search_mode", "cluster")
+        ).lower()
+
+        # Track cluster/system optimization deduplication across systems:
+        # key -> list of (system_key, (is_surface, ncore, hash))
         pending_opt_meta: dict[str, list[tuple[str, tuple[bool, int, str]]]] = (
             defaultdict(list)
         )
-        opt_clusters_to_submit: dict[str, Cluster] = {}
+        opt_clusters_to_submit: dict[str, Cluster | System] = {}
         cached_clusters: dict[
-            str, tuple[Cluster, list[tuple[str, tuple[bool, int, str]]]]
+            str,
+            tuple[Cluster | System, list[tuple[str, tuple[bool, int, str]]]],
         ] = {}
+        # Map initial system key -> req_keys in system mode (for energy update)
+        sys_req_keys: dict[str, list[str]] = defaultdict(list)
 
-        for req_key, sys_obj in systems.items():
-            dct, system_key, energy = self.analysis(system=sys_obj)
-            if system_key == "":
-                outcomes[req_key] = (False, energy)
-                continue
-            outcomes[req_key] = (True, energy)
-            for label, cluster in dct.items():
-                ck = cluster.get_key_for_metadata(False)
-                if ck in cached_clusters:
-                    cached_clusters[ck][1].append((system_key, label))
+        if search_mode == "system":
+            for req_key, sys_obj in systems.items():
+                sys_parsed = (
+                    sys_obj
+                    if isinstance(sys_obj, System)
+                    else self.get_system_for(sys_obj)
+                )
+                sk = sys_parsed.get_key_for_metadata(False)
+                label = (True, 1, sk)
+                if sk in cached_clusters:
+                    cached_clusters[sk][1].append((sk, label))
+                    opt_e = cached_clusters[sk][0].energy
+                    outcomes[req_key] = (
+                        True,
+                        float("nan") if opt_e is None else float(opt_e),
+                    )
                     continue
-                if ck in opt_clusters_to_submit:
-                    pending_opt_meta[ck].append((system_key, label))
+                if sk in opt_clusters_to_submit:
+                    pending_opt_meta[sk].append((sk, label))
+                    sys_req_keys[sk].append(req_key)
                     continue
-                existing = self.network.object_has_been_optimized(cluster)
-                if existing is not None and isinstance(existing, Cluster):
+                existing = self.network.object_has_been_optimized(sys_parsed)
+                if isinstance(
+                    existing, System
+                ) and system_is_ready_for_exploration(self.config, existing):
                     self.logger.info(
                         self._reformat_message(
-                            f"Read '{ck}' from the DB for {existing}."
+                            f"Read '{sk}' from the DB for {existing}."
                         )
                     )
-                    cached_clusters[ck] = (existing, [(system_key, label)])
+                    cached_clusters[sk] = (existing, [(sk, label)])
+                    outcomes[req_key] = (
+                        True,
+                        float("nan")
+                        if existing.energy is None
+                        else float(existing.energy),
+                    )
                 else:
-                    opt_clusters_to_submit[ck] = cluster
-                    pending_opt_meta[ck].append((system_key, label))
+                    # If db_system has a relaxed geometry without frequencies,
+                    # start from it to save optimization steps.
+                    start_sys = (
+                        existing if isinstance(existing, System) else sys_parsed
+                    )
+                    opt_clusters_to_submit[sk] = start_sys
+                    pending_opt_meta[sk].append((sk, label))
+                    sys_req_keys[sk].append(req_key)
+        else:
+            if (
+                len(systems) > 1
+                and getattr(type(self), "analysis", None) is RunnerABC.analysis
+            ):
+                analysis_map = self.analysis_batch(systems)
+            else:
+                analysis_map = {
+                    req_key: self.analysis(system=sys_obj)
+                    for req_key, sys_obj in systems.items()
+                }
+            for req_key in systems:
+                dct, system_key, energy = analysis_map[req_key]
+                if system_key == "":
+                    outcomes[req_key] = (False, energy)
+                    continue
+                outcomes[req_key] = (True, energy)
+                for label, cluster in dct.items():
+                    ck = cluster.get_key_for_metadata(False)
+                    if ck in cached_clusters:
+                        cached_clusters[ck][1].append((system_key, label))
+                        continue
+                    if ck in opt_clusters_to_submit:
+                        pending_opt_meta[ck].append((system_key, label))
+                        continue
+                    existing = self.network.object_has_been_optimized(cluster)
+                    if existing is not None and isinstance(existing, Cluster):
+                        self.logger.info(
+                            self._reformat_message(
+                                f"Read '{ck}' from the DB for {existing}."
+                            )
+                        )
+                        cached_clusters[ck] = (existing, [(system_key, label)])
+                    else:
+                        opt_clusters_to_submit[ck] = cluster
+                        pending_opt_meta[ck].append((system_key, label))
 
         # Shared read-only snapshots updated in Driver memory
         known_events: dict[str, KnownEventFingerprint] = (
@@ -173,26 +245,44 @@ class ExplorationBase(_Base):
         }
         for gk in list(self.network.db_gas):
             if gk not in gas_cache:
-                gas_cache[gk] = Gas.from_ase(self.network.db_gas[gk])
-        known_events_snap: dict[str, KnownEventFingerprint] = dict(known_events)
-        gas_cache_snap: dict[str, Gas] = dict(gas_cache)
+                loaded_g = self.network.read_sysgraph(gk, "gas")
+                assert isinstance(loaded_g, Gas)
+                gas_cache[gk] = loaded_g
+        # In serial mode (window == 1), tasks run synchronously in-process so
+        # no defensive snapshot copy is needed for an async pickle feeder.
+        known_events_snap: dict[str, KnownEventFingerprint] = (
+            dict(known_events) if window > 1 else known_events
+        )
+        gas_cache_snap: dict[str, Gas] = (
+            dict(gas_cache) if window > 1 else gas_cache
+        )
+        worker_cfg: Config | None = (
+            None
+            if getattr(self.executor, "has_worker_config", False)
+            else self.config
+        )
 
         def _enqueue_cluster_exploration(
-            cluster: Cluster,
+            cluster: Cluster | System,
             meta_list: list[tuple[str, tuple[bool, int, str]]],
         ) -> None:
             ck = cluster.get_key_for_metadata(False)
-            for_sys = meta_list[0][0]
-            need_bulk = False
-            need_surface = False
-            need_ads = False
-            for _, (is_surface, ncore, _) in meta_list:
-                b, s, a = _classify_single_cluster(
-                    self.config, is_surface, ncore
-                )
-                need_bulk = need_bulk or b
-                need_surface = need_surface or s
-                need_ads = need_ads or a
+            for_sys = ck if isinstance(cluster, System) else meta_list[0][0]
+            if isinstance(cluster, System):
+                need_bulk = bool(self.config.exploration.allow_explore_bulk)
+                need_surface = True
+                need_ads = len(self.gas_lst) > 0
+            else:
+                need_bulk = False
+                need_surface = False
+                need_ads = False
+                for _, (is_surface, ncore, _) in meta_list:
+                    b, s, a = _classify_single_cluster(
+                        self.config, is_surface, ncore
+                    )
+                    need_bulk = need_bulk or b
+                    need_surface = need_surface or s
+                    need_ads = need_ads or a
             if need_bulk:
                 n_b = scheduler.enqueue_bulk(
                     cluster,
@@ -248,13 +338,16 @@ class ExplorationBase(_Base):
         for ck, (cluster, meta_list) in cached_clusters.items():
             _enqueue_cluster_exploration(cluster, meta_list)
 
-        # Queue unoptimized clusters (highest priority, heaviest-first LPT)
+        # Queue unoptimized clusters/systems (highest priority, LPT)
         for ck, cluster in opt_clusters_to_submit.items():
+            is_sys = isinstance(cluster, System)
             scheduler.enqueue_optimization(
                 OptWorkItem(
                     cluster_key=ck,
                     cluster=cluster,
                     labels=pending_opt_meta[ck],
+                    target_type="system" if is_sys else "cluster",
+                    allow_hash_change=is_sys,
                 )
             )
         scheduler.sort_optimizations_lpt()
@@ -282,10 +375,10 @@ class ExplorationBase(_Base):
             if isinstance(item, OptWorkItem):
                 return self.executor.submit(
                     compute_optimization,
-                    config=self.config,
+                    config=worker_cfg,
                     graph=item.cluster,
                     graph_label=item.cluster_key,
-                    allow_hash_change=False,
+                    allow_hash_change=item.allow_hash_change,
                     allow_not_connected=False,
                     run_vibration=True,
                     deep_copy=True,
@@ -293,8 +386,8 @@ class ExplorationBase(_Base):
             if isinstance(item, BulkWorkItem):
                 return self.executor.submit(
                     compute_neb,
-                    config=self.config,
-                    cluster=item.cluster.model_copy(deep=True),
+                    config=worker_cfg,
+                    cluster=item.cluster,
                     cluster_key=item.cluster_key,
                     intermediate_atoms=item.intermediate_atoms,
                     final_atoms=item.final_atoms,
@@ -308,7 +401,7 @@ class ExplorationBase(_Base):
                 return self.executor.submit(
                     compute_adsorption,
                     gas=item.gas,
-                    config=self.config,
+                    config=worker_cfg,
                     graph=item.cluster,
                     cluster_key=item.cluster_key,
                     gas_key=item.gas_key,
@@ -323,8 +416,8 @@ class ExplorationBase(_Base):
             assert isinstance(item, DimerWorkItem)
             return self.executor.submit(
                 compute_dimer,
-                config=self.config,
-                cluster=item.cluster.model_copy(deep=True),
+                config=worker_cfg,
+                cluster=item.cluster,
                 cluster_key=item.cluster_key,
                 allow_metal_element_in_gas=False,
                 allow_fixed_bonds_change=False,
@@ -429,13 +522,16 @@ class ExplorationBase(_Base):
                         gk = item.result.G.get_key_for_metadata(False)
                         if gk not in gas_cache:
                             gas_cache[gk] = item.result.G
-                            gas_cache_snap = dict(gas_cache)
+                            if window > 1:
+                                gas_cache_snap = dict(gas_cache)
                     if label.startswith("new"):
                         new_since_persist += 1
-                    fp_all = self.network.get_known_event_fingerprints()
-                    if ev_hash in fp_all and ev_hash not in known_events:
-                        known_events[ev_hash] = fp_all[ev_hash]
-                        known_events_snap = dict(known_events)
+                    if ev_hash not in known_events:
+                        fp = self.network.get_event_fingerprint(ev_hash)
+                        if fp is not None:
+                            known_events[ev_hash] = fp
+                            if window > 1:
+                                known_events_snap = dict(known_events)
                 else:
                     outcome = "fail"
                     audit = build_audit_record_for_dimer(item, outcome=outcome)
@@ -565,132 +661,174 @@ class ExplorationBase(_Base):
 
         _fill_window()
         while futures:
-            future_result, futures = self.executor.wait(futures)  # type: ignore
-            if not isinstance(future_result, HelperResult):
-                raise NotImplementedError(
-                    f"Unknown result type {type(future_result)}"
-                )
-            self.logger.info(self._reformat_message(future_result.message))
-            if isinstance(future_result, HelperOptimizationResult):
-                ck = future_result.graph_label
-                meta_list = pending_opt_meta.pop(ck, [])
-                if isinstance(future_result.result, Cluster):
-                    self.network.write_sysgraph(future_result.result, "cluster")
-                    if future_result.soft_modes is not None:
-                        self.network.set_cluster_soft_modes(
-                            ck, future_result.soft_modes, persist=False
+            batch_results, futures = self.executor.wait_batch(
+                futures,
+                max_returns=min(16, max(1, len(futures))),
+            )
+            with self.network.batch_io():
+                for future_result in batch_results:
+                    if not isinstance(future_result, HelperResult):
+                        raise NotImplementedError(
+                            f"Unknown result type {type(future_result)}"
                         )
-                        soft_modes_map[ck] = future_result.soft_modes
-                    if meta_list:
-                        _enqueue_cluster_exploration(
-                            future_result.result, meta_list
+                    self.logger.info(
+                        self._reformat_message(future_result.message)
+                    )
+                    if isinstance(future_result, HelperOptimizationResult):
+                        ck = future_result.graph_label
+                        meta_list = pending_opt_meta.pop(ck, [])
+                        req_keys_for_sys = sys_req_keys.pop(ck, [])
+                        if isinstance(future_result.result, Cluster | System):
+                            is_sys = isinstance(future_result.result, System)
+                            res_key = future_result.result.get_key_for_metadata(
+                                False
+                            )
+                            self.network.write_sysgraph(
+                                future_result.result,
+                                "system" if is_sys else "cluster",
+                            )
+                            if is_sys:
+                                e_val = (
+                                    float("nan")
+                                    if future_result.result.energy is None
+                                    else float(future_result.result.energy)
+                                )
+                                for rk in req_keys_for_sys:
+                                    outcomes[rk] = (True, e_val)
+                            if future_result.soft_modes is not None:
+                                self.network.set_cluster_soft_modes(
+                                    res_key,
+                                    future_result.soft_modes,
+                                    persist=False,
+                                )
+                                soft_modes_map[res_key] = (
+                                    future_result.soft_modes
+                                )
+                            if meta_list:
+                                _enqueue_cluster_exploration(
+                                    future_result.result, meta_list
+                                )
+                        elif req_keys_for_sys:
+                            for rk in req_keys_for_sys:
+                                outcomes[rk] = (False, float("nan"))
+                    elif isinstance(future_result, HelperDimerResult):
+                        _handle_dimer_commit(future_result)
+                    elif isinstance(future_result, HelperAdsorptionResult):
+                        ck = future_result.for_cluster
+                        gk = future_result.for_gas
+                        label_key = f"{ck}_{gk}"
+                        if (
+                            future_result.is_pre_vib_old
+                            and future_result.matched_event_hash is not None
+                        ):
+                            audit = build_audit_record_for_adsorption(
+                                future_result,
+                                irun=future_result.irun,
+                                outcome="old_pre_vib",
+                                event_hash=future_result.matched_event_hash,
+                            )
+                            self.network.found(
+                                None,
+                                for_gas=gk,
+                                for_cluster=ck,
+                                for_system=future_result.for_system,
+                                kind="adsorption",
+                                persist=False,
+                                matched_event_hash=(
+                                    future_result.matched_event_hash
+                                ),
+                                is_pre_vib=True,
+                                audit=audit,
+                            )
+                        elif future_result.result is not None:
+                            ev_h = future_result.result.hash
+                            audit = build_audit_record_for_adsorption(
+                                future_result,
+                                irun=future_result.irun,
+                                outcome="new",
+                                event_hash=ev_h,
+                            )
+                            lbl = self.network.found(
+                                future_result.result,
+                                for_gas=gk,
+                                for_cluster=ck,
+                                for_system=future_result.for_system,
+                                kind="adsorption",
+                                persist=False,
+                                already_simplified=(
+                                    future_result.already_simplified
+                                ),
+                                audit=audit,
+                            )
+                            if lbl.startswith("new"):
+                                new_since_persist += 1
+                            if ev_h not in known_events:
+                                fp = self.network.get_event_fingerprint(ev_h)
+                                if fp is not None:
+                                    known_events[ev_h] = fp
+                                    if window > 1:
+                                        known_events_snap = dict(known_events)
+                        else:
+                            audit = build_audit_record_for_adsorption(
+                                future_result,
+                                irun=future_result.irun,
+                                outcome="fail",
+                            )
+                            self.network.found(
+                                future_result.message,
+                                for_gas=gk,
+                                for_cluster=ck,
+                                for_system=future_result.for_system,
+                                kind="adsorption",
+                                persist=False,
+                                audit=audit,
+                            )
+                        if scheduler.mark_adsorption_item_done(label_key):
+                            self.network.mark_adsorption_done(
+                                label_key, persist=False
+                            )
+                    elif isinstance(future_result, HelperNebResult):
+                        ck = future_result.for_cluster
+                        if future_result.result is not None:
+                            ev_h = future_result.result.hash
+                            audit = build_audit_record_for_neb(
+                                future_result, outcome="new", event_hash=ev_h
+                            )
+                            lbl = self.network.found(
+                                future_result.result,
+                                for_gas=None,
+                                for_cluster=ck,
+                                for_system=future_result.for_system,
+                                kind="bulk",
+                                persist=False,
+                                already_simplified=(
+                                    future_result.already_simplified
+                                ),
+                                audit=audit,
+                            )
+                            if lbl.startswith("new"):
+                                new_since_persist += 1
+                        else:
+                            audit = build_audit_record_for_neb(
+                                future_result, outcome="fail"
+                            )
+                            self.network.found(
+                                future_result.message,
+                                for_gas=None,
+                                for_cluster=ck,
+                                for_system=future_result.for_system,
+                                kind="bulk",
+                                persist=False,
+                                audit=audit,
+                            )
+                        self.network.mark_bulk_done(
+                            f"{ck}@{future_result.candidate_key}",
+                            persist=False,
                         )
-            elif isinstance(future_result, HelperDimerResult):
-                _handle_dimer_commit(future_result)
-            elif isinstance(future_result, HelperAdsorptionResult):
-                ck = future_result.for_cluster
-                gk = future_result.for_gas
-                label_key = f"{ck}_{gk}"
-                if (
-                    future_result.is_pre_vib_old
-                    and future_result.matched_event_hash is not None
-                ):
-                    audit = build_audit_record_for_adsorption(
-                        future_result,
-                        irun=future_result.irun,
-                        outcome="old_pre_vib",
-                        event_hash=future_result.matched_event_hash,
-                    )
-                    self.network.found(
-                        None,
-                        for_gas=gk,
-                        for_cluster=ck,
-                        for_system=future_result.for_system,
-                        kind="adsorption",
-                        persist=False,
-                        matched_event_hash=future_result.matched_event_hash,
-                        is_pre_vib=True,
-                        audit=audit,
-                    )
-                elif future_result.result is not None:
-                    ev_h = future_result.result.hash
-                    audit = build_audit_record_for_adsorption(
-                        future_result,
-                        irun=future_result.irun,
-                        outcome="new",
-                        event_hash=ev_h,
-                    )
-                    lbl = self.network.found(
-                        future_result.result,
-                        for_gas=gk,
-                        for_cluster=ck,
-                        for_system=future_result.for_system,
-                        kind="adsorption",
-                        persist=False,
-                        already_simplified=future_result.already_simplified,
-                        audit=audit,
-                    )
-                    if lbl.startswith("new"):
-                        new_since_persist += 1
-                    fp_all = self.network.get_known_event_fingerprints()
-                    if ev_h in fp_all and ev_h not in known_events:
-                        known_events[ev_h] = fp_all[ev_h]
-                        known_events_snap = dict(known_events)
-                else:
-                    audit = build_audit_record_for_adsorption(
-                        future_result,
-                        irun=future_result.irun,
-                        outcome="fail",
-                    )
-                    self.network.found(
-                        future_result.message,
-                        for_gas=gk,
-                        for_cluster=ck,
-                        for_system=future_result.for_system,
-                        kind="adsorption",
-                        persist=False,
-                        audit=audit,
-                    )
-                if scheduler.mark_adsorption_item_done(label_key):
-                    self.network.mark_adsorption_done(label_key, persist=False)
-            elif isinstance(future_result, HelperNebResult):
-                ck = future_result.for_cluster
-                if future_result.result is not None:
-                    ev_h = future_result.result.hash
-                    audit = build_audit_record_for_neb(
-                        future_result, outcome="new", event_hash=ev_h
-                    )
-                    lbl = self.network.found(
-                        future_result.result,
-                        for_gas=None,
-                        for_cluster=ck,
-                        for_system=future_result.for_system,
-                        kind="bulk",
-                        persist=False,
-                        already_simplified=future_result.already_simplified,
-                        audit=audit,
-                    )
-                    if lbl.startswith("new"):
-                        new_since_persist += 1
-                else:
-                    audit = build_audit_record_for_neb(
-                        future_result, outcome="fail"
-                    )
-                    self.network.found(
-                        future_result.message,
-                        for_gas=None,
-                        for_cluster=ck,
-                        for_system=future_result.for_system,
-                        kind="bulk",
-                        persist=False,
-                        audit=audit,
-                    )
-                self.network.mark_bulk_done(
-                    f"{ck}@{future_result.candidate_key}",
-                    persist=False,
-                )
-            else:
-                raise NotImplementedError(f"Unknown type {type(future_result)}")
+                    else:
+                        raise NotImplementedError(
+                            f"Unknown type {type(future_result)}"
+                        )
             _maybe_persist()
             _fill_window()
 

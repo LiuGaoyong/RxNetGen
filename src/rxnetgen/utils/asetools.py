@@ -203,12 +203,9 @@ def call_optimization(
             interval=1,
         )
     try:
-        for _ in range(max_steps):
-            converged = optimizer.run(steps=1, fmax=fmax)
+        for converged in optimizer.irun(fmax=fmax, steps=max_steps):
             positions: np.ndarray = atoms.get_positions()  # type: ignore
-            if np.any(np.isinf(positions)):
-                raise RuntimeError(_ERR_MSG)
-            if np.any(np.isnan(positions)):
+            if np.any(np.isinf(positions)) or np.any(np.isnan(positions)):
                 raise RuntimeError(_ERR_MSG)
             if converged:
                 break
@@ -217,7 +214,7 @@ def call_optimization(
         raise e
     if not record_trajectory or len(result_lst) == 0:
         _trajectory_record(container=result_lst, object=optimizer)
-    return result_lst, converged
+    return result_lst, bool(converged)
 
 
 @dc.dataclass
@@ -381,19 +378,26 @@ def call_dimer_extended(
 
     init_pos = atoms.get_positions().copy()
 
-    # Record initial energy
+    # Record initial frame (skip redundant initial energy call when not
+    # recording a trajectory, since displace() moves atoms immediately).
     with _count_calculator_calls(atoms.calc) as force_calls:
         atoms.calc.reset()
-        atoms.get_potential_energy()
-        target = atoms.copy()
-        target.calc = SPC(target, **atoms.calc.results)
-        target.info["dimer_curvature"] = np.inf
-        data: list[Atoms] = [target]
-        if trajectory is not None:
-            mode = "a" if append_trajectory else "w"
-            traj = TrajectoryWriter(trajectory, mode)
-            traj.write(atoms=data[-1])
+        if record_trajectory or trajectory is not None:
+            atoms.get_potential_energy()
+            target = atoms.copy()
+            target.calc = SPC(target, **atoms.calc.results)
+            target.info["dimer_curvature"] = np.inf
+            data: list[Atoms] = [target]
+            if trajectory is not None:
+                mode = "a" if append_trajectory else "w"
+                traj = TrajectoryWriter(trajectory, mode)
+                traj.write(atoms=data[-1])
+            else:
+                traj = None
         else:
+            target = atoms.copy()
+            target.info["dimer_curvature"] = np.inf
+            data = [target]
             traj = None
 
         converged = False
@@ -419,18 +423,31 @@ def call_dimer_extended(
                     d_control,
                     random_seed=random_seed,
                 )
+                # DimerControl opens /dev/null when logfile=None, so
+                # MinModeAtoms.mlogfile would otherwise format & flush full
+                # eigenmode tables on every rotation step.
+                if logfile is None:
+                    d_atoms.mlogfile = None
                 d_atoms.displace(displacement_vector=displacement)
                 with MinModeTranslate(
                     d_atoms, logfile=param["logfile"]
                 ) as dim_rlx:
-                    for _ in range(max_steps):
-                        if record_trajectory or traj is not None:
-                            _trajectory_record(container=data, object=dim_rlx)
-                            final_atoms = data[-1]
-                            if traj is not None:
-                                traj.write(atoms=data[-1])
-                        converged = dim_rlx.run(fmax=fmax, steps=1)
-                        n_steps += 1
+                    for step_idx, converged in enumerate(
+                        dim_rlx.irun(fmax=fmax, steps=max_steps)
+                    ):
+                        if step_idx == 0:
+                            if record_trajectory or traj is not None:
+                                _trajectory_record(
+                                    container=data, object=dim_rlx
+                                )
+                                final_atoms = data[-1]
+                                if traj is not None:
+                                    traj.write(atoms=data[-1])
+                            if not converged:
+                                continue
+                            n_steps = 1
+                        else:
+                            n_steps = step_idx
                         cur_atoms = d_atoms.get_atoms()
                         cur_pos = cur_atoms.get_positions()
                         if np.any(np.isinf(cur_pos)) or np.any(
@@ -450,6 +467,12 @@ def call_dimer_extended(
                             if traj is not None:
                                 traj.write(atoms=data[-1])
                             break
+
+                        if record_trajectory or traj is not None:
+                            _trajectory_record(container=data, object=dim_rlx)
+                            final_atoms = data[-1]
+                            if traj is not None:
+                                traj.write(atoms=data[-1])
 
                         # Batch-frozen Known-SP in-flight IP-SPS angle check
                         if (
@@ -536,7 +559,7 @@ def call_dimer_extended(
     return DimerRunResult(
         trajectory=data if record_trajectory else [data[0], final_atoms],
         final_atoms=final_atoms,
-        converged=converged,
+        converged=bool(converged),
         eigenmode=final_eigenmode,
         curvature=final_curvature,
         n_steps=n_steps,

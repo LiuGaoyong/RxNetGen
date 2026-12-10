@@ -43,6 +43,13 @@ from rxnetgen.config import (
     EMTCalcConfig,
     RawBondsConfig,
 )
+from rxnetgen.runner.common._helper import (
+    _tolerance_for_cluster,
+    compute_match_unique_chunk,
+    pattern_can_match_system,
+    system_match_signature,
+)
+from rxnetgen.runner.otfkmc import OTFKMC
 from rxnetgen.runner.ray._tasks import actor_call
 from rxnetgen.runner.ray.otfkmc import RayOTFKMC
 from rxnetgen.runner.ray.rxngen import RayReactionNetworkGenerator
@@ -77,8 +84,9 @@ PRESETS: dict[str, dict[str, float | int]] = {
 
 @dataclass
 class BenchResult:
-    """Timing and reproducibility metrics for one Ray configuration."""
+    """Timing and reproducibility metrics for one backend configuration."""
 
+    backend: str
     label: str
     worker_mode: str
     req_workers: int
@@ -120,6 +128,7 @@ def _build_config(
     with_gas: bool,
     run_type: str,
     stopping_rule: str,
+    parallel: str = "ray",
     max_steps: int = 2,
 ) -> Config:
     cfg = OmegaConf.structured(
@@ -128,7 +137,7 @@ def _build_config(
             restart=False,
             run_type=run_type,
             max_steps=max_steps,
-            parallel="ray",
+            parallel=parallel,
             parallel_workers=req_workers,
             parallel_ncpus_for_tasks=1,
             ray_worker_mode=worker_mode,
@@ -161,9 +170,48 @@ def _build_config(
     return cfg
 
 
+def _solve_local_matching(runner: OTFKMC, sys_obj) -> int:
+    """Measure local (serial/multiprocessing) pre-filtered unique matching."""
+    sys_sig = system_match_signature(sys_obj)
+    use_tol = float(runner.config.geometry.tolerance) > 0.0
+    reuse_mode = str(
+        getattr(runner.config.event, "reuse_mode", "subgraph")
+    ).lower()
+    pat_store = {}
+    pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = {}
+    for rxn_key in runner.network.metadata.table.key_rxn:
+        info = runner.network.read_event_info(rxn_key)
+        tol = (
+            float(
+                _tolerance_for_cluster(
+                    runner.config, runner.network, info.for_cluster
+                )
+            )
+            if use_tol
+            else 0.0
+        )
+        for is_fwd, pk in ((True, info.key_r), (False, info.key_p)):
+            if pk not in pat_store:
+                pat_store[pk] = runner.network.read_sysgraph(pk, "minima", True)
+            if pattern_can_match_system(
+                sys_sig, pat_store[pk], tolerance=tol, reuse_mode=reuse_mode
+            ):
+                pat_to_rxns.setdefault((pk, tol), []).append((rxn_key, is_fwd))
+    unique_specs = list(pat_to_rxns.keys())
+    res = compute_match_unique_chunk(
+        runner.config, sys_obj, unique_specs, pat_store
+    )
+    matched = 0
+    for pk, tol, arr in res:
+        if arr is not None:
+            matched += len(pat_to_rxns[(pk, tol)])
+    return matched
+
+
 def run_otfkmc_case(
     *,
     atoms,
+    backend: str = "ray",
     label: str,
     preset: dict[str, float | int],
     req_workers: int,
@@ -173,9 +221,9 @@ def run_otfkmc_case(
     stopping_rule: str,
 ) -> BenchResult:
     """Run one cold-to-warm Pd344 exploration + matching benchmark."""
-    if ray.is_initialized():
+    if backend == "ray" and ray.is_initialized():
         ray.shutdown()
-    with tempfile.TemporaryDirectory(prefix="rxnetgen_pd344_") as td:
+    with tempfile.TemporaryDirectory(prefix=f"rxnetgen_pd344_{backend}_") as td:
         cfg = _build_config(
             outputs=td,
             preset=preset,
@@ -185,30 +233,57 @@ def run_otfkmc_case(
             with_gas=with_gas,
             run_type="otfkmc",
             stopping_rule=stopping_rule,
+            parallel=backend,
         )
-        t0 = time.perf_counter()
-        runner = RayOTFKMC(config=cfg)
-        t_init = time.perf_counter() - t0
-        pool_size = runner.worker_pool.size
+        if backend == "ray":
+            t0 = time.perf_counter()
+            runner = RayOTFKMC(config=cfg)
+            t_init = time.perf_counter() - t0
+            pool_size = runner.worker_pool.size
 
-        sys_obj = runner.get_system_for(atoms)
-        t_e0 = time.perf_counter()
-        ok, _ = runner.explore(sys_obj)
-        t_expl = time.perf_counter() - t_e0
-        if not ok:
-            raise RuntimeError(f"Exploration failed for case {label}")
+            sys_obj = runner.get_system_for(atoms)
+            t_e0 = time.perf_counter()
+            ok, _ = runner.explore(sys_obj)
+            t_expl = time.perf_counter() - t_e0
+            if not ok:
+                raise RuntimeError(f"Exploration failed for case {label}")
 
-        t_m0 = time.perf_counter()
-        matches = runner._solve_matching(sys_obj)
-        t_match = time.perf_counter() - t_m0
+            t_m0 = time.perf_counter()
+            matches = runner._solve_matching(sys_obj)
+            t_match = time.perf_counter() - t_m0
 
-        rxn_keys = tuple(sorted(actor_call(runner.actor, "key_rxn")))
-        runner.close()
-        ray.shutdown()
+            rxn_keys = tuple(sorted(actor_call(runner.actor, "key_rxn")))
+            n_matches = len(matches)
+            runner.close()
+            ray.shutdown()
+            mode_label = worker_mode
+        else:
+            t0 = time.perf_counter()
+            local_runner = OTFKMC(config=cfg)
+            t_init = time.perf_counter() - t0
+            pool_size = local_runner._window_size()
+            try:
+                sys_obj = local_runner.get_system_for(atoms)
+                t_e0 = time.perf_counter()
+                ok, _ = local_runner.explore(sys_obj)
+                t_expl = time.perf_counter() - t_e0
+                if not ok:
+                    raise RuntimeError(f"Exploration failed for case {label}")
+
+                t_m0 = time.perf_counter()
+                n_matches = _solve_local_matching(local_runner, sys_obj)
+                t_match = time.perf_counter() - t_m0
+                rxn_keys = tuple(
+                    sorted(local_runner.network.metadata.table.key_rxn)
+                )
+            finally:
+                local_runner.executor.shutdown()
+            mode_label = "in_process" if backend == "serial" else "process_pool"
 
         return BenchResult(
+            backend=backend,
             label=label,
-            worker_mode=worker_mode,
+            worker_mode=mode_label,
             req_workers=req_workers,
             reserve_cpus=reserve_cpus,
             pool_size=pool_size,
@@ -217,7 +292,7 @@ def run_otfkmc_case(
             match_s=t_match,
             total_s=t_expl + t_match,
             n_events=len(rxn_keys),
-            n_matches=len(matches),
+            n_matches=n_matches,
             event_hashes=rxn_keys,
         )
 
@@ -282,6 +357,14 @@ def main() -> None:
         help="Site cutoff & dimer budget preset (default: fast).",
     )
     parser.add_argument(
+        "--backends",
+        default="ray",
+        help=(
+            "Comma-separated backends from {serial,multiprocessing,ray} or "
+            "'all' (default: ray)."
+        ),
+    )
+    parser.add_argument(
         "--workers",
         default=_default_worker_spec(host_cpus),
         help=(
@@ -315,60 +398,87 @@ def main() -> None:
     preset = PRESETS[args.preset]
     atoms = read(STRUCTURE_PATH)
     cases = _parse_workers_arg(args.workers, host_cpus)
+    raw_backends = [
+        b.strip().lower() for b in args.backends.split(",") if b.strip()
+    ]
+    backends = (
+        ["serial", "multiprocessing", "ray"]
+        if "all" in raw_backends
+        else raw_backends
+    )
 
     print(
-        f"Pd344 Ray Scaling Benchmark | host_cpus={host_cpus} "
-        f"preset={args.preset} (env={preset['env_threshold']}, "
-        f"mov={preset['max_moved_threshold']}, maxtry={preset['maxtry']}, "
-        f"batch={preset['batch_size']}) rule={args.stopping_rule} "
-        f"gas={'CO' if args.with_gas else 'none'}"
+        f"Pd344 Backend Scaling Benchmark | backends={','.join(backends)} "
+        f"host_cpus={host_cpus} preset={args.preset} "
+        f"(env={preset['env_threshold']}, mov={preset['max_moved_threshold']}, "
+        f"maxtry={preset['maxtry']}, batch={preset['batch_size']}) "
+        f"rule={args.stopping_rule} gas={'CO' if args.with_gas else 'none'}"
     )
-    print("-" * 98)
+    print("-" * 112)
 
     results: list[BenchResult] = []
-    for req_w, resv, lbl in cases:
-        res = run_otfkmc_case(
-            atoms=atoms,
-            label=lbl,
-            preset=preset,
-            req_workers=req_w,
-            reserve_cpus=resv,
-            worker_mode="actor_pool",
-            with_gas=args.with_gas,
-            stopping_rule=args.stopping_rule,
-        )
-        results.append(res)
-
-    if args.compare_modes:
-        results.append(
-            run_otfkmc_case(
-                atoms=atoms,
-                label="auto(stateless)",
-                preset=preset,
-                req_workers=0,
-                reserve_cpus=-1,
-                worker_mode="stateless_tasks",
-                with_gas=args.with_gas,
-                stopping_rule=args.stopping_rule,
-            )
-        )
-        if host_cpus >= 4:
+    for backend in backends:
+        if backend == "serial":
             results.append(
                 run_otfkmc_case(
                     atoms=atoms,
-                    label=f"all({host_cpus},reserve=0)",
+                    backend="serial",
+                    label="w=1",
                     preset=preset,
-                    req_workers=0,
+                    req_workers=1,
                     reserve_cpus=0,
+                    worker_mode="in_process",
+                    with_gas=args.with_gas,
+                    stopping_rule=args.stopping_rule,
+                )
+            )
+            continue
+        for req_w, resv, lbl in cases:
+            results.append(
+                run_otfkmc_case(
+                    atoms=atoms,
+                    backend=backend,
+                    label=lbl,
+                    preset=preset,
+                    req_workers=req_w,
+                    reserve_cpus=resv,
                     worker_mode="actor_pool",
                     with_gas=args.with_gas,
                     stopping_rule=args.stopping_rule,
                 )
             )
+        if backend == "ray" and args.compare_modes:
+            results.append(
+                run_otfkmc_case(
+                    atoms=atoms,
+                    backend="ray",
+                    label="auto(stateless)",
+                    preset=preset,
+                    req_workers=0,
+                    reserve_cpus=-1,
+                    worker_mode="stateless_tasks",
+                    with_gas=args.with_gas,
+                    stopping_rule=args.stopping_rule,
+                )
+            )
+            if host_cpus >= 4:
+                results.append(
+                    run_otfkmc_case(
+                        atoms=atoms,
+                        backend="ray",
+                        label=f"all({host_cpus},reserve=0)",
+                        preset=preset,
+                        req_workers=0,
+                        reserve_cpus=0,
+                        worker_mode="actor_pool",
+                        with_gas=args.with_gas,
+                        stopping_rule=args.stopping_rule,
+                    )
+                )
 
     baseline = results[0]
     header = (
-        f"{'Case':<18} {'Mode':<15} {'P':>3} {'Init(s)':>8} "
+        f"{'Backend':<15} {'Case':<18} {'Mode':<15} {'P':>3} {'Init(s)':>8} "
         f"{'Explore(s)':>10} {'Match(s)':>9} {'Speedup':>8} "
         f"{'Eff(%)':>7} {'Events':>6} {'Parity':>7}"
     )
@@ -379,9 +489,10 @@ def main() -> None:
         eff = 100.0 * speedup / max(r.pool_size, 1)
         parity = "EXACT" if r.event_hashes == baseline.event_hashes else "DIFF"
         print(
-            f"{r.label:<18} {r.worker_mode:<15} {r.pool_size:>3d} "
-            f"{r.init_s:>8.2f} {r.explore_s:>10.2f} {r.match_s:>9.3f} "
-            f"{speedup:>7.2f}x {eff:>6.1f}% {r.n_events:>6d} {parity:>7}"
+            f"{r.backend:<15} {r.label:<18} {r.worker_mode:<15} "
+            f"{r.pool_size:>3d} {r.init_s:>8.2f} {r.explore_s:>10.2f} "
+            f"{r.match_s:>9.3f} {speedup:>7.2f}x {eff:>6.1f}% "
+            f"{r.n_events:>6d} {parity:>7}"
         )
 
     if args.rxngen:

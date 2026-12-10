@@ -9,7 +9,11 @@ from typing import Any, Literal, Self, override
 import numpy as np
 from ase import Atoms
 
-from rxnetgen.config import Config, EventConfig
+from rxnetgen.config import (
+    Config,
+    EventConfig,
+    effective_simplified_threshold,
+)
 from rxnetgen.network._equivalence import (
     EquivalenceEntry,
     EquivalenceRegistry,
@@ -642,12 +646,28 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         with self.__path_attempts.open("a", encoding="utf-8") as f:
             f.write(line)
 
+    def get_event_fingerprint(
+        self,
+        key: str,
+    ) -> KnownEventFingerprint | None:
+        """Return the cached fingerprint for a single event key in O(1)."""
+        fp = self.__event_fingerprints.get(key)
+        if fp is not None:
+            return fp
+        if self.__metadata.has(key):
+            return KnownEventFingerprint(event_hash=key)
+        return None
+
     def get_known_event_fingerprints(
         self,
+        *,
+        exclude_keys: set[str] | None = None,
     ) -> dict[str, KnownEventFingerprint]:
         """Return a snapshot of known event hashes and cached electronic E."""
         out: dict[str, KnownEventFingerprint] = {}
         for key in self.__metadata.table.key_rxn:
+            if exclude_keys and key in exclude_keys:
+                continue
             fp = self.__event_fingerprints.get(key)
             if fp is None:
                 fp = KnownEventFingerprint(event_hash=key)
@@ -1082,7 +1102,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 )
             result = "fail"
         elif isinstance(event, EventBase):
-            simplified_threshold = self.__metadata.basic.simplified_threshold
+            simplified_threshold = effective_simplified_threshold(
+                self.__metadata.basic
+            )
             if not already_simplified and simplified_threshold > 0:
                 try:
                     event = event.simplify(

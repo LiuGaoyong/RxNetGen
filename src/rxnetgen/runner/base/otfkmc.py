@@ -2,8 +2,9 @@
 
 from collections import defaultdict
 import json
+import math
 from time import perf_counter
-from typing import override
+from typing import Any, override
 
 import numpy as np
 import pandas as pd
@@ -16,12 +17,13 @@ from rxnetgen.config import Config
 from rxnetgen.runner.common._helper import (
     _tolerance_for_cluster,
     compute_apply,
+    compute_bkl_nmatched_override,
     compute_match_unique_chunk,
     pattern_can_match_system,
     record_reconstruction,
     system_match_signature,
 )
-from rxnetgen.reaction import Adsorption, Desorption, Reaction
+from rxnetgen.reaction import Adsorption, ApplyPayload, Desorption
 from graphatoms.utils.bytestool import atomic_write
 
 from ._expl import ExplorationBase
@@ -42,7 +44,7 @@ class OTFKMCInfo(BaseModel):
 
 
 def update_gas_number(
-    selected_rxn: Adsorption | Desorption,
+    selected_rxn: Adsorption | Desorption | ApplyPayload,
     gas_number_dct: dict[str, float],
     logger,
 ) -> None:
@@ -52,7 +54,12 @@ def update_gas_number(
     if gas_key not in gas_number_dct:
         gas_number_dct[gas_key] = 0.0
         logger.info(f"Add gas {gas_key} to the gas number dct.")
-    if isinstance(selected_rxn, Adsorption):
+    is_adsorption = (
+        isinstance(selected_rxn, Adsorption)
+        if isinstance(selected_rxn, Adsorption | Desorption)
+        else len(selected_rxn.R) < len(selected_rxn.P)
+    )
+    if is_adsorption:
         gas_number_dct[gas_key] -= 1.0
         logger.info(f"Remove 1 gas({gas_key}).")
     else:
@@ -69,6 +76,7 @@ class OTFKMC(ExplorationBase):
     @override
     def __init__(self, *, config: Config) -> None:
         super().__init__(config=config)
+        self._pattern_cache: dict[str, Any] = {}
         self.__traj_path = self.path.joinpath("otfkmc.traj")
         self.__info_path = self.path.joinpath("info.csv")
         if self.config.restart and self.__info_path.exists():
@@ -182,12 +190,15 @@ class OTFKMC(ExplorationBase):
                 # 3 step: graph matching (deduplicated & pre-filtered)
                 # -------------------------------------------
                 start = perf_counter()
+                reuse_mode = str(
+                    getattr(self.config.event, "reuse_mode", "subgraph")
+                ).lower()
                 sys_sig = system_match_signature(system)
                 use_tol = float(self.config.geometry.tolerance) > 0.0
                 pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = (
                     defaultdict(list)
                 )
-                pattern_store = {}
+                pattern_store = self._pattern_cache
                 nsubmit = 0
                 for rxn_key in self.network.metadata.table.key_rxn:
                     info = self.network.read_event_info(rxn_key)
@@ -210,7 +221,10 @@ class OTFKMC(ExplorationBase):
                                 pat_key, "minima", True
                             )
                         if pattern_can_match_system(
-                            sys_sig, pattern_store[pat_key], tolerance=tol
+                            sys_sig,
+                            pattern_store[pat_key],
+                            tolerance=tol,
+                            reuse_mode=reuse_mode,
                         ):
                             pat_to_rxns[(pat_key, tol)].append(
                                 (rxn_key, is_forward)
@@ -222,32 +236,56 @@ class OTFKMC(ExplorationBase):
                 )
                 matching_dct: dict[tuple[str, bool], np.ndarray] = {}
                 is_serial = str(self.config.parallel).lower() == "serial"
-                if is_serial or len(unique_specs) <= chunk_size:
+                eff_workers = (
+                    self._window_size()
+                    if hasattr(self, "_window_size")
+                    else max(1, int(getattr(self.executor, "nworkers", 1)))
+                )
+                min_chunk = 2 if use_tol else 8
+                if (
+                    is_serial
+                    or eff_workers <= 1
+                    or len(unique_specs) <= min_chunk
+                ):
                     chunk_results = [
                         compute_match_unique_chunk(
                             self.config, system, unique_specs, pattern_store
                         )
                     ]
                 else:
+                    eff_chunk = max(
+                        min_chunk,
+                        min(
+                            chunk_size,
+                            math.ceil(
+                                len(unique_specs) / max(1, eff_workers * 2)
+                            ),
+                        ),
+                    )
+                    worker_cfg = (
+                        None
+                        if getattr(self.executor, "has_worker_config", False)
+                        else self.config
+                    )
                     futures: list = []
-                    for i in range(0, len(unique_specs), chunk_size):
-                        sub_specs = unique_specs[i : i + chunk_size]
+                    for i in range(0, len(unique_specs), eff_chunk):
+                        sub_specs = unique_specs[i : i + eff_chunk]
                         sub_store = {
                             pk: pattern_store[pk] for pk, _ in sub_specs
                         }
                         futures.append(
                             self.executor.submit(
                                 compute_match_unique_chunk,
-                                self.config,
+                                worker_cfg,
                                 system,
                                 sub_specs,
                                 sub_store,
                             )
                         )
                     chunk_results = []
-                    while len(futures) > 0:
-                        _res, futures = self.executor.wait(futures)  # type: ignore
-                        chunk_results.append(_res)
+                    while futures:
+                        batch_res, futures = self.executor.wait_batch(futures)
+                        chunk_results.extend(batch_res)
                 for chunk_res in chunk_results:
                     for pat_key, tol, single_match_res in chunk_res:
                         if single_match_res is not None:
@@ -280,30 +318,27 @@ class OTFKMC(ExplorationBase):
                 # 4 step: select a reaction (BKL)
                 # -------------------------------------------
                 start = perf_counter()
+                nmatched_override = compute_bkl_nmatched_override(
+                    self.network, matching_dct, reuse_mode=reuse_mode
+                )
                 bkl_result = self.network.metadata.bkl_solver(
                     matching_dct=matching_dct,
                     env_pressure=self.gas_pressure_dct,
+                    nmatched_override=nmatched_override,
                 )
                 df, selected_rxn_key, rxn_is_forward, dt, rate_tot = bkl_result
                 otfkmc_info.select_rxn_key = selected_rxn_key
                 otfkmc_info.select_rxn_forward = rxn_is_forward
                 otfkmc_info.time = df_data[-1].time + dt
-                selected_info, selected_rxn = self.network.read_event(
+                selected_info, sel_payload = self.network.read_event_for_apply(
                     selected_rxn_key
                 )
                 match_mode = matching_dct[(selected_rxn_key, rxn_is_forward)]
-                assert isinstance(selected_rxn, Adsorption | Reaction), (
-                    "The selected reaction must be Adsorption or Reaction."
+                eff_payload = (
+                    sel_payload if rxn_is_forward else sel_payload.reversed
                 )
                 if not rxn_is_forward:
-                    selected_rxn = selected_rxn.reversed
                     selected_info = selected_info.reversed
-                assert isinstance(
-                    selected_rxn, Adsorption | Reaction | Desorption
-                ), (
-                    "The selected reaction must be "
-                    + "Adsorption, Reaction, or Desorption."
-                )
                 if not isinstance(match_mode, np.ndarray):
                     msg = "The match_mode is not a numpy array."
                     self.logger.error(self._reformat_message(msg))
@@ -319,11 +354,8 @@ class OTFKMC(ExplorationBase):
                 self.logger.info(f"Reaction match indexes: {match_mode}")
 
                 # -------------------------------------------
-                # 5. update the system (in-memory, no disk reload)
+                # 5. update the system (in-memory, TS-free)
                 # -------------------------------------------
-                _, sel_payload = self.network.read_event_for_apply(
-                    selected_rxn_key
-                )
                 sel_tol = _tolerance_for_cluster(
                     self.config, self.network, selected_info.for_cluster
                 )
@@ -344,15 +376,15 @@ class OTFKMC(ExplorationBase):
                     msg += f"Its type is {type(apply_result)}."
                     self.logger.error(self._reformat_message(msg))
                     raise AssertionError(msg)
-                if isinstance(selected_rxn, Adsorption | Desorption):
+                if eff_payload.G is not None:
                     update_gas_number(
-                        selected_rxn,
+                        eff_payload,
                         self.gas_number_dct,
                         self.logger,
                     )
                     # Persist now so a restart does not reuse stale gas counts.
                     self.persist_gas_number_dct()
-                n_recon = min(len(selected_rxn.R), len(selected_rxn.P))
+                n_recon = min(len(eff_payload.R), len(eff_payload.P))
                 recon_ok, recon_delta, recon_limit = record_reconstruction(
                     config=self.config,
                     network=self.network,

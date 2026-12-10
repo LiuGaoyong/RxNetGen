@@ -20,8 +20,8 @@ from rxnetgen.runner.base.otfkmc import (
     OTFKMCInfo,
     update_gas_number,
 )
-from rxnetgen.reaction import Adsorption, Desorption, Reaction
 from rxnetgen.runner.common._helper import (
+    compute_apply,
     pattern_can_match_system,
     system_match_signature,
 )
@@ -88,12 +88,18 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
             pattern_cache.update(new_patterns)
             self._pattern_ref = ray.put(pattern_cache)
 
+        reuse_mode = str(
+            getattr(self.config.event, "reuse_mode", "subgraph")
+        ).lower()
         sys_sig = system_match_signature(system)
         filtered_specs = [
             (pat_key, tol)
             for pat_key, tol in unique_pat_specs
             if pattern_can_match_system(
-                sys_sig, pattern_cache[pat_key], tolerance=tol
+                sys_sig,
+                pattern_cache[pat_key],
+                tolerance=tol,
+                reuse_mode=reuse_mode,
             )
         ]
         if not filtered_specs:
@@ -259,19 +265,17 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
                 otfkmc_info.select_rxn_key = selected_rxn_key
                 otfkmc_info.select_rxn_forward = rxn_is_forward
                 otfkmc_info.time = df_data[-1].time + dt
-                selected_info, selected_rxn = actor_call(
+                selected_info, sel_payload, sel_tol = actor_call(
                     self.actor,
-                    "read_event",
+                    "read_event_apply_info",
                     selected_rxn_key,
                 )
                 match_mode = matching_dct[(selected_rxn_key, rxn_is_forward)]
-                assert isinstance(selected_rxn, Adsorption | Reaction)
-                if not rxn_is_forward:
-                    selected_rxn = selected_rxn.reversed
-                    selected_info = selected_info.reversed
-                assert isinstance(
-                    selected_rxn, Adsorption | Reaction | Desorption
+                eff_payload = (
+                    sel_payload if rxn_is_forward else sel_payload.reversed
                 )
+                if not rxn_is_forward:
+                    selected_info = selected_info.reversed
                 if not isinstance(match_mode, np.ndarray):
                     raise AssertionError("The match_mode is not a numpy array.")
                 self.logger.info(f"Matched dataframe: \n{df}")
@@ -284,21 +288,25 @@ class RayOTFKMC(RayExplorationMixin, RayRunnerBase):
                 self.logger.info(f"Selected reaction info: {selected_info}")
                 self.logger.info(f"Reaction match indexes: {match_mode}")
 
-                # 5. update the system
-                apply_result, rmsd = self._apply_reaction(
+                # 5. update the system directly on driver (TS-free, 0 extra RPC)
+                _, _, apply_result, rmsd = compute_apply(
+                    config=self.config,
                     system=system,
-                    selected_rxn_key=selected_rxn_key,
+                    rxn_key=selected_rxn_key,
+                    forward=rxn_is_forward,
                     match_mode=match_mode,
-                    rxn_is_forward=rxn_is_forward,
+                    rxn=sel_payload,
+                    raise_when_fail=True,
+                    tolerance=sel_tol,
                 )
                 if not isinstance(apply_result, Atoms):
                     msg = "Apply result is not a ase.Atoms object."
                     msg += f"Its type is {type(apply_result)}."
                     raise AssertionError(msg)
                 atoms = apply_result
-                if isinstance(selected_rxn, Adsorption | Desorption):
+                if eff_payload.G is not None:
                     update_gas_number(
-                        selected_rxn,
+                        eff_payload,
                         self.gas_number_dct,
                         self.logger,
                     )

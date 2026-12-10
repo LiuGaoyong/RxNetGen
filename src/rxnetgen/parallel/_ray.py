@@ -50,10 +50,17 @@ class RayExecutor(ParallelExecutorABC):
                 "pip install 'rxnetgen[ray]'"
             )
         if not ray.is_initialized():  # type: ignore
+            init_kw = dict(kwargs)
+            if (
+                "RAY_ADDRESS" not in os.environ
+                and "RXNETGEN_RAY_DASHBOARD" not in os.environ
+                and "include_dashboard" not in init_kw
+            ):
+                init_kw["include_dashboard"] = False
             ray.init(  # type: ignore
                 ignore_reinit_error=True,
                 num_cpus=nworkers,
-                **kwargs,
+                **init_kw,
             )
 
     @override
@@ -117,6 +124,38 @@ class RayExecutor(ParallelExecutorABC):
         # more.  Keep every finished ref accounted for so that no completed
         # result is silently dropped from the caller's work queue.
         return ray.get(done[0]), list(unfinished) + list(done[1:])  # type: ignore
+
+    @override
+    def wait_batch(
+        self,
+        futures: list[ray.ObjectRef],  # type: ignore
+        *,
+        max_returns: int = 16,
+        timeout: float | None = 0.0,
+        **kwargs,
+    ) -> tuple[list[Any], list[ray.ObjectRef]]:  # type: ignore
+        """Wake immediately on first completion and drain ready refs."""
+        if not futures:
+            return [], []
+        n_req = min(max(1, int(max_returns)), len(futures))
+        if timeout is None:
+            done, remaining = ray.wait(  # type: ignore
+                futures, num_returns=n_req, **kwargs
+            )
+        else:
+            done, remaining = ray.wait(  # type: ignore
+                futures, num_returns=1, **kwargs
+            )
+            if n_req > 1 and remaining:
+                extra, remaining = ray.wait(  # type: ignore
+                    remaining,
+                    num_returns=min(n_req - 1, len(remaining)),
+                    timeout=0.0,
+                    **kwargs,
+                )
+                if extra:
+                    done = list(done) + list(extra)
+        return list(ray.get(done)), list(remaining)  # type: ignore
 
     @override
     def map(self, fn, *iterables, timeout=None, chunksize=1) -> list[Any]:

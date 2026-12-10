@@ -16,7 +16,7 @@ from ase.geometry import find_mic
 from numpy.typing import ArrayLike
 from scipy.spatial.transform import Rotation
 
-from graphatoms.geometry import neighbor_list
+from ase.neighborlist import neighbor_list
 from graphatoms.geometry.sample import fibonacci_lattice
 from graphatoms.system import Cluster, Gas, System
 from graphatoms.utils.bytestool import atomic_write

@@ -12,9 +12,13 @@ from rxnetgen.runner.common import (
     helper_neb,
     helper_optimization,
 )
+from rxnetgen.runner.common._base import system_is_ready_for_exploration
+from rxnetgen.runner.common._orchestrator import (
+    build_adsorption_items,
+    build_bulk_candidates,
+)
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from rxnetgen.utils.adsorption import Helper
-from rxnetgen.utils.aseqhull import get_voronoi_candidates
 
 
 class ExplorationBase(RunnerABC):
@@ -137,6 +141,55 @@ class ExplorationBase(RunnerABC):
         system: System | Atoms | None = None,
     ) -> tuple[bool, float]:
         """Explore the system, and return whether it is explored successfully and the final energy."""  # noqa: E501
+        search_mode = str(
+            getattr(self.config.exploration, "search_mode", "cluster")
+        ).lower()
+        if search_mode == "system":
+            sys_parsed = (
+                system
+                if isinstance(system, System)
+                else self.get_system_for(system)
+            )
+            existing = self.network.object_has_been_optimized(sys_parsed)
+            if isinstance(existing, System) and system_is_ready_for_exploration(
+                self.config, existing
+            ):
+                opt_sys: System = existing
+            else:
+                start_sys = (
+                    existing if isinstance(existing, System) else sys_parsed
+                )
+                sys_or_msg, _, _ = helper_optimization(
+                    graph=start_sys,
+                    config=self.config,
+                    allow_hash_change=True,
+                    allow_not_connected=False,
+                    raise_when_fail=False,
+                    run_vibration=True,
+                    deep_copy=True,
+                )
+                if not isinstance(sys_or_msg, System):
+                    return False, float("nan")
+                opt_sys = sys_or_msg
+                self.network.write_sysgraph(opt_sys, "system")
+            system_key = opt_sys.get_key_for_metadata(False)
+            energy = (
+                float("nan")
+                if opt_sys.energy is None
+                else float(opt_sys.energy)
+            )
+            if bool(self.config.exploration.allow_explore_bulk):
+                self.__second_step_bulk([opt_sys], system_key=system_key)
+            for gas in self.gas_lst:
+                self.__second_step_adsorption(
+                    gas=gas,
+                    cluster=opt_sys,
+                    system_key=system_key,
+                )
+            self.__second_step_surface(cluster=opt_sys, system_key=system_key)
+            self.network.persistence()
+            return True, energy
+
         # 1 step: analyze the system
         dct, system_key, energy = self._first_step(system)
         if system_key == "":
@@ -189,7 +242,7 @@ class ExplorationBase(RunnerABC):
 
     def __second_step_surface(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
         system_key: str = "",
     ) -> None:
         # -----------------------------------------------------------
@@ -282,7 +335,7 @@ class ExplorationBase(RunnerABC):
     def _2step_ads_submit(
         self,
         gas: Gas,
-        cluster: Cluster,
+        cluster: Cluster | System,
         *args,
         helper_adsorption_func: Callable = helper_adsorption,
         for_system: str = "",
@@ -305,6 +358,42 @@ class ExplorationBase(RunnerABC):
             msg += f"{gas_key} has been explored."
             self.logger.info(self._reformat_message(msg))
             return []
+
+        if isinstance(cluster, System):
+            items = build_adsorption_items(
+                self.config,
+                cluster,
+                gas,
+                for_system=for_system or cluster_key,
+            )
+            futures: list = []
+            start = perf_counter()
+            for item in items:
+                submit_kwargs: dict[str, Any] = dict(
+                    config=self.config,
+                    graph=cluster,
+                    gas=gas,
+                    adsorbate_atoms=item.adsorbate_atoms,
+                    graph_label=graph_label,
+                    raise_when_fail=False,
+                    deep_copy=True,
+                )
+                if for_system:
+                    submit_kwargs["for_system"] = for_system
+                futures.append(
+                    self.executor.submit(
+                        helper_adsorption_func,
+                        **submit_kwargs,
+                    )
+                )
+            self.logger.info(
+                self._reformat_message(
+                    f"Submit {len(items)} adsorption tasks by "
+                    f"{perf_counter() - start:.2f} seconds for "
+                    f"{cluster_key} with {gas_key}"
+                )
+            )
+            return futures
 
         # ---------------------------------------------
         # build helper for adsorption
@@ -368,7 +457,7 @@ class ExplorationBase(RunnerABC):
     def __second_step_adsorption(
         self,
         gas: Gas,
-        cluster: Cluster,
+        cluster: Cluster | System,
         system_key: str = "",
     ) -> None:
         gas_key = gas.get_key_for_metadata(False)
@@ -419,36 +508,18 @@ class ExplorationBase(RunnerABC):
 
     def _2step_bulk_candidates(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
     ) -> list[tuple[str, Atoms, Atoms]]:
-        """Get the unexplored NEB candidates of a bulk cluster.
-
-        The candidates are the Voronoi edges around the core atom of the
-        bulk cluster (see `aseqhull.get_voronoi_candidates`), i.e. pairs of
-        (intermediate state, final state); the initial state of every
-        candidate path is the `cluster` itself.  The candidates which have
-        been explored already (i.e. the ones recorded in
-        `network.recorder.bulk`) are filtered out, so the exploration of the
-        cluster is finished when the returned list is empty.
-        """
-        cluster_key = cluster.get_key_for_metadata(False)
-        atoms = cluster.to_ase(
-            exclude_bond_attibutes=True,
-            exclude_energetics=True,
-        ).copy()
-        candidates: list[tuple[str, Atoms, Atoms]] = []
-        for index in np.unique(cluster.idx_core):
-            for key, intermediate_atoms, final_atoms in get_voronoi_candidates(
-                atoms, int(index)
-            ):
-                if f"{cluster_key}@{key}" in self.network.recorder.bulk:
-                    continue
-                candidates.append((key, intermediate_atoms, final_atoms))
-        return candidates
+        """Get the unexplored NEB candidates of a bulk cluster or system."""
+        return build_bulk_candidates(
+            cluster,
+            self.network.recorder.bulk,
+            config=self.config,
+        )
 
     def _2step_bulk_submit(
         self,
-        cluster: Cluster,
+        cluster: Cluster | System,
         candidates: list[tuple[str, Atoms, Atoms]],
         *args,
         helper_neb_func: Callable = helper_neb,
@@ -478,7 +549,7 @@ class ExplorationBase(RunnerABC):
 
     def __second_step_bulk(
         self,
-        lst: list[Cluster],
+        lst: list[Cluster] | list[System] | list[Cluster | System],
         system_key: str = "",
     ) -> None:
         """The second step for the bulk exploration (by NEB).

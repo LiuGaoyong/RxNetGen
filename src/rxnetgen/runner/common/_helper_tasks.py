@@ -12,7 +12,7 @@ from typing import Any, Literal, Protocol
 import numpy as np
 from ase import Atoms
 
-from rxnetgen.config import Config
+from rxnetgen.config import Config, effective_simplified_threshold
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.runner.common import _helper as funcs
@@ -245,7 +245,7 @@ class HelperDimerResult(HelperResult):
 
 def helper_dimer(
     config: Config,
-    cluster: Cluster,
+    cluster: Cluster | System,
     *,
     allow_fixed_bonds_change: bool = False,
     allow_desorption: bool | Literal["all", "input"] = "all",
@@ -271,7 +271,9 @@ def helper_dimer(
                     the gas molecules only in the input file.
         deep_copy: Whether to deep copy the optimized graph.
     """
-    assert isinstance(cluster, Cluster), "The `cluster` must be a Cluster."
+    assert isinstance(cluster, Cluster | System), (
+        "The `cluster` must be a Cluster or System."
+    )
     log_container, logger = (
         StringIO(),
         Logger(
@@ -410,7 +412,7 @@ class HelperNebResult(HelperResult):
 
 def helper_neb(
     config: Config,
-    cluster: Cluster,
+    cluster: Cluster | System,
     intermediate_atoms: Atoms,
     final_atoms: Atoms,
     *,
@@ -443,7 +445,9 @@ def helper_neb(
         nimages: The number of images of the NEB band.
         deep_copy: Whether to deep copy the optimized graph.
     """
-    assert isinstance(cluster, Cluster), "The `cluster` must be a Cluster."
+    assert isinstance(cluster, Cluster | System), (
+        "The `cluster` must be a Cluster or System."
+    )
     network = _get_network(config, network)
     use_pos_uuid = network.get_use_position_uuid(cluster)
     cluster_key = cluster.get_key_for_metadata(use_pos_uuid)
@@ -530,7 +534,7 @@ def helper_adsorption(
     # ---------------------------------------------
     # check ncore for adsorption
     # ---------------------------------------------
-    if not graph.ncore > 0:
+    if initial_atoms is None and not graph.ncore > 0:
         msg = f"Cluster {cluster_key} must have core."
         # logger.error(network.reformat_message(msg))
         return HelperAdsorptionResult(
@@ -607,7 +611,7 @@ def _new_helper_logger():
 
 
 def compute_optimization(
-    config: Config,
+    config: Config | None,
     graph: Cluster | Gas | System,
     graph_label: str,
     *,
@@ -617,10 +621,11 @@ def compute_optimization(
     deep_copy: bool = True,
 ) -> HelperOptimizationResult:
     """Optimize a graph without touching the reaction network."""
+    cfg = funcs.resolve_worker_config(config)
     _, logger = _new_helper_logger()
     detail = funcs.helper_optimization_detailed(
         graph=graph,
-        config=config,
+        config=cfg,
         graph_label=graph_label,
         allow_hash_change=allow_hash_change,
         allow_not_connected=allow_not_connected,
@@ -662,8 +667,8 @@ def compute_optimization(
 
 
 def compute_dimer(
-    config: Config,
-    cluster: Cluster,
+    config: Config | None,
+    cluster: Cluster | System,
     cluster_key: str,
     *,
     displacement: np.ndarray | None = None,
@@ -682,6 +687,7 @@ def compute_dimer(
     deep_copy: bool = True,
 ) -> HelperDimerResult:
     """Run the dimer search without touching the reaction network."""
+    config = funcs.resolve_worker_config(config)
     _, logger = _new_helper_logger()
     dir_id = attempt_spec.dir_id if attempt_spec is not None else None
     batch_id = attempt_spec.batch_id if attempt_spec is not None else None
@@ -857,8 +863,8 @@ def compute_dimer(
 
 
 def compute_neb(
-    config: Config,
-    cluster: Cluster,
+    config: Config | None,
+    cluster: Cluster | System,
     cluster_key: str,
     intermediate_atoms: Atoms,
     final_atoms: Atoms,
@@ -873,7 +879,10 @@ def compute_neb(
     **kwargs,
 ) -> HelperNebResult:
     """Run the NEB search without touching the reaction network."""
-    assert isinstance(cluster, Cluster), "The `cluster` must be a Cluster."
+    config = funcs.resolve_worker_config(config)
+    assert isinstance(cluster, Cluster | System), (
+        "The `cluster` must be a Cluster or System."
+    )
     if not cluster.check_minima(
         fmax=float(config.event.max_force),
         fqmin=float(config.event.min_frequency),
@@ -928,11 +937,10 @@ def compute_neb(
             cost_time=cost_time,
         )
     already_simplified = False
-    if simplify_in_worker and float(config.event.simplified_threshold) > 0:
+    eff_thresh = effective_simplified_threshold(config.event)
+    if simplify_in_worker and eff_thresh > 0:
         try:
-            rxn_or_msg = rxn_or_msg.simplify(
-                env_radius=float(config.event.simplified_threshold)
-            )
+            rxn_or_msg = rxn_or_msg.simplify(env_radius=eff_thresh)
             already_simplified = True
         except Exception as e:
             msg = f"NEB search for {cluster_key} failed to simplify: {e}"
@@ -962,7 +970,7 @@ def compute_neb(
 
 def compute_adsorption(
     gas: Gas,
-    config: Config,
+    config: Config | None,
     graph: Cluster | System,
     cluster_key: str,
     gas_key: str,
@@ -977,6 +985,7 @@ def compute_adsorption(
     irun: int = 0,
 ) -> HelperAdsorptionResult:
     """Run the adsorption search without touching the reaction network."""
+    config = funcs.resolve_worker_config(config)
     _, logger = _new_helper_logger()
     detail = funcs.helper_adsorption_detailed(
         gas=gas,
