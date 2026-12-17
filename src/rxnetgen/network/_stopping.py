@@ -113,8 +113,9 @@ class StoppingRule(Protocol):
 class LegacyXuWilliamsRule:
     """Repaired Xu-Henkelman (confidence >= 1) and Williams (< 1) rule.
 
-    Uses per-cluster ``recorder.hits`` when populated so shared events across
-    different clusters do not distort ``min_found``.
+    Uses per-cluster ``recorder.hits`` (filtered by ``taw_ev`` when enabled)
+    so shared events across different clusters and high-barrier noise do not
+    distort ``min_found``.
     """
 
     name: str = "legacy"
@@ -124,11 +125,13 @@ class LegacyXuWilliamsRule:
         confidence: float = 10.0,
         *,
         max_attempts: int | None = None,
+        taw_ev: float | None = None,
     ) -> None:
         if confidence <= 0:
             raise ValueError("confidence must be positive.")
         self.confidence = float(confidence)
         self.max_attempts = max_attempts
+        self.taw_ev = taw_ev
 
     def should_stop(
         self,
@@ -143,7 +146,7 @@ class LegacyXuWilliamsRule:
             return True
         if self.confidence < 1.0:
             if recorder.hits:
-                eff_min = recorder.min_hit_count()
+                eff_min = recorder.min_hit_count(taw_ev=self.taw_ev)
             elif min_found is not None:
                 eff_min = int(min_found)
             else:
@@ -151,17 +154,22 @@ class LegacyXuWilliamsRule:
             return recorder.exploration_can_be_finished(
                 confidence=self.confidence,
                 min_found=eff_min,
+                taw_ev=self.taw_ev,
             )
         return recorder.exploration_can_be_finished(
             confidence=self.confidence,
             min_found=min_found,
+            taw_ev=self.taw_ev,
         )
 
     def coverage(
         self,
         recorder: OldNewRecorder4Confidence,
     ) -> CoverageStats:
-        return compute_coverage_stats(recorder.hits, n_fail=recorder.fail)
+        return compute_coverage_stats(
+            recorder.active_hits(self.taw_ev),
+            n_fail=recorder.fail,
+        )
 
 
 class BatchPlateauRule:
@@ -176,6 +184,7 @@ class BatchPlateauRule:
         plateau_batches: int = 2,
         min_batches: int = 2,
         max_attempts: int = 1000,
+        taw_ev: float | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
@@ -185,6 +194,7 @@ class BatchPlateauRule:
         self.plateau_batches = int(plateau_batches)
         self.min_batches = max(int(min_batches), int(plateau_batches))
         self.max_attempts = int(max_attempts)
+        self.taw_ev = taw_ev
 
     def should_stop(
         self,
@@ -202,7 +212,10 @@ class BatchPlateauRule:
         self,
         recorder: OldNewRecorder4Confidence,
     ) -> CoverageStats:
-        return compute_coverage_stats(recorder.hits, n_fail=recorder.fail)
+        return compute_coverage_stats(
+            recorder.active_hits(self.taw_ev),
+            n_fail=recorder.fail,
+        )
 
 
 class FixedBudgetRule:
@@ -210,10 +223,16 @@ class FixedBudgetRule:
 
     name: str = "fixed_budget"
 
-    def __init__(self, *, max_attempts: int = 1000) -> None:
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 1000,
+        taw_ev: float | None = None,
+    ) -> None:
         if max_attempts <= 0:
             raise ValueError("max_attempts must be positive.")
         self.max_attempts = int(max_attempts)
+        self.taw_ev = taw_ev
 
     def should_stop(
         self,
@@ -230,17 +249,26 @@ class FixedBudgetRule:
         self,
         recorder: OldNewRecorder4Confidence,
     ) -> CoverageStats:
-        return compute_coverage_stats(recorder.hits, n_fail=recorder.fail)
+        return compute_coverage_stats(
+            recorder.active_hits(self.taw_ev),
+            n_fail=recorder.fail,
+        )
 
 
 def build_stopping_rule(
     config: ExplConfig,
     *,
     confidence_override: float | None = None,
+    temperature: float | None = None,
 ) -> StoppingRule:
     """Build the configured :class:`StoppingRule` from ``ExplConfig``."""
+    from rxnetgen.config import effective_taw_ev
+
     rule_name = str(getattr(config, "stopping_rule", "legacy")).lower()
     max_attempts = int(getattr(config, "maxtry", 1000))
+    taw_ev: float | None = None
+    if temperature is not None:
+        taw_ev, _ = effective_taw_ev(config, float(temperature))
     if rule_name == "legacy":
         conf = (
             float(confidence_override)
@@ -250,15 +278,17 @@ def build_stopping_rule(
         return LegacyXuWilliamsRule(
             confidence=conf,
             max_attempts=max_attempts,
+            taw_ev=taw_ev,
         )
     if rule_name == "batch_plateau":
         return BatchPlateauRule(
             batch_size=int(getattr(config, "batch_size", 16)),
             plateau_batches=int(getattr(config, "plateau_batches", 2)),
             max_attempts=max_attempts,
+            taw_ev=taw_ev,
         )
     if rule_name == "fixed_budget":
-        return FixedBudgetRule(max_attempts=max_attempts)
+        return FixedBudgetRule(max_attempts=max_attempts, taw_ev=taw_ev)
     raise ValueError(
         f"Unknown stopping_rule {rule_name!r}. "
         "Choose from 'legacy', 'batch_plateau', or 'fixed_budget'."

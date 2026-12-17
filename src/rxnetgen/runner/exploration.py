@@ -7,7 +7,12 @@ import numpy as np
 from ase import Atoms
 from graphatoms.system import Cluster, Gas, System
 
-from rxnetgen.config import Config
+from rxnetgen.config import (
+    Config,
+    effective_taw_ev,
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+)
 from rxnetgen.network._attempt import AttemptOutcome, KnownEventFingerprint
 from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.network._stopping import build_stopping_rule
@@ -120,7 +125,17 @@ class ExplorationBase(_Base):
         """
         outcomes: dict[str, tuple[bool, float]] = {}
         window = self._window_size()
-        stopping_rule = build_stopping_rule(self.config.exploration)
+        taw_ev, taw_buf_ev = effective_taw_ev(
+            self.config.exploration,
+            float(self.config.event.temperature),
+        )
+        need_opt_vib = event_requires_vibration(
+            self.config.event
+        ) or event_uses_lazy_vibration(self.config.event)
+        stopping_rule = build_stopping_rule(
+            self.config.exploration,
+            temperature=float(self.config.event.temperature),
+        )
         max_inflight_cluster = max(
             1, min(window, int(self.config.exploration.batch_size))
         )
@@ -332,6 +347,7 @@ class ExplorationBase(_Base):
                         pre_ts_vib_disabled=(
                             rec.pre_ts_vib_disabled if rec else False
                         ),
+                        min_ea_ev=(rec.min_ea if rec else None),
                     )
 
         # Register already-optimized clusters immediately
@@ -380,7 +396,7 @@ class ExplorationBase(_Base):
                     graph_label=item.cluster_key,
                     allow_hash_change=item.allow_hash_change,
                     allow_not_connected=False,
-                    run_vibration=True,
+                    run_vibration=need_opt_vib,
                     deep_copy=True,
                 )
             if isinstance(item, BulkWorkItem):
@@ -452,7 +468,23 @@ class ExplorationBase(_Base):
                     continue
                 ev_hash = ""
                 outcome: AttemptOutcome
-                if item.is_early_old and item.matched_event_hash is not None:
+                if item.is_high_barrier:
+                    outcome = "high_barrier"
+                    audit = build_audit_record_for_dimer(item, outcome=outcome)
+                    label = self.network.found(
+                        None,
+                        for_gas=None,
+                        for_cluster=ck,
+                        for_system=item.for_system,
+                        kind="dimer",
+                        persist=False,
+                        is_high_barrier=True,
+                        ea_ev=item.ea_ev,
+                        taw_ev=taw_ev,
+                        buffer_ev=taw_buf_ev,
+                        audit=audit,
+                    )
+                elif item.is_early_old and item.matched_event_hash is not None:
                     ev_hash = item.matched_event_hash
                     outcome = "old_early"
                     audit = build_audit_record_for_dimer(
@@ -467,6 +499,8 @@ class ExplorationBase(_Base):
                         persist=False,
                         matched_event_hash=ev_hash,
                         is_early=True,
+                        taw_ev=taw_ev,
+                        buffer_ev=taw_buf_ev,
                         audit=audit,
                     )
                 elif (
@@ -491,6 +525,8 @@ class ExplorationBase(_Base):
                         matched_event_hash=ev_hash,
                         is_pre_vib=True,
                         is_pre_ts_vib=item.is_pre_ts_vib_old,
+                        taw_ev=taw_ev,
+                        buffer_ev=taw_buf_ev,
                         audit=audit,
                     )
                 elif item.result is not None:
@@ -514,6 +550,9 @@ class ExplorationBase(_Base):
                         kind="dimer",
                         persist=False,
                         already_simplified=item.already_simplified,
+                        ea_ev=item.ea_ev,
+                        taw_ev=taw_ev,
+                        buffer_ev=taw_buf_ev,
                         ts_disp_flat=item.ts_disp_flat,
                         ts_mode_flat=item.ts_mode_flat,
                         audit=audit,
@@ -589,6 +628,7 @@ class ExplorationBase(_Base):
                     self.network.record_cluster_batch_summary(
                         ck, new_in_batch, persist=False
                     )
+                    state.min_ea_ev = self.network.get_cluster_min_ea(ck)
                     sp_snap = self.network.scheduler.get_known_sps(ck)
                     if sp_snap is not None:
                         known_sps[ck] = sp_snap
@@ -618,7 +658,7 @@ class ExplorationBase(_Base):
                 ):
                     buffered_late = state.mark_stopped(item.dir_id)
                     late_items.extend(buffered_late)
-                    cov = self.network.coverage_stats(ck)
+                    cov = self.network.coverage_stats(ck, taw_ev=taw_ev)
                     self.logger.info(
                         self._reformat_message(
                             f"Finish exploration for {ck} "
@@ -835,7 +875,7 @@ class ExplorationBase(_Base):
         # Log final coverage summary for any cluster that exhausted maxtry
         for ck, state in scheduler.dimer_states.items():
             if not state.stopped:
-                cov = self.network.coverage_stats(ck)
+                cov = self.network.coverage_stats(ck, taw_ev=taw_ev)
                 self.logger.info(
                     self._reformat_message(
                         f"Cluster {ck} reached budget (maxtry={state.maxtry}): "

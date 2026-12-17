@@ -12,6 +12,12 @@ from ._stopping import (
     build_stopping_rule,
     compute_coverage_stats,
 )
+from ._superbasin import (
+    ChannelRate,
+    MCAMCJump,
+    SuperbasinDecision,
+    SuperbasinManager,
+)
 
 __all__ = [
     "MetaData",
@@ -19,10 +25,14 @@ __all__ = [
     "Scheduler",
     "ReactionNetwork",
     "BatchPlateauRule",
+    "ChannelRate",
     "CoverageStats",
     "FixedBudgetRule",
     "LegacyXuWilliamsRule",
+    "MCAMCJump",
     "StoppingRule",
+    "SuperbasinDecision",
+    "SuperbasinManager",
     "build_stopping_rule",
     "compute_coverage_stats",
     "main",

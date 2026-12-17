@@ -12,7 +12,11 @@ from typing import Any, Literal, Protocol
 import numpy as np
 from ase import Atoms
 
-from rxnetgen.config import Config, effective_simplified_threshold
+from rxnetgen.config import (
+    Config,
+    effective_simplified_threshold,
+    event_requires_vibration,
+)
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.runner.common import _helper as funcs
@@ -229,6 +233,8 @@ class HelperDimerResult(HelperResult):
     is_pre_vib_old: bool = False
     is_pre_ts_vib_old: bool = False
     is_early_old: bool = False
+    is_high_barrier: bool = False
+    ea_ev: float | None = None
     early_angle_deg: float | None = None
     audit_candidate_hash: str | None = None
     pre_ts_vib_audit_candidate_hash: str | None = None
@@ -314,9 +320,11 @@ def helper_dimer(
     # -----------------------------------------------------------
     # check if the cluster is at a minimum & prepare something
     # -----------------------------------------------------------
+    need_vib = event_requires_vibration(config.event)
     if not cluster.check_minima(
         fmax=float(config.event.max_force),
         fqmin=float(config.event.min_frequency),
+        only_force=not need_vib,
     ):
         msg = f"Cluster {cluster_key} is not at a minimum."
         # logger.error(network.reformat_message(msg))
@@ -699,9 +707,11 @@ def compute_dimer(
         else False
     )
 
+    need_vib = event_requires_vibration(config.event)
     if not cluster.check_minima(
         fmax=float(config.event.max_force),
         fqmin=float(config.event.min_frequency),
+        only_force=not need_vib,
     ):
         msg = f"Cluster {cluster_key} is not at a minimum."
         return HelperDimerResult(
@@ -811,6 +821,36 @@ def compute_dimer(
             ts_disp_flat=detail.ts_disp_flat,
             ts_mode_flat=detail.ts_mode_flat,
         )
+    if detail.is_high_barrier:
+        msg = (
+            f"Dimer search for {cluster_key} pruned as thermally inaccessible "
+            f"(Ea_pes={detail.ea_ev:.3f} eV) in {detail.cost_time:.2f} s."
+            if detail.ea_ev is not None
+            else f"Dimer search for {cluster_key} pruned as high-barrier "
+            f"in {detail.cost_time:.2f} s."
+        )
+        logger.info(msg)
+        return HelperDimerResult(
+            result=None,
+            message=msg,
+            displacement_trajectory=arr,
+            for_cluster=cluster_key,
+            for_system=for_system,
+            cost_time=detail.cost_time,
+            is_high_barrier=True,
+            ea_ev=detail.ea_ev,
+            early_angle_deg=detail.early_angle_deg,
+            audit_candidate_hash=detail.audit_candidate_hash,
+            pre_ts_vib_audit_candidate_hash=(
+                detail.pre_ts_vib_audit_candidate_hash
+            ),
+            dir_id=dir_id,
+            batch_id=batch_id,
+            seed=seed,
+            strategy=strategy,
+            audit_no_ip_sps=audit_no_ip_sps,
+            n_force_calls=detail.n_force_calls,
+        )
     if isinstance(detail.event_or_msg, str) or detail.event_or_msg is None:
         msg = f"Dimer search for {cluster_key} failed by "
         msg += (
@@ -847,6 +887,7 @@ def compute_dimer(
         for_cluster=cluster_key,
         for_system=for_system,
         cost_time=detail.cost_time,
+        ea_ev=detail.ea_ev,
         early_angle_deg=detail.early_angle_deg,
         audit_candidate_hash=detail.audit_candidate_hash,
         pre_ts_vib_audit_candidate_hash=detail.pre_ts_vib_audit_candidate_hash,
@@ -883,9 +924,11 @@ def compute_neb(
     assert isinstance(cluster, Cluster | System), (
         "The `cluster` must be a Cluster or System."
     )
+    need_vib = event_requires_vibration(config.event)
     if not cluster.check_minima(
         fmax=float(config.event.max_force),
         fqmin=float(config.event.min_frequency),
+        only_force=not need_vib,
     ):
         msg = f"Cluster {cluster_key} is not at a minimum."
         return HelperNebResult(

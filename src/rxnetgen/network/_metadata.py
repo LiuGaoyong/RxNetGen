@@ -10,6 +10,7 @@ from pydantic import BaseModel, NonNegativeFloat, PrivateAttr, model_validator
 
 from graphatoms.base import OurBaseModel
 from rxnetgen.config import Config, EventConfig
+from rxnetgen.network._superbasin import ChannelRate
 from rxnetgen.reaction import EventBase, EventInfo
 from graphatoms.system.bonds import matchmode2nmatch
 from graphatoms.utils.bytestool import atomic_write
@@ -284,6 +285,7 @@ class MetaData(BaseModel):
         *args,
         env_pressure: dict[str, float] | None = None,
         nmatched_override: Mapping[tuple[str, bool], int] | None = None,
+        rate_overrides: Mapping[tuple[str, bool], float] | None = None,
         **kwargs,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
         """Solve the BKL equation to select the reaction.
@@ -295,6 +297,9 @@ class MetaData(BaseModel):
             nmatched_override: Optional per-``(rxn_key, is_forward)`` site
                 multiplicity overrides (used by full-graph isomorphism reuse
                 to count distinct reactive sites rather than automorphisms).
+            rate_overrides: Optional per-``(rxn_key, is_forward)`` effective
+                rate overrides (1/s, already including pressure if applicable),
+                used by local recycling and superbasin scaling.
 
         Returns:
             1. The dataframe of the matching results.
@@ -317,7 +322,12 @@ class MetaData(BaseModel):
                 nmatched = int(nmatched_override[(rxn_key, is_forward)])
             else:
                 nmatched = matchmode2nmatch(single_match_res)
-            if is_forward:
+            if (
+                rate_overrides is not None
+                and (rxn_key, is_forward) in rate_overrides
+            ):
+                rate = max(0.0, float(rate_overrides[(rxn_key, is_forward)]))
+            elif is_forward:
                 rate = self.table.rate_forword[i]
                 key_g = self.table.key_g[i]
                 if key_g is not None:
@@ -349,6 +359,41 @@ class MetaData(BaseModel):
         rxn_key = str(df["rxn_key"].iloc[index])
         is_forward = bool(df["is_forward"].iloc[index])
         return df, rxn_key, is_forward, dt, k_tot
+
+    def build_channels(
+        self,
+        matching_dct: Mapping[tuple[str, bool], np.ndarray],
+        *,
+        nmatched_override: Mapping[tuple[str, bool], int] | None = None,
+    ) -> list[ChannelRate]:
+        """Build :class:`ChannelRate` entries matching :meth:`bkl_solver`."""
+        channels: list[ChannelRate] = []
+        for (rxn_key, is_forward), single_match_res in matching_dct.items():
+            i = self.table.index_of(rxn_key)
+            if (
+                nmatched_override is not None
+                and (rxn_key, is_forward) in nmatched_override
+            ):
+                nmatched = int(nmatched_override[(rxn_key, is_forward)])
+            else:
+                nmatched = matchmode2nmatch(single_match_res)
+            key_g = self.table.key_g[i]
+            base_rate = float(
+                self.table.rate_forword[i]
+                if is_forward
+                else self.table.rate_reversed[i]
+            )
+            channels.append(
+                ChannelRate(
+                    rxn_key=rxn_key,
+                    is_forward=bool(is_forward),
+                    nmatched=int(nmatched),
+                    base_rate=base_rate,
+                    has_gas=key_g is not None,
+                    gas_key=key_g,
+                )
+            )
+        return channels
 
     def rxn_count_add_one(self, value: EventBase | str) -> None:
         """Add the count of the reaction with the hash value.
@@ -427,6 +472,12 @@ class MetaData(BaseModel):
                 for_system=for_system,
                 for_cluster=for_cluster,
                 temperature=temperature,
+                prefactor_mode=str(
+                    getattr(self.basic, "prefactor_mode", "harmonic_tst")
+                ),
+                default_prefactor=float(
+                    getattr(self.basic, "default_prefactor", 1e13)
+                ),
             )
             self.table.count.append(1)
             for k, v in info.to_dict().items():

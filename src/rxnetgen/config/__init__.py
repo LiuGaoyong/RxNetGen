@@ -34,6 +34,8 @@ class GeometryConfig:
     reconstruction_check: bool = True
     delta_halving: bool = True
     max_branches: int = 200_000
+    steric_clash_check: bool = False
+    steric_clash_scale: float = 0.6
 
 
 @dataclass
@@ -72,6 +74,10 @@ class ExplConfig:
     ip_sps_min_neg_steps: int = 2
     ip_sps_audit_stride: int = 16
     ip_sps_auto_halve: bool = False
+    # Thermally accessible window (eOn-style, in units of kB*T; < 0 disables)
+    taw_kbt: float = -1.0
+    taw_buffer_kbt: float = 0.0
+    taw_zpe_margin_ev: float = 0.25
     persist_interval_seconds: float = 30.0
     persist_every_n_new: int = 10
     discard_late_results: bool = True
@@ -83,6 +89,9 @@ class EventConfig:
     db_format: str = "folder"
     reuse_mode: str = "subgraph"  # subgraph, graph
     check_frequency: bool = True  # whether to check the frequency
+    # harmonic_tst, fixed, lazy_harmonic, vineyard
+    prefactor_mode: str = "harmonic_tst"
+    default_prefactor: float = 1e13  # 1/s when prefactor_mode == "fixed"
     max_force: float = 0.05  # eV / Angstrom
     min_frequency: float = 10.0  # cm^-1
     min_frequency_for_ts: float = 20.0  # cm^-1
@@ -92,6 +101,65 @@ class EventConfig:
     # Cluster-consistent local vibration DOF pruning (default "all" = disabled)
     vib_mode: str = "all"  # all, dimer_mask, radius
     vib_radius: float = -1.0  # Angstrom around idx_core when vib_mode="radius"
+
+
+@dataclass
+class SaddleConfig:
+    """Saddle-point search backend and algorithm parameters."""
+
+    method: str = "ase_dimer"  # ase_dimer, lanczos, gpr_dimer
+    lanczos_max_iter: int = 15
+    lanczos_tol: float = 1e-2
+    lanczos_fd_step: float = 1e-2  # Angstrom
+    lanczos_translator: str = "lbfgs"  # lbfgs, fire
+    lanczos_max_step: float = 0.2  # Angstrom per translation step
+    gpr_inner_steps: int = 60
+    gpr_trust_radius: float = 0.25  # Angstrom max displacement per GP cycle
+    gpr_sigma_tol: float = 0.05  # eV/Angstrom predicted force std guardrail
+    gpr_max_train: int = 60  # max exact points before exact Lanczos fallback
+    gpr_max_dof: int = 45  # fallback to Lanczos if 3*n_free > gpr_max_dof
+    gpr_length_scale: float = 1.0  # Angstrom
+    gpr_noise: float = 1e-5
+    # Negative-curvature threshold (eV / Angstrom^2) when check_frequency=False
+    min_ts_curvature: float = 0.01
+
+
+@dataclass
+class RecyclingConfig:
+    """On-demand local saddle recycling and post-apply guardrails."""
+
+    mode: str = "off"  # off, rmsd_triggered, top_k, all
+    rmsd_threshold: float = 0.15  # Angstrom trigger for rmsd_triggered
+    top_k: int = 5  # dominant rate channels for top_k mode
+    active_radius: float = 6.0  # Angstrom free region around reaction atoms
+    # <= 0 or inf -> Method A (full system + FixAtoms outside active_radius)
+    # > 0 finite  -> Method B (cut local super-cluster of this radius)
+    cluster_cutoff_radius: float = -1.0
+    max_steps: int = 50  # short saddle re-convergence budget
+    recompute_vib: bool = False  # False uses thermodynamic-cycle correction
+    verify_connectivity: bool = False  # +/- downhill connectivity check
+    verify_product_graph: bool = False  # post-apply product topology check
+    max_apply_retries: int = 3  # resample retries on clash or basin jump
+
+
+@dataclass
+class SuperbasinConfig:
+    """Coarse-graining / fast-slow acceleration for OTF-KMC."""
+
+    scheme: str = "none"  # none, askmc, reaction_scaling, mcamc
+    askmc_nf: int = 10  # crossing threshold before barrier raising
+    askmc_alpha: float = 0.5  # rate damping factor per raise (0 < alpha < 1)
+    askmc_gamma: float = 10.0  # min k_fast / k_slow_max separation ratio
+    askmc_barrier_cap_ev: float = 0.0  # <= 0 disables hard barrier cap
+    askmc_reset_on_escape: bool = True
+    qe_flux_tol: float = 0.1  # |n_fwd - n_rev| / (n_fwd + n_rev)
+    # MCAMC grouping: transition_counting, energy_level, rate
+    mcamc_grouping: str = "transition_counting"
+    mcamc_transition_threshold: int = 5
+    mcamc_rate_threshold: float = 1e6  # 1/s for grouping="rate"
+    mcamc_energy_window_ev: float = 0.3  # eV for grouping="energy_level"
+    mcamc_max_basin_size: int = 128
+    mcamc_cond_limit: float = 1e12  # fallback to BKL if ill-conditioned
 
 
 @dataclass
@@ -141,15 +209,104 @@ class Config:
     geometry: GeometryConfig = field(default_factory=GeometryConfig)
     exploration: ExplConfig = field(default_factory=ExplConfig)
     event: EventConfig = field(default_factory=EventConfig)
+    saddle: SaddleConfig = field(default_factory=SaddleConfig)
+    recycling: RecyclingConfig = field(default_factory=RecyclingConfig)
+    superbasin: SuperbasinConfig = field(default_factory=SuperbasinConfig)
     optimizer: OptConfig = field(default_factory=OptConfig)
 
 
+def validate_config_options(config: Config) -> None:
+    """Validate saddle, prefactor, recycling, TAW, and superbasin options."""
+    ev_cfg = getattr(config, "event", None)
+    if ev_cfg is not None:
+        pmode = str(getattr(ev_cfg, "prefactor_mode", "harmonic_tst")).lower()
+        if pmode not in ("harmonic_tst", "fixed", "lazy_harmonic", "vineyard"):
+            raise ValueError(
+                f"Invalid event.prefactor_mode={pmode!r}. "
+                "Choose 'harmonic_tst', 'fixed', 'lazy_harmonic', or "
+                "'vineyard'."
+            )
+        if pmode == "vineyard" and not bool(
+            getattr(ev_cfg, "check_frequency", True)
+        ):
+            raise ValueError(
+                "event.prefactor_mode='vineyard' requires "
+                "event.check_frequency=True."
+            )
+        if float(getattr(ev_cfg, "default_prefactor", 1e13)) <= 0.0:
+            raise ValueError("event.default_prefactor must be positive.")
+
+    geom_cfg = getattr(config, "geometry", None)
+    if geom_cfg is not None:
+        if float(getattr(geom_cfg, "steric_clash_scale", 0.6)) <= 0.0:
+            raise ValueError("geometry.steric_clash_scale must be positive.")
+
+    geom_cfg = getattr(config, "geometry", None)
+    if geom_cfg is not None:
+        if float(getattr(geom_cfg, "steric_clash_scale", 0.6)) <= 0.0:
+            raise ValueError("geometry.steric_clash_scale must be positive.")
+
+    expl_cfg = getattr(config, "exploration", None)
+    if expl_cfg is not None:
+        if float(getattr(expl_cfg, "taw_buffer_kbt", 0.0)) < 0.0:
+            raise ValueError("exploration.taw_buffer_kbt must be >= 0.")
+
+    saddle_cfg = getattr(config, "saddle", None)
+    if saddle_cfg is not None:
+        smethod = str(getattr(saddle_cfg, "method", "ase_dimer")).lower()
+        if smethod not in ("ase_dimer", "lanczos", "gpr_dimer"):
+            raise ValueError(
+                f"Invalid saddle.method={smethod!r}. "
+                "Choose 'ase_dimer', 'lanczos', or 'gpr_dimer'."
+            )
+        trans = str(getattr(saddle_cfg, "lanczos_translator", "lbfgs")).lower()
+        if trans not in ("lbfgs", "fire"):
+            raise ValueError(
+                f"Invalid saddle.lanczos_translator={trans!r}. "
+                "Choose 'lbfgs' or 'fire'."
+            )
+
+    rec_cfg = getattr(config, "recycling", None)
+    if rec_cfg is not None:
+        rmode = str(getattr(rec_cfg, "mode", "off")).lower()
+        if rmode not in ("off", "rmsd_triggered", "top_k", "all"):
+            raise ValueError(
+                f"Invalid recycling.mode={rmode!r}. "
+                "Choose 'off', 'rmsd_triggered', 'top_k', or 'all'."
+            )
+        if float(getattr(rec_cfg, "active_radius", 6.0)) <= 0.0:
+            raise ValueError("recycling.active_radius must be positive.")
+
+    sb_cfg = getattr(config, "superbasin", None)
+    if sb_cfg is not None:
+        scheme = str(getattr(sb_cfg, "scheme", "none")).lower()
+        if scheme not in ("none", "askmc", "reaction_scaling", "mcamc"):
+            raise ValueError(
+                f"Invalid superbasin.scheme={scheme!r}. "
+                "Choose 'none', 'askmc', 'reaction_scaling', or 'mcamc'."
+            )
+        alpha = float(getattr(sb_cfg, "askmc_alpha", 0.5))
+        if not (0.0 < alpha < 1.0):
+            raise ValueError("superbasin.askmc_alpha must be in (0, 1).")
+        if float(getattr(sb_cfg, "askmc_gamma", 10.0)) < 1.0:
+            raise ValueError("superbasin.askmc_gamma must be >= 1.0.")
+        grp = str(
+            getattr(sb_cfg, "mcamc_grouping", "transition_counting")
+        ).lower()
+        if grp not in ("transition_counting", "energy_level", "rate"):
+            raise ValueError(
+                f"Invalid superbasin.mcamc_grouping={grp!r}. "
+                "Choose 'transition_counting', 'energy_level', or 'rate'."
+            )
+
+
 def validate_search_reuse_modes(config: Config) -> tuple[str, str]:
-    """Validate and normalize ``search_mode`` and ``reuse_mode``.
+    """Validate and normalize ``search_mode``, ``reuse_mode`` and options.
 
     Returns:
         ``(search_mode, reuse_mode)`` in lowercase.
     """
+    validate_config_options(config)
     search_mode = str(
         getattr(config.exploration, "search_mode", "cluster")
     ).lower()
@@ -187,6 +344,37 @@ def effective_simplified_threshold(event_cfg: EventConfig) -> float:
     if str(getattr(event_cfg, "reuse_mode", "subgraph")).lower() == "graph":
         return 0.0
     return float(event_cfg.simplified_threshold)
+
+
+def event_requires_vibration(event_cfg: EventConfig) -> bool:
+    """Return True if R/TS/P vibrations are computed eagerly during search."""
+    if not bool(getattr(event_cfg, "check_frequency", True)):
+        return False
+    pmode = str(getattr(event_cfg, "prefactor_mode", "harmonic_tst")).lower()
+    return pmode in ("harmonic_tst", "vineyard")
+
+
+def event_uses_lazy_vibration(event_cfg: EventConfig) -> bool:
+    """Return True if vibrations are deferred until an event is kept."""
+    if not bool(getattr(event_cfg, "check_frequency", True)):
+        return False
+    pmode = str(getattr(event_cfg, "prefactor_mode", "harmonic_tst")).lower()
+    return pmode == "lazy_harmonic"
+
+
+def effective_taw_ev(
+    expl_cfg: ExplConfig,
+    temperature: float,
+) -> tuple[float | None, float]:
+    """Return ``(taw_ev, buffer_ev)`` in eV, or ``(None, 0.0)`` if disabled."""
+    taw_kbt = float(getattr(expl_cfg, "taw_kbt", -1.0))
+    if taw_kbt <= 0.0:
+        return None, 0.0
+    from ase.units import kB
+
+    kbt_ev = float(kB) * float(temperature)
+    buf_kbt = max(0.0, float(getattr(expl_cfg, "taw_buffer_kbt", 0.0)))
+    return taw_kbt * kbt_ev, buf_kbt * kbt_ev
 
 
 cs = ConfigStore.instance()

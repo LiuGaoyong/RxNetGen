@@ -36,7 +36,11 @@ from rxnetgen.runner.common._helper_tasks import (
     compute_neb,
     compute_optimization,
 )
-from rxnetgen.reaction import EventInfo
+from rxnetgen.reaction import EventBase, EventInfo
+from rxnetgen.runner.common._recycling import (
+    RecycleResult,
+    compute_recycle_event,
+)
 from graphatoms.system import Cluster, Gas, SysGraph, System
 
 from ._actor import RayNetworkActorHandle
@@ -64,6 +68,7 @@ __all__ = [
     "pure_task_adsorption",
     "pure_task_match_chunk",
     "pure_task_apply_chunk",
+    "pure_task_recycle_event",
 ]
 
 
@@ -621,4 +626,25 @@ def pure_task_apply_chunk(
         tolerance_store,
         raise_when_fail=raise_when_fail,
         parse_new_system=parse_new_system,
+    )
+
+
+@ray.remote
+def pure_task_recycle_event(
+    config: Config,
+    system: System,
+    event: EventBase,
+    match_row: np.ndarray,
+    stored_info: EventInfo,
+    *,
+    is_forward: bool = True,
+) -> RecycleResult:
+    """Run local saddle recycling for one event with zero actor RPCs."""
+    return compute_recycle_event(
+        config,
+        system,
+        event,
+        match_row,
+        stored_info,
+        is_forward=is_forward,
     )

@@ -20,12 +20,16 @@ from graphatoms.system import Cluster, Gas, SysGraph, System
 from rxnetgen.config import Config
 from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.parallel._base import pin_worker_threads
-from rxnetgen.reaction import ApplyPayload, EventBase
+from rxnetgen.reaction import ApplyPayload, EventBase, EventInfo
 from rxnetgen.runner.common._helper import (
     compute_apply_chunk,
     compute_match,
     compute_match_unique_chunk,
     get_calculator,
+)
+from rxnetgen.runner.common._recycling import (
+    RecycleResult,
+    compute_recycle_event,
 )
 from rxnetgen.runner.common._helper_tasks import (
     HelperAdsorptionResult,
@@ -101,6 +105,11 @@ _METHOD_CACHE_SPEC: dict[
             2: ("event_store", True),
             3: ("tolerance_store", True),
         },
+        {},
+        0,
+    ),
+    "run_recycle_event": (
+        {0: ("system", False)},
         {},
         0,
     ),
@@ -427,6 +436,26 @@ class _RayComputeWorker:
             tolerance_store,
             raise_when_fail=raise_when_fail,
             parse_new_system=parse_new_system,
+        )
+
+    def run_recycle_event(
+        self,
+        system: System | Any,
+        event: EventBase,
+        match_row: np.ndarray,
+        stored_info: EventInfo,
+        *,
+        is_forward: bool = True,
+        _cache_put: dict[str, tuple[str, bool]] | None = None,
+    ) -> RecycleResult:
+        system = self._resolve_arg("system", system, _cache_put)
+        return compute_recycle_event(
+            self._config,
+            system,
+            event,
+            match_row,
+            stored_info,
+            is_forward=is_forward,
         )
 
 
@@ -835,6 +864,7 @@ class StatelessRayDispatcher(ComputePoolProtocol):
             pure_task_match_unique_chunk,
             pure_task_neb,
             pure_task_optimization,
+            pure_task_recycle_event,
         )
 
         self._config = config
@@ -856,6 +886,7 @@ class StatelessRayDispatcher(ComputePoolProtocol):
             "run_match_chunk": pure_task_match_chunk,
             "run_match_unique_chunk": pure_task_match_unique_chunk,
             "run_apply_chunk": pure_task_apply_chunk,
+            "run_recycle_event": pure_task_recycle_event,
         }
         self._inflight: dict[Any, Any] = {}
 

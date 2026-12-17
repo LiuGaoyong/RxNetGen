@@ -17,7 +17,13 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.io.extxyz import write_xyz as write_extxyz
 
-from rxnetgen.config import Config, effective_simplified_threshold
+from rxnetgen.config import (
+    Config,
+    effective_simplified_threshold,
+    effective_taw_ev,
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+)
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._attempt import (
     AttemptSpec,
@@ -45,6 +51,7 @@ from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.system.atoms import Structure
 from rxnetgen.utils import asetools
 from rxnetgen.utils.adsorption import Helper
+from rxnetgen.utils.saddle_search import call_saddle_search
 from graphatoms.utils.bytestool import atomic_write
 from graphatoms.utils.parser import hydra_parse
 
@@ -466,6 +473,8 @@ class DimerComputeDetail:
     is_pre_vib_old: bool = False
     is_pre_ts_vib_old: bool = False
     is_early_old: bool = False
+    is_high_barrier: bool = False
+    ea_ev: float | None = None
     early_angle_deg: float | None = None
     audit_candidate_hash: str | None = None
     pre_ts_vib_audit_candidate_hash: str | None = None
@@ -713,15 +722,16 @@ def helper_dimer_detailed(
         )
 
     # -----------------------------------------
-    #       call dimer for TS search
+    #       call saddle search for TS
     # -----------------------------------------
     try:
-        dimer_res = asetools.call_dimer_extended(
+        dimer_res = call_saddle_search(
             atoms=graph.to_ase(
                 exclude_bond_attibutes=True,
                 exclude_energetics=True,
             ).copy(),
             calc=calc,
+            saddle_cfg=getattr(config, "saddle", None),
             append_trajectory=False,
             parse_mask_from_atoms=True,
             max_steps=int(config.optimizer.steps * 1.5),
@@ -800,6 +810,53 @@ def helper_dimer_detailed(
             )
 
     # -----------------------------------------
+    #  worker-side TAW electronic-barrier pre-screen (before TS/P vib)
+    # -----------------------------------------
+    ts_e_cached: float | None = None
+    ts_fmax_cached: float | None = None
+    try:
+        ts_e_cached, ts_fmax_cached = _extract_cached_energy_and_fmax(
+            dimer_res.final_atoms, calc
+        )
+    except Exception:
+        ts_e_cached = None
+        ts_fmax_cached = None
+
+    taw_ev, taw_buf_ev = effective_taw_ev(
+        config.exploration,
+        float(config.event.temperature),
+    )
+    if (
+        taw_ev is not None
+        and attempt_spec is not None
+        and attempt_spec.min_ea_ev is not None
+        and graph.energy is not None
+        and ts_e_cached is not None
+    ):
+        ea_pes = float(ts_e_cached) - float(graph.energy)
+        zpe_margin = float(
+            getattr(config.exploration, "taw_zpe_margin_ev", 0.25)
+        )
+        if (
+            ea_pes
+            > float(attempt_spec.min_ea_ev)
+            + float(taw_ev)
+            + float(taw_buf_ev)
+            + zpe_margin
+        ):
+            return DimerComputeDetail(
+                event_or_msg=None,
+                graph_label=graph_label,
+                trajectory=dimer_lst,
+                cost_time=perf_counter() - start,
+                is_high_barrier=True,
+                ea_ev=ea_pes,
+                early_angle_deg=dimer_res.early_angle_deg,
+                audit_candidate_hash=dimer_res.audit_candidate_hash,
+                n_force_calls=n_force_calls,
+            )
+
+    # -----------------------------------------
     #  optional aggressive pre-TS-vib dedup (default OFF)
     # -----------------------------------------
     pre_ts_disp_flat = (ts.positions - graph.positions)[mask].reshape(-1).copy()
@@ -816,14 +873,6 @@ def helper_dimer_detailed(
             .reshape(-1)
             .copy()
         )
-        ts_e_cached: float | None = None
-        if dimer_res.final_atoms.calc is not None:
-            try:
-                ts_e_cached = float(
-                    dimer_res.final_atoms.get_potential_energy()
-                )
-            except Exception:
-                ts_e_cached = None
         cand_sp_hash = _match_known_sp_for_pre_ts_vib(
             pre_ts_disp_flat,
             dimer_mode_flat,
@@ -962,35 +1011,85 @@ def helper_dimer_detailed(
                                 )
 
     # -----------------------------------------
-    #       analyze frequencies & check (conservative: always validate TS)
+    #  analyze TS frequencies (or validate negative curvature when deferred)
     # -----------------------------------------
-    try:
-        with asetools._count_calculator_calls(calc) as vib_calls:
-            ts, vib_modes = __helper_vibration(
-                result_atoms=dimer_res.final_atoms,
-                result_label=graph_label,
-                deep_copy=deep_copy,
-                check_minima=False,
-                check_ts=True,
-                config=config,
-                start=start,
-                result=ts,
-                vib_indices=base_vib_indices,
+    eager_vib = event_requires_vibration(config.event)
+    lazy_vib = event_uses_lazy_vibration(config.event)
+    saddle_cfg = getattr(config, "saddle", None)
+    min_ts_curv = float(getattr(saddle_cfg, "min_ts_curvature", 0.01))
+
+    if eager_vib:
+        try:
+            with asetools._count_calculator_calls(calc) as vib_calls:
+                ts, vib_modes = __helper_vibration(
+                    result_atoms=dimer_res.final_atoms,
+                    result_label=graph_label,
+                    deep_copy=deep_copy,
+                    check_minima=False,
+                    check_ts=True,
+                    config=config,
+                    start=start,
+                    result=ts,
+                    vib_indices=base_vib_indices,
+                )
+            n_force_calls += vib_calls[0]
+        except Exception as e:
+            return _fail(
+                e, dimer_lst, audit_cand=dimer_res.audit_candidate_hash
             )
-        n_force_calls += vib_calls[0]
-    except Exception as e:
-        return _fail(e, dimer_lst, audit_cand=dimer_res.audit_candidate_hash)
+        raw_downhill_mode = vib_modes[0]
+    else:
+        if (
+            dimer_res.eigenmode is None
+            or not np.isfinite(dimer_res.curvature)
+            or float(dimer_res.curvature) >= -abs(min_ts_curv)
+        ):
+            return _fail(
+                HelperException(
+                    msg=(
+                        "TS curvature check failed without vibration "
+                        f"(curv={dimer_res.curvature:.4f}, "
+                        f"threshold=-{abs(min_ts_curv):.4f})"
+                    ),
+                    label=graph_label,
+                ),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
+            )
+        if ts_e_cached is None or ts_fmax_cached is None:
+            ts_e_cached, ts_fmax_cached = _extract_cached_energy_and_fmax(
+                dimer_res.final_atoms, calc
+            )
+        if float(ts_fmax_cached) > float(config.event.max_force):
+            return _fail(
+                HelperException(
+                    msg=(
+                        f"TS fmax={ts_fmax_cached:.4f} exceeds "
+                        f"max_force={config.event.max_force}"
+                    ),
+                    label=graph_label,
+                ),
+                dimer_lst,
+                audit_cand=dimer_res.audit_candidate_hash,
+            )
+        ts = ts.update_energetics(
+            energy=float(ts_e_cached),
+            fmax=float(ts_fmax_cached),
+            frequencies=None,
+            deep=deep_copy,
+        )
+        raw_downhill_mode = np.asarray(dimer_res.eigenmode, dtype=float)
 
     ts_disp_flat = pre_ts_disp_flat
     ts_mode_flat = (
-        np.asarray(vib_modes[0], dtype=float)[mask].reshape(-1).copy()
+        np.asarray(raw_downhill_mode, dtype=float)[mask].reshape(-1).copy()
     )
 
     # -----------------------------------------
     #  descend the minimum mode (normalized & oriented away from R)
     # -----------------------------------------
     mode = _orient_downhill_mode(
-        vib_modes[0],
+        raw_downhill_mode,
         ts_positions=ts.positions,
         r_positions=graph.positions,
         idx_fix=graph.idx_fix,
@@ -1110,7 +1209,7 @@ def helper_dimer_detailed(
                     allow_hash_change=False,
                     raise_when_fail=True,
                     deep_copy=deep_copy,
-                    run_vibration=True,
+                    run_vibration=eager_vib or lazy_vib,
                     **kwargs,
                 )
                 _gas_complete = True
@@ -1248,7 +1347,7 @@ def helper_dimer_detailed(
             )
 
     # -----------------------------------------
-    # call vibration for product
+    # call vibration for product (and deferred TS if lazy_harmonic)
     # -----------------------------------------
     if base_vib_indices is None:
         product_vib_indices = None
@@ -1265,25 +1364,89 @@ def helper_dimer_detailed(
     else:
         product_vib_indices = base_vib_indices
 
+    need_event_vib = eager_vib or lazy_vib
     try:
-        with asetools._count_calculator_calls(calc) as p_vib_calls:
-            product_result, _ = __helper_vibration(
-                result_atoms=product_atoms,
-                result_label=graph_label,
-                result=product_result,
-                deep_copy=deep_copy,
-                check_minima=True,
-                check_ts=False,
-                config=config,
-                start=start,
-                vib_indices=product_vib_indices,
+        if lazy_vib and graph.frequencies is None:
+            with asetools._count_calculator_calls(calc) as r_vib_calls:
+                graph, _ = __helper_vibration(
+                    result_atoms=None,
+                    result_label=graph_label,
+                    deep_copy=deep_copy,
+                    check_minima=True,
+                    check_ts=False,
+                    config=config,
+                    start=start,
+                    result=graph,
+                    vib_indices=base_vib_indices,
+                )
+            n_force_calls += r_vib_calls[0]
+        if lazy_vib and gas is None:
+            with asetools._count_calculator_calls(calc) as ts_vib_calls:
+                ts, _ = __helper_vibration(
+                    result_atoms=dimer_res.final_atoms,
+                    result_label=graph_label,
+                    deep_copy=deep_copy,
+                    check_minima=False,
+                    check_ts=True,
+                    config=config,
+                    start=start,
+                    result=ts,
+                    vib_indices=base_vib_indices,
+                )
+            n_force_calls += ts_vib_calls[0]
+        if need_event_vib:
+            with asetools._count_calculator_calls(calc) as p_vib_calls:
+                product_result, _ = __helper_vibration(
+                    result_atoms=product_atoms,
+                    result_label=graph_label,
+                    result=product_result,
+                    deep_copy=deep_copy,
+                    check_minima=True,
+                    check_ts=False,
+                    config=config,
+                    start=start,
+                    vib_indices=product_vib_indices,
+                )
+            n_force_calls += p_vib_calls[0]
+        else:
+            p_energy, p_fmax = _extract_cached_energy_and_fmax(
+                product_atoms, calc
             )
-        n_force_calls += p_vib_calls[0]
+            product_result = product_result.update_energetics(
+                energy=p_energy,
+                fmax=p_fmax,
+                frequencies=None,
+                deep=deep_copy,
+            )
         rxn: Reaction | Desorption
         if gas is None:
-            rxn = Reaction(R=graph, P=product_result, T=ts)
+            rxn = Reaction(
+                R=graph,
+                P=product_result,
+                T=ts,
+                check_frequency=need_event_vib,
+            )
         else:
-            rxn = Desorption(R=graph, P=product_result, G=gas)
+            rxn = Desorption(
+                R=graph,
+                P=product_result,
+                G=gas,
+                check_frequency=need_event_vib,
+            )
+        pmode = str(getattr(config.event, "prefactor_mode", "harmonic_tst"))
+        outward_ea: float | None = None
+        try:
+            ea_val = float(
+                rxn.get_Ea(
+                    float(config.event.temperature),
+                    prefactor_mode=pmode,
+                )
+            )
+            if np.isfinite(ea_val):
+                outward_ea = ea_val
+        except Exception:
+            outward_ea = None
+
         already_simplified = False
         eff_thresh = effective_simplified_threshold(config.event)
         if simplify_in_worker and eff_thresh > 0:
@@ -1296,6 +1459,7 @@ def helper_dimer_detailed(
             graph_label=graph_label,
             trajectory=dimer_lst,
             cost_time=perf_counter() - start,
+            ea_ev=outward_ea,
             early_angle_deg=dimer_res.early_angle_deg,
             audit_candidate_hash=dimer_res.audit_candidate_hash,
             pre_ts_vib_audit_candidate_hash=pre_ts_vib_audit_cand,
@@ -1515,42 +1679,60 @@ def helper_neb(
     # -----------------------------------------
     #       analyze frequencies & check
     # -----------------------------------------
+    neb_need_vib = event_requires_vibration(
+        config.event
+    ) or event_uses_lazy_vibration(config.event)
     neb_vib_indices = compute_vib_indices(
         graph,
         vib_mode=str(getattr(config.event, "vib_mode", "all")),
         vib_radius=float(getattr(config.event, "vib_radius", -1.0)),
     )
-    try:
-        ts, _ = __helper_vibration(
-            result_atoms=band[idx_ts],
-            result_label=graph_label,
-            deep_copy=deep_copy,
-            check_minima=False,
-            check_ts=True,
-            config=config,
-            start=start,
-            result=ts,
-            vib_indices=neb_vib_indices,
+    if neb_need_vib:
+        try:
+            ts, _ = __helper_vibration(
+                result_atoms=band[idx_ts],
+                result_label=graph_label,
+                deep_copy=deep_copy,
+                check_minima=False,
+                check_ts=True,
+                config=config,
+                start=start,
+                result=ts,
+                vib_indices=neb_vib_indices,
+            )
+        except Exception as e:
+            return fail(e)
+        try:
+            product, _ = __helper_vibration(
+                result_atoms=band[-1],
+                result_label=graph_label,
+                result=product,
+                deep_copy=deep_copy,
+                check_minima=True,
+                check_ts=False,
+                config=config,
+                start=start,
+                vib_indices=neb_vib_indices,
+            )
+        except Exception as e:
+            return fail(e)
+    else:
+        ts_e, ts_f = _extract_cached_energy_and_fmax(band[idx_ts], calc)
+        ts = ts.update_energetics(
+            energy=ts_e, fmax=ts_f, frequencies=None, deep=deep_copy
         )
-    except Exception as e:
-        return fail(e)
-    try:
-        product, _ = __helper_vibration(
-            result_atoms=band[-1],
-            result_label=graph_label,
-            result=product,
-            deep_copy=deep_copy,
-            check_minima=True,
-            check_ts=False,
-            config=config,
-            start=start,
-            vib_indices=neb_vib_indices,
+        p_e, p_f = _extract_cached_energy_and_fmax(band[-1], calc)
+        product = product.update_energetics(
+            energy=p_e, fmax=p_f, frequencies=None, deep=deep_copy
         )
-    except Exception as e:
-        return fail(e)
 
     try:
-        rxn = Reaction(R=reactant, P=product, T=ts)
+        rxn = Reaction(
+            R=reactant,
+            P=product,
+            T=ts,
+            check_frequency=neb_need_vib,
+        )
     except Exception as e:
         return fail(e)
     return (
@@ -1707,30 +1889,45 @@ def helper_adsorption_detailed(
                 matched_event_hash=prov_hash,
                 is_pre_vib_old=True,
             )
-    try:
-        product_result, _ = __helper_vibration(
-            result_atoms=lst[-1],
-            result_label=graph_label,
-            result=product_result,
-            deep_copy=deep_copy,
-            check_minima=True,
-            check_ts=False,
-            config=config,
-            start=start,
-            vib_indices=ads_p_vib,
-        )
-    except Exception as e:
-        if raise_when_fail:
-            raise e
-        return AdsorptionComputeDetail(
-            event_or_msg=str(e),
-            graph_label=graph_label,
-            trajectory=lst,
-            cost_time=perf_counter() - start,
+    ads_need_vib = event_requires_vibration(
+        config.event
+    ) or event_uses_lazy_vibration(config.event)
+    if ads_need_vib:
+        try:
+            product_result, _ = __helper_vibration(
+                result_atoms=lst[-1],
+                result_label=graph_label,
+                result=product_result,
+                deep_copy=deep_copy,
+                check_minima=True,
+                check_ts=False,
+                config=config,
+                start=start,
+                vib_indices=ads_p_vib,
+            )
+        except Exception as e:
+            if raise_when_fail:
+                raise e
+            return AdsorptionComputeDetail(
+                event_or_msg=str(e),
+                graph_label=graph_label,
+                trajectory=lst,
+                cost_time=perf_counter() - start,
+            )
+    else:
+        calc = get_calculator(config)
+        p_e, p_f = _extract_cached_energy_and_fmax(lst[-1], calc)
+        product_result = product_result.update_energetics(
+            energy=p_e, fmax=p_f, frequencies=None, deep=deep_copy
         )
 
     try:
-        rxn = Adsorption(R=graph, P=product_result, G=gas)
+        rxn = Adsorption(
+            R=graph,
+            P=product_result,
+            G=gas,
+            check_frequency=ads_need_vib,
+        )
         already_simplified = False
         eff_thresh = effective_simplified_threshold(config.event)
         if simplify_in_worker and eff_thresh > 0:

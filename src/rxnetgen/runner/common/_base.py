@@ -21,7 +21,12 @@ from ase.units import kB as _boltzmann_constant
 from loguru._logger import Core, Logger
 from omegaconf import DictConfig, OmegaConf
 
-from rxnetgen.config import Config, validate_search_reuse_modes
+from rxnetgen.config import (
+    Config,
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+    validate_search_reuse_modes,
+)
 from rxnetgen.config.atoms import AseReadAtomsConfig
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._equivalence import EquivalenceRegistry
@@ -129,13 +134,16 @@ def create_logger(config: Config, path: Path) -> Logger:
 
 def system_is_ready_for_exploration(config: Config, system: System) -> bool:
     """Return True if ``system`` is already relaxed (and has frequencies)."""
-    if bool(getattr(config.event, "check_frequency", True)):
-        if system.frequencies is None:
-            return False
+    need_vib = event_requires_vibration(
+        config.event
+    ) or event_uses_lazy_vibration(config.event)
+    if need_vib and system.frequencies is None:
+        return False
     return bool(
         system.check_minima(
             fmax=float(config.event.max_force),
             fqmin=float(config.event.min_frequency),
+            only_force=not need_vib,
         )
     )
 
@@ -411,7 +419,10 @@ class RunnerABC:
                     graph_label=gas_name,
                     allow_hash_change=False,
                     allow_not_connected=False,
-                    run_vibration=True,
+                    run_vibration=(
+                        event_requires_vibration(self.config.event)
+                        or event_uses_lazy_vibration(self.config.event)
+                    ),
                     deep_copy=True,
                 )
                 for gas_name, _, gas, _ in to_opt_gases
@@ -447,7 +458,10 @@ class RunnerABC:
                     raise_when_fail=True,
                     allow_hash_change=False,
                     allow_not_connected=False,
-                    run_vibration=True,
+                    run_vibration=(
+                        event_requires_vibration(self.config.event)
+                        or event_uses_lazy_vibration(self.config.event)
+                    ),
                     deep_copy=True,
                 )
                 msg = f"Optimized gas({gas_name}) in {cost_time:.2f} seconds."

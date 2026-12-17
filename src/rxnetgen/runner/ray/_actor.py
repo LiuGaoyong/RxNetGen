@@ -25,7 +25,7 @@ import ray
 from ase import Atoms
 from ray.actor import ActorClass, ActorProxy
 
-from rxnetgen.config import Config
+from rxnetgen.config import Config, effective_taw_ev
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._attempt import (
     AttemptAuditRecord,
@@ -37,6 +37,7 @@ from rxnetgen.network._metadata import (
 )
 from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.network._stopping import build_stopping_rule
+from rxnetgen.network._superbasin import ChannelRate
 from rxnetgen.reaction import EventBase, EventInfo
 from rxnetgen.runner.common._base import (
     find_clusters,
@@ -183,6 +184,7 @@ class _RayNetworkActor:
         self,
         matching_dct: dict[tuple[str, bool], np.ndarray],
         env_pressure: dict[str, float],
+        rate_overrides: dict[tuple[str, bool], float] | None = None,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
         reuse_mode = str(
             getattr(self._config.event, "reuse_mode", "subgraph")
@@ -194,7 +196,33 @@ class _RayNetworkActor:
             matching_dct=matching_dct,
             env_pressure=env_pressure,
             nmatched_override=nmatched_override,
+            rate_overrides=rate_overrides,
         )
+
+    async def build_channels_for_matching(
+        self,
+        matching_dct: dict[tuple[str, bool], np.ndarray],
+    ) -> list[ChannelRate]:
+        """Build :class:`ChannelRate` list for ``matching_dct`` in 1 RPC."""
+        reuse_mode = str(
+            getattr(self._config.event, "reuse_mode", "subgraph")
+        ).lower()
+        nmatched_override = compute_bkl_nmatched_override(
+            self._network, matching_dct, reuse_mode=reuse_mode
+        )
+        return self._network.metadata.build_channels(
+            matching_dct, nmatched_override=nmatched_override
+        )
+
+    async def read_events_for_recycle(
+        self,
+        rxn_keys: list[str],
+    ) -> dict[str, tuple[EventInfo, EventBase]]:
+        """Read full ``(EventInfo, EventBase)`` pairs for recycling in 1 RPC."""
+        out: dict[str, tuple[EventInfo, EventBase]] = {}
+        for rk in dict.fromkeys(rxn_keys):
+            out[rk] = self._network.read_event(rk)
+        return out
 
     # ------------------------------------------------------------------
     #                            writes
@@ -270,7 +298,10 @@ class _RayNetworkActor:
         known_event_keys: set[str] | list[str] | None = None,
         known_gas_keys: set[str] | list[str] | None = None,
     ) -> dict[str, Any]:
-        stopping_rule = build_stopping_rule(self._config.exploration)
+        stopping_rule = build_stopping_rule(
+            self._config.exploration,
+            temperature=float(self._config.event.temperature),
+        )
         confidence = float(self._config.exploration.maxconfidence)
         keys_to_check = (
             list(cluster_keys)
@@ -281,12 +312,14 @@ class _RayNetworkActor:
         cluster_next_dir_ids: dict[str, int] = {}
         cluster_ip_sps_disabled: dict[str, bool] = {}
         cluster_pre_ts_vib_disabled: dict[str, bool] = {}
+        cluster_min_ea: dict[str, float | None] = {}
         for ck in keys_to_check:
             rec = self._network.recorder.cluster.get(ck)
             if rec is not None:
                 cluster_next_dir_ids[ck] = int(rec.next_dir_id)
                 cluster_ip_sps_disabled[ck] = bool(rec.ip_sps_disabled)
                 cluster_pre_ts_vib_disabled[ck] = bool(rec.pre_ts_vib_disabled)
+                cluster_min_ea[ck] = rec.min_ea
                 if self._network.exploration_can_be_finished(
                     confidence=confidence,
                     cluster_key=ck,
@@ -297,6 +330,7 @@ class _RayNetworkActor:
                 cluster_next_dir_ids[ck] = 0
                 cluster_ip_sps_disabled[ck] = False
                 cluster_pre_ts_vib_disabled[ck] = False
+                cluster_min_ea[ck] = None
 
         skip_gases = set(known_gas_keys) if known_gas_keys else set()
         gas_cache: dict[str, Gas] = {}
@@ -328,6 +362,7 @@ class _RayNetworkActor:
             "cluster_next_dir_ids": cluster_next_dir_ids,
             "cluster_ip_sps_disabled": cluster_ip_sps_disabled,
             "cluster_pre_ts_vib_disabled": cluster_pre_ts_vib_disabled,
+            "cluster_min_ea": cluster_min_ea,
             "finished_adsorptions": set(self._network.recorder.adsorption),
             "explored_bulk": set(self._network.recorder.bulk),
             "known_events": self._network.get_known_event_fingerprints(
@@ -378,8 +413,12 @@ class _RayNetworkActor:
         unfinished_cluster_keys: list[str],
     ) -> dict[str, Any]:
         """Collect coverage stats for unfinished clusters and persist once."""
+        taw_ev, _ = effective_taw_ev(
+            self._config.exploration,
+            float(self._config.event.temperature),
+        )
         cov_map = {
-            ck: self._network.coverage_stats(ck)
+            ck: self._network.coverage_stats(ck, taw_ev=taw_ev)
             for ck in unfinished_cluster_keys
         }
         self._network.persistence()
@@ -398,7 +437,14 @@ class _RayNetworkActor:
         for that cluster in the same batch are demoted to ``is_late=True`` and
         logged only to ``attempts.jsonl`` without mutating the DB or counters.
         """
-        stopping_rule = build_stopping_rule(self._config.exploration)
+        taw_ev, taw_buf_ev = effective_taw_ev(
+            self._config.exploration,
+            float(self._config.event.temperature),
+        )
+        stopping_rule = build_stopping_rule(
+            self._config.exploration,
+            temperature=float(self._config.event.temperature),
+        )
         confidence = float(self._config.exploration.maxconfidence)
         stopped_in_batch: dict[str, int | None] = {}
         acks: list[dict[str, Any]] = []
@@ -520,7 +566,7 @@ class _RayNetworkActor:
                     ):
                         finished = True
                         stopped_in_batch[ck] = item.get("dir_id")
-                        cov = self._network.coverage_stats(ck)
+                        cov = self._network.coverage_stats(ck, taw_ev=taw_ev)
                     acks.append(
                         {
                             "op": op,
@@ -532,6 +578,7 @@ class _RayNetworkActor:
                             "known_sps": self._network.scheduler.get_known_sps(
                                 ck
                             ),
+                            "min_ea_ev": self._network.get_cluster_min_ea(ck),
                         }
                     )
                 elif op == "add_adsorption":
@@ -575,6 +622,12 @@ class _RayNetworkActor:
                         is_early=bool(item.get("is_early", False)),
                         is_pre_vib=bool(item.get("is_pre_vib", False)),
                         is_pre_ts_vib=bool(item.get("is_pre_ts_vib", False)),
+                        is_high_barrier=bool(
+                            item.get("is_high_barrier", False)
+                        ),
+                        ea_ev=item.get("ea_ev"),
+                        taw_ev=taw_ev if kind == "dimer" else None,
+                        buffer_ev=taw_buf_ev if kind == "dimer" else 0.0,
                         ts_disp_flat=item.get("ts_disp_flat"),
                         ts_mode_flat=item.get("ts_mode_flat"),
                         audit=item.get("audit"),
@@ -599,7 +652,9 @@ class _RayNetworkActor:
                         )
                         if finished:
                             stopped_in_batch[ck] = item.get("dir_id")
-                            cov = self._network.coverage_stats(ck)
+                            cov = self._network.coverage_stats(
+                                ck, taw_ev=taw_ev
+                            )
                     fp = (
                         self._network.get_event_fingerprint(ev_hash)
                         if ev_hash and label.startswith("new")

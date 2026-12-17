@@ -25,6 +25,7 @@ Ref:
 from abc import abstractmethod
 from collections import defaultdict
 from datetime import datetime
+import math
 from typing import Annotated, Any, Literal, Self, override
 
 import pydantic
@@ -56,6 +57,11 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
     hits: dict[str, pydantic.NonNegativeInt] = pydantic.Field(
         default_factory=dict
     )
+    # Outward activation barriers (eV) per discovered event for TAW filtering
+    hit_barriers: dict[str, float] = pydantic.Field(default_factory=dict)
+    min_ea: float | None = None
+    high_barrier: pydantic.NonNegativeInt = 0
+    high_barrier_buffered: pydantic.NonNegativeInt = 0
     early_old: pydantic.NonNegativeInt = 0
     pre_vib_old: pydantic.NonNegativeInt = 0
     pre_ts_vib_old: pydantic.NonNegativeInt = 0
@@ -72,28 +78,53 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
     pre_ts_vib_audit_total: pydantic.NonNegativeInt = 0
     pre_ts_vib_audit_false_pos: pydantic.NonNegativeInt = 0
 
-    def min_hit_count(self) -> int:
-        """Return the minimum hit count among events seen on this cluster."""
-        positive = [int(c) for c in self.hits.values() if int(c) > 0]
-        return min(positive) if positive else 0
+    @pydantic.computed_field
+    @property
+    @override
+    def total(self) -> int:
+        """Total attempted searches (old + new + fail + high_barrier)."""
+        return sum([self.old, self.new, self.fail, self.high_barrier])
+
+    def active_hits(
+        self,
+        taw_ev: float | None = None,
+    ) -> dict[str, int]:
+        """Return hits within the thermally accessible window (or all)."""
+        if taw_ev is None or self.min_ea is None:
+            return {k: int(v) for k, v in self.hits.items() if int(v) > 0}
+        cutoff = float(self.min_ea) + float(taw_ev)
+        out: dict[str, int] = {}
+        for k, v in self.hits.items():
+            if int(v) <= 0:
+                continue
+            ea = self.hit_barriers.get(k)
+            if ea is None or float(ea) <= cutoff + 1e-12:
+                out[k] = int(v)
+        return out
+
+    def min_hit_count(self, taw_ev: float | None = None) -> int:
+        """Return the minimum hit count among active events on this cluster."""
+        active = self.active_hits(taw_ev)
+        return min(active.values()) if active else 0
 
     @pydantic.validate_call
     def get_williams_confidence(
-        self, min_found: pydantic.NonNegativeInt
+        self,
+        min_found: pydantic.NonNegativeInt,
+        *,
+        taw_ev: float | None = None,
     ) -> Annotated[float, pydantic.Field(ge=0.5, le=1.0)]:
         """The Williams confidence formula.
 
-        Uses successful searches (``old + new``) as the denominator so
-        convergence failures do not artificially inflate confidence.
-
-        Args:
-            min_found: The minimum hit count among discovered events.
-
-        Returns:
-            The confidence value in ``[0.5, 1.0]``.
+        Uses successful searches in the active window as denominator so
+        convergence failures and out-of-window barriers do not distort
+        confidence.
         """
         m = self.continuous_nonnew
-        n_success = self.old + self.new
+        if taw_ev is not None and self.hits:
+            n_success = sum(self.active_hits(taw_ev).values())
+        else:
+            n_success = self.old + self.new
         # No successful search recorded yet: report the lower bound instead of
         # raising ZeroDivisionError.
         factor = min_found / n_success if n_success > 0 else 0.0
@@ -106,20 +137,22 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         self,
         confidence: pydantic.PositiveFloat = 5,
         min_found: pydantic.NonNegativeInt | None = None,
+        *,
+        taw_ev: float | None = None,
     ) -> pydantic.StrictBool:
         if confidence <= 0:
             raise KeyError("The confidence must be positive.")
         elif confidence < 1:
             # Use Williams formula; prefer per-cluster hit spectrum when present
             if self.hits:
-                eff_min = self.min_hit_count()
+                eff_min = self.min_hit_count(taw_ev=taw_ev)
             else:
                 assert min_found is not None, (
                     "min_found must be provided for Williams"
                     + " formula (i.e. confidence < 1)."
                 )
                 eff_min = min_found
-            value = self.get_williams_confidence(eff_min)
+            value = self.get_williams_confidence(eff_min, taw_ev=taw_ev)
         else:
             # Use Xu-Henkelman formula
             value = self.continuous_old
@@ -159,6 +192,17 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         self.continuous_old = 0
         self.fail += 1
 
+    def record_high_barrier(self, *, buffered: bool = False) -> None:
+        """Record an out-of-TAW high-barrier search without resetting streaks.
+
+        Counts toward ``total`` (so ``maxtry`` remains bounded) while neither
+        resetting nor artificially inflating ``continuous_old`` /
+        ``continuous_nonnew``.
+        """
+        self.high_barrier += 1
+        if buffered:
+            self.high_barrier_buffered += 1
+
     def record_hit(
         self,
         event_hash: str,
@@ -166,8 +210,33 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         early: bool = False,
         pre_vib: bool = False,
         pre_ts_vib: bool = False,
-    ) -> Literal["new", "old"]:
+        ea_ev: float | None = None,
+        taw_ev: float | None = None,
+        buffer_ev: float = 0.0,
+    ) -> Literal["new", "old", "high_barrier", "high_barrier_buffered"]:
         """Record one hit of ``event_hash`` in this cluster's hit spectrum."""
+        eff_ea = ea_ev
+        if eff_ea is None:
+            eff_ea = self.hit_barriers.get(event_hash)
+        elif math.isfinite(eff_ea):
+            prev_b = self.hit_barriers.get(event_hash)
+            if prev_b is None or float(eff_ea) < prev_b:
+                self.hit_barriers[event_hash] = float(eff_ea)
+            if self.min_ea is None or float(eff_ea) < self.min_ea:
+                self.min_ea = float(eff_ea)
+
+        if (
+            taw_ev is not None
+            and self.min_ea is not None
+            and eff_ea is not None
+            and math.isfinite(eff_ea)
+        ):
+            cutoff = float(self.min_ea) + float(taw_ev)
+            if float(eff_ea) > cutoff + 1e-12:
+                in_buf = float(eff_ea) <= cutoff + max(0.0, float(buffer_ev))
+                self.record_high_barrier(buffered=in_buf)
+                return "high_barrier_buffered" if in_buf else "high_barrier"
+
         prev = int(self.hits.get(event_hash, 0))
         self.hits[event_hash] = prev + 1
         if prev == 0:

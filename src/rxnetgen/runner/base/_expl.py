@@ -5,6 +5,10 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from rxnetgen.config import (
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+)
 from rxnetgen.runner.common import (
     RunnerABC,
     helper_adsorption,
@@ -91,6 +95,10 @@ class ExplorationBase(RunnerABC):
                             allow_hash_change=False,
                             allow_not_connected=False,
                             raise_when_fail=False,
+                            run_vibration=(
+                                event_requires_vibration(self.config.event)
+                                or event_uses_lazy_vibration(self.config.event)
+                            ),
                         )
                     )
             msg = f"Submit the optimization {len(futures)} jobs"
@@ -165,7 +173,7 @@ class ExplorationBase(RunnerABC):
                     allow_hash_change=True,
                     allow_not_connected=False,
                     raise_when_fail=False,
-                    run_vibration=True,
+                    run_vibration=event_requires_vibration(self.config.event),
                     deep_copy=True,
                 )
                 if not isinstance(sys_or_msg, System):
@@ -260,9 +268,11 @@ class ExplorationBase(RunnerABC):
         # -----------------------------------------------------------
         # check if the cluster is at a minimum & prepare something
         # -----------------------------------------------------------
+        need_vib = event_requires_vibration(self.config.event)
         if not cluster.check_minima(
             fmax=float(self.config.event.max_force),
             fqmin=float(self.config.event.min_frequency),
+            only_force=not need_vib,
         ):
             msg = f"Cluster {cluster_key} is not at a minimum."
             self.logger.error(self._reformat_message(msg))

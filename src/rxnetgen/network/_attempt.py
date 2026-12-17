@@ -33,6 +33,8 @@ AttemptOutcome = Literal[
     "old_pre_vib",
     "old_pre_ts_vib",
     "old_early",
+    "high_barrier",
+    "high_barrier_buffered",
     "fail",
     "skip",
 ]
@@ -50,6 +52,7 @@ class AttemptSpec:
     audit_no_ip_sps: bool = False
     effective_thetacutoff: float = -1.0
     pre_ts_vib_disabled: bool = False
+    min_ea_ev: float | None = None
     for_system: str = ""
 
 

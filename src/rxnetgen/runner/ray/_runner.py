@@ -20,7 +20,12 @@ from ase.units import _e as _electron_charge
 from ase.units import kB as _boltzmann_constant
 from omegaconf import OmegaConf
 
-from rxnetgen.config import Config, validate_search_reuse_modes
+from rxnetgen.config import (
+    Config,
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+    validate_search_reuse_modes,
+)
 from rxnetgen.runner.common._base import (
     create_logger,
     find_clusters,
@@ -209,7 +214,10 @@ class RayRunnerBase:
                             meta=(g_name, g_key),
                             allow_hash_change=False,
                             allow_not_connected=False,
-                            run_vibration=True,
+                            run_vibration=(
+                                event_requires_vibration(self.config.event)
+                                or event_uses_lazy_vibration(self.config.event)
+                            ),
                             deep_copy=True,
                         )
                         idx += 1

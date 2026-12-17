@@ -17,6 +17,10 @@ import ray
 from ase import Atoms
 from graphatoms.system import Cluster, Gas, System
 
+from rxnetgen.config import (
+    event_requires_vibration,
+    event_uses_lazy_vibration,
+)
 from rxnetgen.network._attempt import AttemptOutcome, KnownEventFingerprint
 from rxnetgen.network._stopping import build_stopping_rule
 from rxnetgen.runner.common._helper_tasks import (
@@ -87,7 +91,13 @@ class RayExplorationMixin:
         outcomes: dict[str, tuple[bool, float]] = {}
         pool = self.worker_pool
         expl_cfg = self.config.exploration
-        stopping_rule = build_stopping_rule(expl_cfg)
+        need_opt_vib = event_requires_vibration(
+            self.config.event
+        ) or event_uses_lazy_vibration(self.config.event)
+        stopping_rule = build_stopping_rule(
+            expl_cfg,
+            temperature=float(self.config.event.temperature),
+        )
         max_inflight_cluster = max(1, min(pool.size, int(expl_cfg.batch_size)))
         scheduler = GlobalExplorationScheduler(
             self.config,
@@ -190,6 +200,9 @@ class RayExplorationMixin:
         ]
         cluster_pre_ts_vib_disabled: dict[str, bool] = snapshot.get(
             "cluster_pre_ts_vib_disabled", {}
+        )
+        cluster_min_ea: dict[str, float | None] = snapshot.get(
+            "cluster_min_ea", {}
         )
         finished_adsorptions: set[str] = snapshot["finished_adsorptions"]
         explored_bulk: set[str] = snapshot["explored_bulk"]
@@ -296,6 +309,7 @@ class RayExplorationMixin:
                         pre_ts_vib_disabled=cluster_pre_ts_vib_disabled.get(
                             ck, False
                         ),
+                        min_ea_ev=cluster_min_ea.get(ck),
                     )
 
         pending_opt_meta: dict[
@@ -342,7 +356,7 @@ class RayExplorationMixin:
                     meta=item,
                     allow_hash_change=item.allow_hash_change,
                     allow_not_connected=False,
-                    run_vibration=True,
+                    run_vibration=need_opt_vib,
                     deep_copy=True,
                 )
             elif isinstance(item, BulkWorkItem):
@@ -563,7 +577,27 @@ class RayExplorationMixin:
                         check_finish_on_item = (
                             stopping_rule.name != "batch_plateau"
                         )
-                        if (
+                        if item.is_high_barrier:
+                            ev_hash = ""
+                            audit = build_audit_record_for_dimer(
+                                item, outcome="high_barrier"
+                            )
+                            actor_ops.append(
+                                {
+                                    "op": "found",
+                                    "kind": "dimer",
+                                    "event": None,
+                                    "for_gas": None,
+                                    "for_cluster": ck,
+                                    "for_system": item.for_system,
+                                    "is_high_barrier": True,
+                                    "ea_ev": item.ea_ev,
+                                    "dir_id": item.dir_id,
+                                    "check_finish": check_finish_on_item,
+                                    "audit": audit,
+                                }
+                            )
+                        elif (
                             item.is_early_old
                             and item.matched_event_hash is not None
                         ):
@@ -631,6 +665,7 @@ class RayExplorationMixin:
                                     "already_simplified": (
                                         item.already_simplified
                                     ),
+                                    "ea_ev": item.ea_ev,
                                     "ts_disp_flat": item.ts_disp_flat,
                                     "ts_mode_flat": item.ts_mode_flat,
                                     "dir_id": item.dir_id,
@@ -908,6 +943,9 @@ class RayExplorationMixin:
                             known_sps[ck] = sp_snap
                             known_sps_refs[ck] = ray.put(sp_snap)
                         st = scheduler.dimer_states.get(ck)
+                        if st is not None:
+                            if "min_ea_ev" in ack:
+                                st.min_ea_ev = ack["min_ea_ev"]
                         if st is not None and not st.stopped:
                             if ack.get("finished"):
                                 flushed = st.mark_stopped(

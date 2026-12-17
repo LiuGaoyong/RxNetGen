@@ -142,6 +142,7 @@ class ClusterPrefixState:
         skip_ts_vib_on_known_sp: bool = False,
         pre_ts_vib_disabled: bool = False,
         start_dir_id: int = 0,
+        min_ea_ev: float | None = None,
     ) -> None:
         self.cluster_key = cluster_key
         self.cluster = cluster
@@ -156,6 +157,7 @@ class ClusterPrefixState:
         self.ip_sps_auto_halve = bool(ip_sps_auto_halve)
         self.skip_ts_vib_on_known_sp = bool(skip_ts_vib_on_known_sp)
         self.pre_ts_vib_disabled = bool(pre_ts_vib_disabled)
+        self.min_ea_ev: float | None = min_ea_ev
 
         self.next_issue_dir_id: int = max(0, int(start_dir_id))
         self.next_commit_dir_id: int = max(0, int(start_dir_id))
@@ -225,6 +227,7 @@ class ClusterPrefixState:
             audit_no_ip_sps=audit_no_ip_sps,
             effective_thetacutoff=eff_theta,
             pre_ts_vib_disabled=self.pre_ts_vib_disabled,
+            min_ea_ev=self.min_ea_ev,
             for_system=self.for_system,
         )
 
@@ -674,6 +677,7 @@ class GlobalExplorationScheduler:
         start_dir_id: int = 0,
         ip_sps_disabled: bool = False,
         pre_ts_vib_disabled: bool = False,
+        min_ea_ev: float | None = None,
     ) -> bool:
         """Register a surface cluster for dimer exploration (deduplicated)."""
         ck = cluster.get_key_for_metadata(False)
@@ -697,6 +701,7 @@ class GlobalExplorationScheduler:
             ),
             pre_ts_vib_disabled=pre_ts_vib_disabled,
             start_dir_id=start_dir_id,
+            min_ea_ev=min_ea_ev,
         )
         self.dimer_states[ck] = state
         if not state.stopped:

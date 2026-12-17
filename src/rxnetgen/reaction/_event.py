@@ -296,6 +296,7 @@ class RTGP(OurFrozenModel):
     T: SysGraph | None = None
     G: Gas | None = None
     P: SysGraph
+    check_frequency: bool = True
 
     ########################################################################
     #                       Validation for the event.
@@ -309,12 +310,14 @@ class RTGP(OurFrozenModel):
         return self
 
     def __check_basic(self) -> None:
+        only_force = not bool(self.check_frequency)
         assert isinstance(self.R, self.P.__class__), (
             "The `R` and `P` should be of the same class."
         )
         assert self.R.check_minima(
             fmax=DEFAULT_CHECK_FMAX,
             fqmin=DEFAULT_CHECK_FQMIN,
+            only_force=only_force,
         ), (
             "The reactant should be a minima. "
             + f"Fmax={self.R.fmax:.3f}|Threshold={DEFAULT_CHECK_FMAX}, "
@@ -331,7 +334,11 @@ class RTGP(OurFrozenModel):
                 else ""
             )
         )
-        assert self.P.check_minima(fmax=0.1, fqmin=5.0), (
+        assert self.P.check_minima(
+            fmax=0.1,
+            fqmin=5.0,
+            only_force=only_force,
+        ), (
             "The product should be a minima. "
             + f"Fmax={self.P.fmax:.3f}|Threshold={DEFAULT_CHECK_FMAX}, "
             + (
@@ -373,7 +380,12 @@ class RTGP(OurFrozenModel):
 
     def __chech_gas(self) -> None:
         if self.G is not None:
-            assert self.G.check_minima(fmax=0.1, fqmin=5.0), (
+            only_force = not bool(self.check_frequency)
+            assert self.G.check_minima(
+                fmax=0.1,
+                fqmin=5.0,
+                only_force=only_force,
+            ), (
                 "The gas should be a minima."
                 + f"Fmax={self.G.fmax:.3f}|Threshold={DEFAULT_CHECK_FMAX}, "
                 + (
@@ -404,7 +416,16 @@ class RTGP(OurFrozenModel):
 
     def __check_ts(self) -> None:
         if self.T is not None:
-            assert self.T.check_ts(fmax=0.1, fqmin=5.0), (
+            if bool(self.check_frequency) or self.T.frequencies is not None:
+                ts_ok = self.T.check_ts(fmax=0.1, fqmin=5.0)
+            else:
+                ts_ok = (
+                    self.T.natoms > 1
+                    and self.T.energy is not None
+                    and self.T.fmax is not None
+                    and float(self.T.fmax) <= DEFAULT_CHECK_FMAX
+                )
+            assert ts_ok, (
                 "The `T` should be a transition state. "
                 + f"Fmax={self.T.fmax:.3f}|Threshold={DEFAULT_CHECK_FMAX}, "
                 + (
@@ -496,11 +517,23 @@ class RTGP(OurFrozenModel):
             env_radius=float(env_radius),
             exclude_energetics=False,
         )
-        return self.__class__(R=r, T=t, G=g, P=p)
+        return self.__class__(
+            R=r,
+            T=t,
+            G=g,
+            P=p,
+            check_frequency=self.check_frequency,
+        )
 
     @property
     def reversed(self) -> Self:
-        return self.__class__(R=self.P, G=self.G, T=self.T, P=self.R)
+        return self.__class__(
+            R=self.P,
+            G=self.G,
+            T=self.T,
+            P=self.R,
+            check_frequency=self.check_frequency,
+        )
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, self.__class__):
@@ -511,8 +544,8 @@ class RTGP(OurFrozenModel):
     def view(self) -> None:
         """View the event."""
         names, lst = [], []
-        for k in self.__pydantic_fields__:
-            v: SysGraph = getattr(self, k)
+        for k in ("R", "T", "G", "P"):
+            v: SysGraph | None = getattr(self, k)
             if v is not None:
                 names.append(k)
                 lst.append(v)
@@ -658,15 +691,70 @@ class EventBase(RTGP, MoveABC):
                 "The `matched_indxs` should be either a 1D or 2D array."
             )
 
+    def get_electronic_Ea(self) -> float:
+        """Return the raw PES activation energy ``E(T) - E(R)`` in eV."""
+        assert self.T is not None, "The transition state must be not None."
+        assert self.T.energy is not None and self.R.energy is not None, (
+            "Electronic energies must be populated on R and T."
+        )
+        return float(self.T.energy) - float(self.R.energy)
+
+    def get_electronic_dE(self) -> float:
+        """Return the raw PES reaction energy ``E(P) - E(R)`` in eV."""
+        assert self.P.energy is not None and self.R.energy is not None, (
+            "Electronic energies must be populated on R and P."
+        )
+        return float(self.P.energy) - float(self.R.energy)
+
+    def get_vineyard_prefactor(self, fqmin: PositiveFloat = 30.0) -> float:
+        """Compute the classical Vineyard hTST prefactor in ``1/s``."""
+        from ase.units import _c
+
+        assert self.T is not None, "The transition state must be not None."
+        assert (
+            self.R.frequencies is not None and self.T.frequencies is not None
+        ), "Vineyard prefactor requires frequencies on both R and T."
+        r_pos = np.sort(
+            np.asarray(self.R.frequencies, dtype=float)[
+                np.asarray(self.R.frequencies, dtype=float) >= float(fqmin)
+            ]
+        )
+        t_pos = np.sort(
+            np.asarray(self.T.frequencies, dtype=float)[
+                np.asarray(self.T.frequencies, dtype=float) >= float(fqmin)
+            ]
+        )
+        if r_pos.size == 0:
+            raise ValueError(
+                "Reactant has no positive modes above fqmin for Vineyard hTST."
+            )
+        k = min(int(r_pos.size), int(t_pos.size) + 1)
+        r_sel = r_pos[-k:]
+        t_sel = t_pos[-(k - 1) :] if k > 1 else np.array([], dtype=float)
+        c_cm_s = float(_c) * 100.0
+        log_nu = (
+            float(np.log(c_cm_s))
+            + float(np.sum(np.log(r_sel)))
+            - (float(np.sum(np.log(t_sel))) if t_sel.size > 0 else 0.0)
+        )
+        return float(np.exp(log_nu))
+
     def get_Ea(
         self,
         temperature: PositiveFloat = 300.0,
         *args,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
         **kwargs,
     ) -> float:
         """Get the activation energy (in eV) of the event."""
         assert self.T is not None, "The transition state must be not None."
+        pmode = str(prefactor_mode).lower()
+        if pmode in ("fixed", "vineyard") or (
+            pmode == "lazy_harmonic"
+            and (self.T.frequencies is None or self.R.frequencies is None)
+        ):
+            return self.get_electronic_Ea()
         e_T = self.T.get_free_energy(fqmin=fqmin, temp=temperature)
         e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
         return e_T - e_R
@@ -676,9 +764,16 @@ class EventBase(RTGP, MoveABC):
         temperature: PositiveFloat = 300.0,
         *args,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
         **kwargs,
     ) -> float:
         """Get the change in energy (in eV) of the event."""
+        pmode = str(prefactor_mode).lower()
+        if pmode in ("fixed", "vineyard") or (
+            pmode == "lazy_harmonic"
+            and (self.P.frequencies is None or self.R.frequencies is None)
+        ):
+            return self.get_electronic_dE()
         e_P = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
         e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
         return e_P - e_R
@@ -688,22 +783,36 @@ class EventBase(RTGP, MoveABC):
         temperature: PositiveFloat = 300.0,
         *args,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
+        default_prefactor: PositiveFloat = 1e13,
         **kwargs,
     ) -> float:
-        """Get the rate (in 1/s) of the reaction by TST.
-
-        Eq:
-                    kB*T       -Ea
-            rate = ------*exp(------)
-                      h        kB*T
-        """
-        Ea = self.get_Ea(temperature, *args, fqmin=fqmin, **kwargs)
+        """Get the rate (in 1/s) of the reaction by TST or Vineyard hTST."""
+        pmode = str(prefactor_mode).lower()
+        Ea = self.get_Ea(
+            temperature,
+            *args,
+            fqmin=fqmin,
+            prefactor_mode=pmode,
+            **kwargs,
+        )
         if abs(Ea) > 80:
             msg = f"The activation energy is too large. Ea={Ea:.2f}eV"
             raise ValueError(msg)
         z: float = -Ea / (kB * temperature)
-        z = np.clip(z, -np.inf, 80)  # avoid overflow
-        return self._get_kBT_h(temperature) * np.exp(z)
+        z = float(np.clip(z, -np.inf, 80))  # avoid overflow
+        missing_freq = self.R.frequencies is None or (
+            self.T.frequencies is None
+            if self.T is not None
+            else self.P.frequencies is None
+        )
+        if pmode == "fixed" or (pmode == "lazy_harmonic" and missing_freq):
+            prefactor = float(default_prefactor)
+        elif pmode == "vineyard":
+            prefactor = self.get_vineyard_prefactor(fqmin=fqmin)
+        else:
+            prefactor = self._get_kBT_h(temperature)
+        return prefactor * float(np.exp(z))
 
     @staticmethod
     def _get_kBT_h(temperature: PositiveFloat = 300.0) -> float:
@@ -797,9 +906,15 @@ class EventInfo(BaseModel):
         for_system: str,
         *,
         temperature: float = 300,
+        prefactor_mode: str = "harmonic_tst",
+        default_prefactor: float = 1e13,
         **kwargs,
     ) -> Self:
         reversed_event = event.reversed
+        rate_kw = dict(
+            prefactor_mode=prefactor_mode,
+            default_prefactor=default_prefactor,
+        )
         return cls(
             key_rxn=event.hash,
             key_r=event.R.get_key_for_metadata(use_positions_uuid=True),
@@ -814,11 +929,13 @@ class EventInfo(BaseModel):
                 else None
             ),
             key_p=event.P.get_key_for_metadata(use_positions_uuid=True),
-            Ea_forword=event.get_Ea(temperature),
-            rate_forword=event.get_rate(temperature),
-            rate_reversed=reversed_event.get_rate(temperature),
-            Ea_reversed=reversed_event.get_Ea(temperature),
-            dE=event.get_dE(temperature),
+            Ea_forword=event.get_Ea(temperature, prefactor_mode=prefactor_mode),
+            rate_forword=event.get_rate(temperature, **rate_kw),
+            rate_reversed=reversed_event.get_rate(temperature, **rate_kw),
+            Ea_reversed=reversed_event.get_Ea(
+                temperature, prefactor_mode=prefactor_mode
+            ),
+            dE=event.get_dE(temperature, prefactor_mode=prefactor_mode),
             for_cluster=for_cluster,
             for_system=for_system,
         )

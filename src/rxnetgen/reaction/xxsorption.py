@@ -24,7 +24,13 @@ class Adsorption(EventBase):
     @property
     @override
     def reversed(self) -> "Desorption":
-        return Desorption(R=self.P, G=self.G, T=self.T, P=self.R)
+        return Desorption(
+            R=self.P,
+            G=self.G,
+            T=self.T,
+            P=self.R,
+            check_frequency=self.check_frequency,
+        )
 
     @override
     def apply_once(
@@ -78,20 +84,26 @@ class Adsorption(EventBase):
         *args,
         pressure: PositiveFloat = 101325.0,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
         **kwargs: Any,
     ) -> float:
-        """Get the change in energy (in eV) of the adsorption reaction.
-
-        Args:
-            temperature (float, optional):
-                a temperature given in Kelvin. Defaults to 300.0.
-            pressure (float | None, optional):
-                a pressure given in Pa. Defaults to None.
-
-        Returns:
-            float: the change in energy in eV.
-        """
+        """Get the change in energy (in eV) of the adsorption reaction."""
         assert self.G is not None, "The gas must be not None."
+        pmode = str(prefactor_mode).lower()
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic"
+            and (self.P.frequencies is None or self.R.frequencies is None)
+        ):
+            assert (
+                self.P.energy is not None
+                and self.R.energy is not None
+                and self.G.energy is not None
+            )
+            return (
+                float(self.P.energy)
+                - float(self.R.energy)
+                - float(self.G.energy)
+            )
         e_P = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
         e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
         e_G = self.G.get_free_energy(
@@ -151,7 +163,13 @@ class Desorption(EventBase):
     @property
     @override
     def reversed(self) -> "Adsorption":
-        return Adsorption(R=self.P, G=self.G, T=self.T, P=self.R)
+        return Adsorption(
+            R=self.P,
+            G=self.G,
+            T=self.T,
+            P=self.R,
+            check_frequency=self.check_frequency,
+        )
 
     @override
     def apply_once(
@@ -195,9 +213,25 @@ class Desorption(EventBase):
         *args,
         pressure: PositiveFloat = 101325.0,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
         **kwargs,
     ) -> float:
         assert self.G is not None, "The gas must be not None."
+        pmode = str(prefactor_mode).lower()
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic"
+            and (self.P.frequencies is None or self.R.frequencies is None)
+        ):
+            assert (
+                self.P.energy is not None
+                and self.R.energy is not None
+                and self.G.energy is not None
+            )
+            return (
+                float(self.P.energy)
+                + float(self.G.energy)
+                - float(self.R.energy)
+            )
         e_P = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
         e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
         e_G = self.G.get_free_energy(
@@ -214,20 +248,20 @@ class Desorption(EventBase):
         *args,
         pressure: PositiveFloat = 101325.0,
         fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
+        default_prefactor: PositiveFloat = 1e13,
         **kwargs,
     ) -> float:
-        """Get the rate of the desorption event.
-
-        Eq:
-                    kB*T       -dE
-            rate = ------*exp(------)
-                      h        kB*T
-        """
+        """Get the rate of the desorption event."""
         assert self.G is not None, "The gas must be not None."
+        pmode = str(prefactor_mode).lower()
+        eff_mode = "harmonic_tst" if pmode == "vineyard" else pmode
         return super().get_rate(
             temperature,
             *args,
             fqmin=fqmin,
             pressure=pressure,
+            prefactor_mode=eff_mode,
+            default_prefactor=default_prefactor,
             **kwargs,
         )
