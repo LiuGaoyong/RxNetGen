@@ -7,15 +7,28 @@ from rxnetgen.parallel._base import (
     SerialExecutor,
     pin_worker_threads,
 )
-from rxnetgen.parallel._ray import RayExecutor, ray
+from rxnetgen.parallel._shm import SharedSystemHandle, resolve_shared_system
 
 __all__ = [
     "SerialExecutor",
     "MultiprocessingExecutor",
     "ParallelExecutorABC",
+    "SharedSystemHandle",
     "get_executor",
     "pin_worker_threads",
+    "resolve_shared_system",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose RayExecutor/ray without importing Ray by default."""
+    if name in ("RayExecutor", "ray"):
+        from rxnetgen.parallel import _ray
+
+        return getattr(_ray, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 EXECUTOR_BACKENDS = [
     "serial",
     "multiprocessing",
@@ -46,31 +59,47 @@ def get_executor(
     backend = str(backend).lower()
     worker_config = kwargs.pop("worker_config", None)
     reserve_driver_cpus = int(kwargs.pop("reserve_driver_cpus", -1))
-    if backend in ("ray",):
-        return RayExecutor(nworkers=nworkers, **kwargs)  # type: ignore[arg-type]
     # `ncpus_for_tasks` / `pin_worker_threads` control per-worker threading.
     ncpus_for_tasks = kwargs.pop("ncpus_for_tasks", None)
     pin_threads = kwargs.pop("pin_worker_threads", True)
+    if backend in ("ray",):
+        from rxnetgen.parallel._ray import RayExecutor
+
+        ray_task_cpus = (
+            int(ncpus_for_tasks)
+            if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0
+            else 1
+        )
+        return RayExecutor(
+            nworkers=nworkers,
+            ncpus_for_tasks=ray_task_cpus,
+            **kwargs,
+        )  # type: ignore[arg-type]
     if backend in ("serial",):
         return SerialExecutor(**kwargs)  # type: ignore[call-arg]
     elif backend in ("multiprocessing",):
         import os
 
         total_cpus = os.cpu_count() or 1
+        if reserve_driver_cpus > 0:
+            avail_cpus = max(1, total_cpus - reserve_driver_cpus)
+        elif reserve_driver_cpus < 0 and total_cpus >= 4:
+            avail_cpus = max(1, total_cpus - 1)
+        else:
+            avail_cpus = total_cpus
+        eff_task_cpus = (
+            int(ncpus_for_tasks)
+            if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0
+            else 1
+        )
         if nworkers is None or nworkers <= 0:
-            if reserve_driver_cpus > 0:
-                nworkers = max(1, total_cpus - reserve_driver_cpus)
-            elif reserve_driver_cpus < 0 and total_cpus >= 4:
-                nworkers = max(1, total_cpus - 1)
-            else:
-                nworkers = total_cpus
+            nworkers = max(1, avail_cpus // eff_task_cpus)
         if pin_threads and "worker_ncpus" not in kwargs:
             eff_workers = max(1, int(nworkers))
-            if eff_workers > 1:
-                if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0:
-                    kwargs["worker_ncpus"] = int(ncpus_for_tasks)
-                else:
-                    kwargs["worker_ncpus"] = max(1, total_cpus // eff_workers)
+            if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0:
+                kwargs["worker_ncpus"] = int(ncpus_for_tasks)
+            elif eff_workers > 1:
+                kwargs["worker_ncpus"] = max(1, avail_cpus // eff_workers)
         if worker_config is not None and "worker_config" not in kwargs:
             kwargs["worker_config"] = worker_config
         return MultiprocessingExecutor(nworkers=nworkers, **kwargs)  # type: ignore[call-arg]
@@ -88,24 +117,24 @@ def executor_map(
     only_submit: bool = False,
     **kwargs,
 ) -> Sequence[Any]:
-    if isinstance(executor, RayExecutor):
-        dct: dict[int, ray.ObjectRef] = {}
-        # Hold a strong reference to every deduplicated object.  Keying the
-        # cache on `id(v)` alone is only safe while the objects stay alive;
-        # if an intermediate object were collected, CPython could hand its
-        # `id` to a *different* object and the wrong value would be
-        # substituted into a task.
-        keepalive: list[Any] = []
-        remote_params: list[dict[str, ray.ObjectRef]] = []
-        for params in fn_params:
-            item: dict[str, ray.ObjectRef] = {}
-            for k, v in params.items():
-                if id(v) not in dct:
-                    dct[id(v)] = ray.put(v)
-                    keepalive.append(v)
-                item[k] = dct[id(v)]
-            remote_params.append(item)
-        fn_params = remote_params
+    if type(executor).__name__ == "RayExecutor":
+        from rxnetgen.parallel._ray import RayExecutor, ray
+
+        if isinstance(executor, RayExecutor):
+            dct: dict[int, Any] = {}
+            # Hold a strong reference to every deduplicated object so CPython
+            # cannot recycle an object's id() while fn_params is being built.
+            keepalive: list[Any] = []
+            remote_params: list[dict[str, Any]] = []
+            for params in fn_params:
+                item: dict[str, Any] = {}
+                for k, v in params.items():
+                    if id(v) not in dct:
+                        dct[id(v)] = ray.put(v)  # type: ignore[union-attr]
+                        keepalive.append(v)
+                    item[k] = dct[id(v)]
+                remote_params.append(item)
+            fn_params = remote_params
     futures = [executor.submit(fn, **d) for d in fn_params]
     if only_submit:
         return futures

@@ -110,6 +110,21 @@ class _RayNetworkActor:
                 out[key] = self._network.read_atoms(key, type)
         return out
 
+    async def batch_read_sysgraphs(
+        self,
+        keys: list[str],
+        type: Literal["minima", "ts", "gas", "cluster", "system"] | str,
+        return_sysgraph: bool = False,
+    ) -> dict[str, SysGraph | Cluster | Gas | System]:
+        """Return ``{key: SysGraph}`` for all cached keys in a single RPC."""
+        out: dict[str, SysGraph | Cluster | Gas | System] = {}
+        for key in keys:
+            if self._network.contain_sysgraph(key, type):
+                out[key] = self._network.read_sysgraph(
+                    key, type, return_sysgraph
+                )
+        return out
+
     async def read_sysgraph(
         self,
         key: str,
@@ -180,18 +195,35 @@ class _RayNetworkActor:
     async def db_system_items(self) -> dict[str, Atoms]:
         return dict(self._network.db_system.items())
 
+    async def db_system_graphs(self) -> dict[str, System]:
+        """Return all stored ``System`` objects without Atoms round-trips."""
+        keys = list(self._network.db_system.keys())
+        if not keys:
+            return {}
+        return {
+            k: self._network.read_sysgraph(k, "system", False)  # type: ignore[misc]
+            for k in keys
+        }
+
     async def bkl_solver(
         self,
-        matching_dct: dict[tuple[str, bool], np.ndarray],
+        matching_dct: dict[tuple[str, bool], np.ndarray | int],
         env_pressure: dict[str, float],
         rate_overrides: dict[tuple[str, bool], float] | None = None,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
-        reuse_mode = str(
-            getattr(self._config.event, "reuse_mode", "subgraph")
-        ).lower()
-        nmatched_override = compute_bkl_nmatched_override(
-            self._network, matching_dct, reuse_mode=reuse_mode
+        has_arrays = any(
+            not isinstance(v, int | np.integer) for v in matching_dct.values()
         )
+        nmatched_override = None
+        if has_arrays:
+            reuse_mode = str(
+                getattr(self._config.event, "reuse_mode", "subgraph")
+            ).lower()
+            nmatched_override = compute_bkl_nmatched_override(
+                self._network,
+                matching_dct,  # type: ignore[arg-type]
+                reuse_mode=reuse_mode,
+            )
         return self._network.metadata.bkl_solver(
             matching_dct=matching_dct,
             env_pressure=env_pressure,
@@ -201,15 +233,22 @@ class _RayNetworkActor:
 
     async def build_channels_for_matching(
         self,
-        matching_dct: dict[tuple[str, bool], np.ndarray],
+        matching_dct: dict[tuple[str, bool], np.ndarray | int],
     ) -> list[ChannelRate]:
         """Build :class:`ChannelRate` list for ``matching_dct`` in 1 RPC."""
-        reuse_mode = str(
-            getattr(self._config.event, "reuse_mode", "subgraph")
-        ).lower()
-        nmatched_override = compute_bkl_nmatched_override(
-            self._network, matching_dct, reuse_mode=reuse_mode
+        has_arrays = any(
+            not isinstance(v, int | np.integer) for v in matching_dct.values()
         )
+        nmatched_override = None
+        if has_arrays:
+            reuse_mode = str(
+                getattr(self._config.event, "reuse_mode", "subgraph")
+            ).lower()
+            nmatched_override = compute_bkl_nmatched_override(
+                self._network,
+                matching_dct,  # type: ignore[arg-type]
+                reuse_mode=reuse_mode,
+            )
         return self._network.metadata.build_channels(
             matching_dct, nmatched_override=nmatched_override
         )
@@ -278,15 +317,27 @@ class _RayNetworkActor:
 
     def _collect_cached_clusters(
         self,
-        graphs: dict[Any, Cluster | System],
+        graphs: dict[Any, Cluster | System] | list[tuple[str, str]],
     ) -> dict[Any, Cluster | System]:
         found: dict[Any, Cluster | System] = {}
+        if isinstance(graphs, list):
+            for key, kind in graphs:
+                if not self._network.contain_sysgraph(key, kind):
+                    continue
+                cached = self._network.read_sysgraph(key, kind, False)
+                if (kind == "cluster" and isinstance(cached, Cluster)) or (
+                    kind == "system"
+                    and isinstance(cached, System)
+                    and system_is_ready_for_exploration(self._config, cached)
+                ):
+                    found[key] = cached
+            return found
         for key, graph in graphs.items():
             cached = self._network.object_has_been_optimized(graph)
-            if isinstance(cached, Cluster):
-                found[key] = cached
-            elif isinstance(cached, System) and system_is_ready_for_exploration(
-                self._config, cached
+            if (
+                isinstance(cached, Cluster)
+                or isinstance(cached, System)
+                and system_is_ready_for_exploration(self._config, cached)
             ):
                 found[key] = cached
         return found
@@ -395,14 +446,19 @@ class _RayNetworkActor:
 
     async def prepare_exploration_batch(
         self,
-        graphs: dict[Any, Cluster | System],
+        graphs: dict[Any, Cluster | System] | list[tuple[str, str]],
         known_event_keys: set[str] | list[str] | None = None,
         known_gas_keys: set[str] | list[str] | None = None,
     ) -> tuple[dict[Any, Cluster | System], dict[str, Any]]:
         """Fuse cluster optimization cache check and exploration snapshot."""
         cached = self._collect_cached_clusters(graphs)
+        ck_list = (
+            [k for k, _ in graphs]
+            if isinstance(graphs, list)
+            else list(graphs.keys())
+        )
         snapshot = self._build_exploration_snapshot(
-            list(graphs.keys()),
+            ck_list,
             known_event_keys=known_event_keys,
             known_gas_keys=known_gas_keys,
         )
@@ -424,19 +480,202 @@ class _RayNetworkActor:
         self._network.persistence()
         return cov_map
 
+    def _apply_batch_write_sysgraph(
+        self, item: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Handle a ``write_sysgraph`` entry inside ``record_attempt_batch``."""
+        is_new = self._network.write_sysgraph(item["graph"], item["type"])
+        ck_sm = item.get("cluster_key") or (
+            item["graph"].get_key_for_metadata(False)
+        )
+        if (
+            item["type"] in ("cluster", "system")
+            and item.get("soft_modes") is not None
+        ):
+            self._network.set_cluster_soft_modes(
+                ck_sm, item["soft_modes"], persist=False
+            )
+        ack_item: dict[str, Any] = {
+            "op": "write_sysgraph",
+            "is_new": is_new,
+            "cluster_key": ck_sm,
+        }
+        if item.get("include_snapshot"):
+            ack_item["snapshot"] = self._build_exploration_snapshot(
+                [ck_sm],
+                known_event_keys=list(self._network.metadata.table.key_rxn),
+                known_gas_keys=list(self._network.db_gas.keys()),
+            )
+        return ack_item
+
+    def _apply_batch_audit_toggle(
+        self,
+        op: str,
+        item: dict[str, Any],
+        stopped_in_batch: dict[str, int | None],
+    ) -> dict[str, Any]:
+        """Handle ``ip_sps_audit`` or ``pre_ts_vib_audit`` inside a batch."""
+        ck = item["cluster_key"]
+        item_dir = item.get("dir_id")
+        if ck in stopped_in_batch and (
+            item_dir is None or stopped_in_batch[ck] != item_dir
+        ):
+            return {
+                "op": op,
+                "cluster_key": ck,
+                "disabled": False,
+                "skipped": True,
+            }
+        fp_flag = bool(item["is_false_positive"])
+        disabled = (
+            self._network.record_ip_sps_audit(
+                ck, is_false_positive=fp_flag, persist=False
+            )
+            if op == "ip_sps_audit"
+            else self._network.record_pre_ts_vib_audit(
+                ck, is_false_positive=fp_flag, persist=False
+            )
+        )
+        return {"op": op, "cluster_key": ck, "disabled": disabled}
+
+    def _apply_batch_close(
+        self,
+        item: dict[str, Any],
+        stopped_in_batch: dict[str, int | None],
+        *,
+        confidence: float,
+        stopping_rule: Any,
+        taw_ev: float | None,
+    ) -> dict[str, Any]:
+        """Handle ``close_batch`` inside ``record_attempt_batch``."""
+        ck = item["cluster_key"]
+        if ck in stopped_in_batch:
+            return {
+                "op": "close_batch",
+                "cluster_key": ck,
+                "new_in_batch": 0,
+                "finished": True,
+                "skipped": True,
+            }
+        new_in_batch = self._network.close_cluster_batch(ck, persist=False)
+        defer_stop = bool(
+            item.get("defer_stop_on_zero", False) and new_in_batch == 0
+        )
+        finished = False
+        cov = None
+        if not defer_stop and self._network.exploration_can_be_finished(
+            confidence=confidence,
+            cluster_key=ck,
+            stopping_rule=stopping_rule,
+        ):
+            finished = True
+            stopped_in_batch[ck] = item.get("dir_id")
+            cov = self._network.coverage_stats(ck, taw_ev=taw_ev)
+        return {
+            "op": "close_batch",
+            "cluster_key": ck,
+            "batch_id": item.get("batch_id"),
+            "new_in_batch": new_in_batch,
+            "finished": finished,
+            "stop_dir_id": item.get("dir_id"),
+            "coverage": cov,
+            "known_sps": self._network.scheduler.get_known_sps(ck),
+            "min_ea_ev": self._network.get_cluster_min_ea(ck),
+        }
+
+    def _apply_batch_found(
+        self,
+        item: dict[str, Any],
+        stopped_in_batch: dict[str, int | None],
+        *,
+        confidence: float,
+        stopping_rule: Any,
+        taw_ev: float | None,
+        taw_buf_ev: float,
+    ) -> dict[str, Any]:
+        """Handle ``found`` inside ``record_attempt_batch`` (Strategy 1)."""
+        ck = item["for_cluster"]
+        kind: AttemptKind = item.get("kind", "dimer")
+        if kind == "dimer" and ck in stopped_in_batch:
+            audit: AttemptAuditRecord | None = item.get("audit")
+            if audit is not None:
+                audit.is_late = True
+                self._network.record_audit(audit)
+            return {
+                "op": "found",
+                "cluster_key": ck,
+                "dir_id": item.get("dir_id"),
+                "is_late": True,
+                "is_new": False,
+                "finished": False,
+            }
+        label = self._network.found(
+            item.get("event"),
+            for_gas=item.get("for_gas"),
+            for_cluster=ck,
+            for_system=item.get("for_system"),
+            persist=False,
+            kind=kind,
+            already_simplified=bool(item.get("already_simplified", False)),
+            matched_event_hash=item.get("matched_event_hash"),
+            is_early=bool(item.get("is_early", False)),
+            is_pre_vib=bool(item.get("is_pre_vib", False)),
+            is_pre_ts_vib=bool(item.get("is_pre_ts_vib", False)),
+            is_high_barrier=bool(item.get("is_high_barrier", False)),
+            ea_ev=item.get("ea_ev"),
+            taw_ev=taw_ev if kind == "dimer" else None,
+            buffer_ev=taw_buf_ev if kind == "dimer" else 0.0,
+            ts_disp_flat=item.get("ts_disp_flat"),
+            ts_mode_flat=item.get("ts_mode_flat"),
+            audit=item.get("audit"),
+        )
+        if kind == "dimer" and item.get("dir_id") is not None:
+            self._network.advance_cluster_dir_id(
+                ck, int(item["dir_id"]) + 1, persist=False
+            )
+        ev = item.get("event")
+        ev_hash = (
+            str(item["matched_event_hash"])
+            if item.get("matched_event_hash") is not None
+            else (ev.hash if isinstance(ev, EventBase) else "")
+        )
+        finished = False
+        cov = None
+        if kind == "dimer" and item.get("check_finish", True):
+            finished = self._network.exploration_can_be_finished(
+                confidence=confidence,
+                cluster_key=ck,
+                stopping_rule=stopping_rule,
+            )
+            if finished:
+                stopped_in_batch[ck] = item.get("dir_id")
+                cov = self._network.coverage_stats(ck, taw_ev=taw_ev)
+        fp = (
+            self._network.get_event_fingerprint(ev_hash)
+            if ev_hash and label.startswith("new")
+            else None
+        )
+        return {
+            "op": "found",
+            "cluster_key": ck,
+            "dir_id": item.get("dir_id"),
+            "label": label,
+            "event_hash": ev_hash,
+            "is_new": label.startswith("new"),
+            "is_late": False,
+            "finished": finished,
+            "stop_dir_id": item.get("dir_id") if finished else None,
+            "coverage": cov,
+            "fingerprint": fp,
+        }
+
     async def record_attempt_batch(
         self,
         items: list[dict[str, Any]],
         *,
         persist: bool = False,
     ) -> list[dict[str, Any]]:
-        """Atomically apply an ordered batch of exploration updates.
-
-        Enforces Strategy 1 atomically inside the batch: if a cluster hits its
-        stopping condition at ``dir_id = k``, any subsequent ``dimer`` items
-        for that cluster in the same batch are demoted to ``is_late=True`` and
-        logged only to ``attempts.jsonl`` without mutating the DB or counters.
-        """
+        """Atomically apply an ordered batch of exploration updates."""
         taw_ev, taw_buf_ev = effective_taw_ev(
             self._config.exploration,
             float(self._config.event.temperature),
@@ -452,20 +691,7 @@ class _RayNetworkActor:
             for item in items:
                 op = item["op"]
                 if op == "write_sysgraph":
-                    is_new = self._network.write_sysgraph(
-                        item["graph"], item["type"]
-                    )
-                    if (
-                        item["type"] in ("cluster", "system")
-                        and item.get("soft_modes") is not None
-                    ):
-                        ck_sm = item.get("cluster_key") or (
-                            item["graph"].get_key_for_metadata(False)
-                        )
-                        self._network.set_cluster_soft_modes(
-                            ck_sm, item["soft_modes"], persist=False
-                        )
-                    acks.append({"op": op, "is_new": is_new})
+                    acks.append(self._apply_batch_write_sysgraph(item))
                 elif op == "audit_only":
                     self._network.record_audit(item["audit"])
                     acks.append({"op": op})
@@ -473,113 +699,26 @@ class _RayNetworkActor:
                     ck = item["cluster_key"]
                     if ck in stopped_in_batch:
                         acks.append({"op": op, "skipped": True})
-                        continue
-                    self._network.advance_cluster_dir_id(
-                        ck,
-                        int(item["next_dir_id"]),
-                        persist=False,
-                    )
-                    acks.append({"op": op})
-                elif op == "ip_sps_audit":
-                    ck = item["cluster_key"]
-                    item_dir = item.get("dir_id")
-                    if ck in stopped_in_batch and (
-                        item_dir is None or stopped_in_batch[ck] != item_dir
-                    ):
-                        acks.append(
-                            {
-                                "op": op,
-                                "cluster_key": ck,
-                                "disabled": False,
-                                "skipped": True,
-                            }
+                    else:
+                        self._network.advance_cluster_dir_id(
+                            ck, int(item["next_dir_id"]), persist=False
                         )
-                        continue
-                    disabled = self._network.record_ip_sps_audit(
-                        ck,
-                        is_false_positive=bool(item["is_false_positive"]),
-                        persist=False,
-                    )
+                        acks.append({"op": op})
+                elif op in ("ip_sps_audit", "pre_ts_vib_audit"):
                     acks.append(
-                        {
-                            "op": op,
-                            "cluster_key": ck,
-                            "disabled": disabled,
-                        }
-                    )
-                elif op == "pre_ts_vib_audit":
-                    ck = item["cluster_key"]
-                    item_dir = item.get("dir_id")
-                    if ck in stopped_in_batch and (
-                        item_dir is None or stopped_in_batch[ck] != item_dir
-                    ):
-                        acks.append(
-                            {
-                                "op": op,
-                                "cluster_key": ck,
-                                "disabled": False,
-                                "skipped": True,
-                            }
+                        self._apply_batch_audit_toggle(
+                            op, item, stopped_in_batch
                         )
-                        continue
-                    disabled = self._network.record_pre_ts_vib_audit(
-                        ck,
-                        is_false_positive=bool(item["is_false_positive"]),
-                        persist=False,
-                    )
-                    acks.append(
-                        {
-                            "op": op,
-                            "cluster_key": ck,
-                            "disabled": disabled,
-                        }
                     )
                 elif op == "close_batch":
-                    ck = item["cluster_key"]
-                    if ck in stopped_in_batch:
-                        acks.append(
-                            {
-                                "op": op,
-                                "cluster_key": ck,
-                                "new_in_batch": 0,
-                                "finished": True,
-                                "skipped": True,
-                            }
-                        )
-                        continue
-                    new_in_batch = self._network.close_cluster_batch(
-                        ck, persist=False
-                    )
-                    defer_stop = bool(
-                        item.get("defer_stop_on_zero", False)
-                        and new_in_batch == 0
-                    )
-                    finished = False
-                    cov = None
-                    if (
-                        not defer_stop
-                        and self._network.exploration_can_be_finished(
-                            confidence=confidence,
-                            cluster_key=ck,
-                            stopping_rule=stopping_rule,
-                        )
-                    ):
-                        finished = True
-                        stopped_in_batch[ck] = item.get("dir_id")
-                        cov = self._network.coverage_stats(ck, taw_ev=taw_ev)
                     acks.append(
-                        {
-                            "op": op,
-                            "cluster_key": ck,
-                            "new_in_batch": new_in_batch,
-                            "finished": finished,
-                            "stop_dir_id": item.get("dir_id"),
-                            "coverage": cov,
-                            "known_sps": self._network.scheduler.get_known_sps(
-                                ck
-                            ),
-                            "min_ea_ev": self._network.get_cluster_min_ea(ck),
-                        }
+                        self._apply_batch_close(
+                            item,
+                            stopped_in_batch,
+                            confidence=confidence,
+                            stopping_rule=stopping_rule,
+                            taw_ev=taw_ev,
+                        )
                     )
                 elif op == "add_adsorption":
                     self._network.mark_adsorption_done(
@@ -590,92 +729,15 @@ class _RayNetworkActor:
                     self._network.mark_bulk_done(item["label"], persist=False)
                     acks.append({"op": op, "label": item["label"]})
                 elif op == "found":
-                    ck = item["for_cluster"]
-                    kind: AttemptKind = item.get("kind", "dimer")
-                    if kind == "dimer" and ck in stopped_in_batch:
-                        audit: AttemptAuditRecord | None = item.get("audit")
-                        if audit is not None:
-                            audit.is_late = True
-                            self._network.record_audit(audit)
-                        acks.append(
-                            {
-                                "op": op,
-                                "cluster_key": ck,
-                                "dir_id": item.get("dir_id"),
-                                "is_late": True,
-                                "is_new": False,
-                                "finished": False,
-                            }
-                        )
-                        continue
-                    label = self._network.found(
-                        item.get("event"),
-                        for_gas=item.get("for_gas"),
-                        for_cluster=ck,
-                        for_system=item.get("for_system"),
-                        persist=False,
-                        kind=kind,
-                        already_simplified=bool(
-                            item.get("already_simplified", False)
-                        ),
-                        matched_event_hash=item.get("matched_event_hash"),
-                        is_early=bool(item.get("is_early", False)),
-                        is_pre_vib=bool(item.get("is_pre_vib", False)),
-                        is_pre_ts_vib=bool(item.get("is_pre_ts_vib", False)),
-                        is_high_barrier=bool(
-                            item.get("is_high_barrier", False)
-                        ),
-                        ea_ev=item.get("ea_ev"),
-                        taw_ev=taw_ev if kind == "dimer" else None,
-                        buffer_ev=taw_buf_ev if kind == "dimer" else 0.0,
-                        ts_disp_flat=item.get("ts_disp_flat"),
-                        ts_mode_flat=item.get("ts_mode_flat"),
-                        audit=item.get("audit"),
-                    )
-                    if kind == "dimer" and item.get("dir_id") is not None:
-                        self._network.advance_cluster_dir_id(
-                            ck, int(item["dir_id"]) + 1, persist=False
-                        )
-                    ev = item.get("event")
-                    ev_hash = (
-                        str(item["matched_event_hash"])
-                        if item.get("matched_event_hash") is not None
-                        else (ev.hash if isinstance(ev, EventBase) else "")
-                    )
-                    finished = False
-                    cov = None
-                    if kind == "dimer" and item.get("check_finish", True):
-                        finished = self._network.exploration_can_be_finished(
-                            confidence=confidence,
-                            cluster_key=ck,
-                            stopping_rule=stopping_rule,
-                        )
-                        if finished:
-                            stopped_in_batch[ck] = item.get("dir_id")
-                            cov = self._network.coverage_stats(
-                                ck, taw_ev=taw_ev
-                            )
-                    fp = (
-                        self._network.get_event_fingerprint(ev_hash)
-                        if ev_hash and label.startswith("new")
-                        else None
-                    )
                     acks.append(
-                        {
-                            "op": op,
-                            "cluster_key": ck,
-                            "dir_id": item.get("dir_id"),
-                            "label": label,
-                            "event_hash": ev_hash,
-                            "is_new": label.startswith("new"),
-                            "is_late": False,
-                            "finished": finished,
-                            "stop_dir_id": (
-                                item.get("dir_id") if finished else None
-                            ),
-                            "coverage": cov,
-                            "fingerprint": fp,
-                        }
+                        self._apply_batch_found(
+                            item,
+                            stopped_in_batch,
+                            confidence=confidence,
+                            stopping_rule=stopping_rule,
+                            taw_ev=taw_ev,
+                            taw_buf_ev=taw_buf_ev,
+                        )
                     )
                 else:
                     raise ValueError(f"Unknown batch op: {op!r}")
@@ -832,6 +894,7 @@ class _RayNetworkActor:
         self,
         system: System,
         gas_lst: list[Gas],
+        active_mask: np.ndarray | None = None,
     ) -> tuple[dict[tuple[bool, int, str], Cluster], float]:
         """Enumerate clusters with the ITLEE pass on the owned registry."""
         result = find_clusters(
@@ -840,6 +903,7 @@ class _RayNetworkActor:
             gas_lst,
             None,
             equivalence=self._network.equivalence,
+            active_mask=active_mask,
         )
         self._network.persistence_equivalence()
         return result
@@ -942,5 +1006,21 @@ RayNetworkActorHandle = ActorProxy[_RayNetworkActor]
 
 
 def create_network_actor(config: Config) -> RayNetworkActorHandle:
-    """Create the reaction-network actor for one Ray run."""
+    """Create the reaction-network actor pinned to the local driver node."""
+    if ray.is_initialized() and hasattr(RayNetworkActor, "options"):
+        try:
+            node_id = ray.get_runtime_context().get_node_id()
+            if node_id:
+                from ray.util.scheduling_strategies import (
+                    NodeAffinitySchedulingStrategy,
+                )
+
+                return RayNetworkActor.options(
+                    scheduling_strategy=NodeAffinitySchedulingStrategy(
+                        node_id=node_id,
+                        soft=False,
+                    )
+                ).remote(config)  # type: ignore[return-value]
+        except Exception:
+            pass
     return RayNetworkActor.remote(config)

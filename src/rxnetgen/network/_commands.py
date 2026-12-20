@@ -1,3 +1,4 @@
+import json
 import pathlib
 from typing import Annotated
 
@@ -6,8 +7,8 @@ import typer
 from ase import Atoms
 from ase.visualize import view as _ase_view
 
-from rxnetgen.network import ReactionNetwork as Net
 from graphatoms.system import SysGraph
+from rxnetgen.network import ReactionNetwork as Net
 
 __p_help__ = "Path to the network directory."
 Path = Annotated[str, typer.Option("--path", "-p", help=__p_help__)]
@@ -15,6 +16,33 @@ pd.set_option("display.max_colwidth", None)  # don't truncate cell contents
 pd.set_option("display.max_columns", None)  # show all columns
 pd.set_option("display.max_rows", None)  # show all rows
 pd.set_option("display.width", None)  # don't wrap lines
+
+
+def _detect_db_format(path: str | pathlib.Path, default: str = "dir") -> str:
+    """Detect stored ``db_format`` from metadata or database files on disk."""
+    p = pathlib.Path(path)
+    meta_file = p / "metadata-basic.json"
+    if meta_file.is_file():
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+            fmt = str(data.get("db_format", "")).strip().lower()
+            if fmt and fmt != "dir":
+                return fmt
+        except Exception:
+            pass
+    if any(p.glob("*.h5")) or any(p.glob("*.hdf5")):
+        return "h5"
+    if any(p.glob("*.sqlite")) or any(p.glob("*.db")):
+        return "sqlite"
+    return default
+
+
+def _open_network(path: str | pathlib.Path, fmt: str | None = None) -> Net:
+    p = pathlib.Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Network directory {p} does not exist.")
+    eff_fmt = fmt if fmt is not None else _detect_db_format(p)
+    return Net(p, restart=True, format=eff_fmt)
 
 
 # --------------
@@ -25,9 +53,8 @@ main = typer.Typer(no_args_is_help=True)
 
 @main.command()
 def summary(path: Path = ".") -> None:
-    assert pathlib.Path(path).exists()
-    net = Net(path, restart=True, format="dir")
-    print(net.summary())
+    with _open_network(path) as net:
+        print(net.summary())
 
 
 @main.command(no_args_is_help=True)
@@ -40,17 +67,35 @@ def merge(
     ],
     path: Path = "./event",
     db_format: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--db-format",
             "-f",
-            help="Database format in the network.",
+            help="Target database format (dir, h5, sqlite).",
         ),
-    ] = "dir",
+    ] = None,
 ) -> None:
-    assert db_format == "dir", "Only `dir` format is supported now."
-    lst = [Net(p, restart=True, format=db_format) for p in args]
-    Net.merge(*lst, new_path=path)
+    lst = [_open_network(p) for p in args]
+    try:
+        target_fmt = (
+            db_format
+            if db_format is not None
+            else (lst[0].metadata.basic.db_format if lst else "dir")
+        )
+        if target_fmt not in (
+            "dir",
+            "directory",
+            "folder",
+            "h5",
+            "hdf5",
+            "sqlite",
+        ):
+            raise ValueError(f"Unsupported db_format: {target_fmt!r}")
+        merged = Net.merge(*lst, new_path=path, new_format=target_fmt)
+        merged.close()
+    finally:
+        for net in lst:
+            net.close()
 
 
 # ----------------
@@ -62,7 +107,7 @@ main.add_typer(show, name="show")
 
 @show.command(name="reaction")
 def show_reaction(arg: str, path: Path = ".") -> tuple[int, Net]:
-    net = Net(path, restart=True, format="dir")
+    net = _open_network(path)
     df = net.metadata.table.dataframe
     try:
         i = int(arg)
@@ -74,19 +119,18 @@ def show_reaction(arg: str, path: Path = ".") -> tuple[int, Net]:
 
 @show.command()
 def table(path: Path = ".") -> None:
-    assert pathlib.Path(path).exists()
-    net = Net(path, restart=True, format="dir")
-    df = net.metadata.table.dataframe
-    cols = [
-        "key_rxn",
-        "Ea_forword",
-        "rate_forword",
-        "rate_reversed",
-        "Ea_reversed",
-        "count",
-        "dE",
-    ]
-    print(df[cols])
+    with _open_network(path) as net:
+        df = net.metadata.table.dataframe
+        cols = [
+            "key_rxn",
+            "Ea_forword",
+            "rate_forword",
+            "rate_reversed",
+            "Ea_reversed",
+            "count",
+            "dE",
+        ]
+        print(df[cols])
 
 
 # ----------------
@@ -127,14 +171,12 @@ def view_structure(
                 [SysGraph.read_npz(i).to_ase() for i in matched_files]
             )
     name = name_or_path
-
-    assert pathlib.Path(path).exists()
-    net = Net(path, restart=True, format="dir")
     atoms: Atoms | None = None
-    for type in ("gas", "ts", "minima", "cluster", "system"):
-        if net.contain_sysgraph(name, type=type):
-            atoms = net.read_atoms(name, type=type)
-            break
+    with _open_network(path) as net:
+        for type in ("gas", "ts", "minima", "cluster", "system"):
+            if net.contain_sysgraph(name, type=type):
+                atoms = net.read_atoms(name, type=type)
+                break
     if atoms is None:
         raise ValueError(f"structure {name} is not in the database.")
     return _ase_view(atoms)

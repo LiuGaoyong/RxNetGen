@@ -49,7 +49,7 @@ from rxnetgen.runner.common._helper import (
     pattern_can_match_system,
     system_match_signature,
 )
-from rxnetgen.runner.otfkmc import OTFKMC
+from rxnetgen.runner import OTFKMC
 from rxnetgen.runner.ray._tasks import actor_call
 from rxnetgen.runner.ray.otfkmc import RayOTFKMC
 from rxnetgen.runner.ray.rxngen import RayReactionNetworkGenerator

@@ -63,26 +63,35 @@ def _check_ip_sps_match(
     ):
         return None, None
     cos_vals = sp_dR_unit @ (dR_free / norm_dR)
-    best_idx = int(np.argmax(cos_vals))
-    best_cos = float(np.clip(cos_vals[best_idx], -1.0, 1.0))
-    if best_cos < cos_thresh:
+    cand_idxs = np.flatnonzero(cos_vals >= cos_thresh)
+    if cand_idxs.size == 0:
         return None, None
-    if (
+    cand_idxs = cand_idxs[np.argsort(cos_vals[cand_idxs])[::-1]]
+
+    cm_unit: np.ndarray | None = None
+    has_modes = (
         sp_modes_unit is not None
         and sp_modes_unit.shape == sp_dR_unit.shape
         and cur_eigenmode is not None
-    ):
-        ref_m = sp_modes_unit[best_idx]
-        if float(np.linalg.norm(ref_m)) > 0.5:
-            cm = np.asarray(cur_eigenmode, dtype=float)[mask_arr].reshape(-1)
-            cm_n = float(np.linalg.norm(cm))
-            if (
-                cm_n <= 1e-12
-                or abs(float(np.dot(ref_m, cm / cm_n))) < ip_sps_mode_cos_min
+    )
+    if has_modes and cur_eigenmode is not None:
+        cm = np.asarray(cur_eigenmode, dtype=float)[mask_arr].reshape(-1)
+        cm_n = float(np.linalg.norm(cm))
+        if cm_n > 1e-12:
+            cm_unit = cm / cm_n
+
+    for idx_i in cand_idxs.tolist():
+        best_cos = float(np.clip(cos_vals[idx_i], -1.0, 1.0))
+        if has_modes and sp_modes_unit is not None:
+            ref_m = sp_modes_unit[idx_i]
+            if float(np.linalg.norm(ref_m)) > 0.5 and (
+                cm_unit is None
+                or abs(float(np.dot(ref_m, cm_unit))) < ip_sps_mode_cos_min
             ):
-                return None, None
-    angle_deg = float(np.rad2deg(np.arccos(best_cos)))
-    return str(sp_hashes[best_idx]), angle_deg
+                continue
+        angle_deg = float(np.rad2deg(np.arccos(best_cos)))
+        return str(sp_hashes[idx_i]), angle_deg
+    return None, None
 
 
 def _resolve_saddle_masks(
@@ -173,6 +182,49 @@ def _free_fmax(forces: np.ndarray, mask_arr: np.ndarray) -> float:
     return float(np.max(np.linalg.norm(free_f, axis=1)))
 
 
+def _project_lanczos_translations(
+    vec: np.ndarray,
+    *,
+    n_free: int,
+    natoms: int,
+) -> np.ndarray:
+    """Remove net Cartesian translation when all atoms in ``atoms`` are free."""
+    if n_free != natoms or natoms <= 1:
+        return vec
+    v3 = vec.reshape(-1, 3)
+    return (v3 - v3.mean(axis=0, keepdims=True)).reshape(-1)
+
+
+def _init_lanczos_unit_vector(
+    init_vec: np.ndarray | None,
+    free_idx: np.ndarray,
+    natoms: int,
+) -> np.ndarray:
+    """Construct normalized starting Krylov vector on ``free_idx``."""
+    d = 3 * len(free_idx)
+    n_free = len(free_idx)
+    rng_init = np.random.default_rng(0)
+    if init_vec is None:
+        q = rng_init.standard_normal(d)
+    else:
+        arr = np.asarray(init_vec, dtype=float)
+        q = (
+            arr[free_idx].reshape(-1).copy()
+            if arr.shape == (natoms, 3)
+            else arr.reshape(-1).copy()
+        )
+        if q.size != d or float(np.linalg.norm(q)) <= 1e-12:
+            q = rng_init.standard_normal(d)
+    q = _project_lanczos_translations(q, n_free=n_free, natoms=natoms)
+    q_norm = float(np.linalg.norm(q))
+    if q_norm <= 1e-12:
+        q = _project_lanczos_translations(
+            rng_init.standard_normal(d), n_free=n_free, natoms=natoms
+        )
+        q_norm = float(np.linalg.norm(q))
+    return q / max(q_norm, 1e-12)
+
+
 def lanczos_min_mode(
     atoms: Atoms,
     calc: Calculator,
@@ -185,35 +237,12 @@ def lanczos_min_mode(
     tol: float = 1e-2,
     central_fd: bool = False,
 ) -> tuple[float, np.ndarray, int]:
-    """Estimate lowest Cartesian Hessian eigenvalue & eigenvector via Lanczos.
-
-    Computes Hessian-vector products via finite differences of forces on the
-    free subspace selected by ``mask_arr`` using two-pass modified Gram-Schmidt
-    reorthogonalization.
-
-    Args:
-        atoms: Configuration at which to evaluate the lowest curvature mode.
-        calc: ASE calculator providing forces.
-        mask_arr: Boolean array of shape ``(natoms,)`` marking free atoms.
-        init_vec: Optional initial direction of shape ``(natoms, 3)`` or
-            ``(3 * n_free,)``.
-        f0: Optional precomputed raw forces at ``atoms`` of shape
-            ``(natoms, 3)`` to save one force evaluation.
-        fd_step: Finite-difference displacement in Angstrom.
-        max_iter: Maximum Krylov subspace dimension.
-        tol: Convergence tolerance on the Lanczos Ritz residual.
-        central_fd: Use central differences (2 force calls per iteration)
-            instead of forward differences (1 force call per iteration).
-
-    Returns:
-        ``(curvature, eigenmode, n_force_calls)`` where ``curvature`` is the
-        lowest Hessian eigenvalue (eV / Angstrom^2) and ``eigenmode`` is a
-        unit-norm ``(natoms, 3)`` array zeroed outside ``mask_arr``.
-    """
+    """Estimate lowest Hessian eigenpair via Lanczos."""
     mask = np.asarray(mask_arr, dtype=bool)
     free_idx = np.flatnonzero(mask)
     natoms = len(atoms)
-    d = 3 * len(free_idx)
+    n_free = len(free_idx)
+    d = 3 * n_free
     if d == 0:
         return 0.0, np.zeros((natoms, 3), dtype=float), 0
 
@@ -231,24 +260,12 @@ def lanczos_min_mode(
         f0_full = np.asarray(f0, dtype=float)
     f0_free = f0_full[free_idx].reshape(-1)
 
-    if init_vec is None:
-        q = np.ones(d, dtype=float)
-    else:
-        arr = np.asarray(init_vec, dtype=float)
-        if arr.shape == (natoms, 3):
-            q = arr[free_idx].reshape(-1).copy()
-        else:
-            q = arr.reshape(-1).copy()
-        if q.size != d or float(np.linalg.norm(q)) <= 1e-12:
-            q = np.ones(d, dtype=float)
-    q = q / float(np.linalg.norm(q))
-
+    q = _init_lanczos_unit_vector(init_vec, free_idx, natoms)
     step = float(fd_step)
     k_max = max(1, min(int(max_iter), d))
     basis: list[np.ndarray] = [q]
     alphas: list[float] = []
     betas: list[float] = []
-
     curv = 0.0
     v_min = q.copy()
 
@@ -265,27 +282,24 @@ def lanczos_min_mode(
                 free_idx
             ].reshape(-1)
             n_calls += 1
-            # H q = -dF/dx q ~= -(F(x+dq) - F(x-dq)) / (2 d)
             w = -(f_plus - f_minus) / (2.0 * step)
         else:
             w = -(f_plus - f0_free) / step
 
         alpha_k = float(np.dot(qk, w))
         alphas.append(alpha_k)
-
         r = w - alpha_k * qk
         if k > 0:
             r = r - betas[k - 1] * basis[k - 1]
-        # Two-pass modified Gram-Schmidt preserves full orthogonality.
+        r = _project_lanczos_translations(r, n_free=n_free, natoms=natoms)
         for _ in range(2):
             for qj in basis:
                 r = r - float(np.dot(qj, r)) * qj
+            r = _project_lanczos_translations(r, n_free=n_free, natoms=natoms)
         beta_k = float(np.linalg.norm(r))
 
         if k == 0:
-            curv = alpha_k
-            v_min = qk.copy()
-            resid = beta_k
+            curv, v_min, resid = alpha_k, qk.copy(), beta_k
         else:
             evals, evecs = eigh_tridiagonal(
                 np.asarray(alphas, dtype=float),
@@ -293,17 +307,18 @@ def lanczos_min_mode(
             )
             curv = float(evals[0])
             coeffs = evecs[:, 0]
-            v_min = np.zeros(d, dtype=float)
-            for j, c in enumerate(coeffs):
-                v_min += float(c) * basis[j]
+            v_min = sum(
+                (float(c) * basis[j] for j, c in enumerate(coeffs)),
+                start=np.zeros(d, dtype=float),
+            )
             v_norm = float(np.linalg.norm(v_min))
             if v_norm > 1e-12:
                 v_min /= v_norm
             resid = abs(beta_k * float(coeffs[-1]))
 
-        if beta_k <= 1e-12:
-            break
-        if k >= 1 and resid <= float(tol) * max(1.0, abs(curv)):
+        if beta_k <= 1e-12 or (
+            k >= 1 and resid <= float(tol) * max(1.0, abs(curv))
+        ):
             break
         if k + 1 < k_max:
             betas.append(beta_k)
@@ -327,7 +342,8 @@ class _LBFGSTranslator:
     ) -> None:
         self._memory = max(1, int(memory))
         self._max_step = float(max_step)
-        self._h0 = 1.0 / max(1e-3, float(initial_curvature))
+        self._base_h0 = 1.0 / max(1e-3, float(initial_curvature))
+        self._h0 = self._base_h0
         self._s: deque[np.ndarray] = deque(maxlen=self._memory)
         self._y: deque[np.ndarray] = deque(maxlen=self._memory)
         self._rho: deque[float] = deque(maxlen=self._memory)
@@ -353,10 +369,24 @@ class _LBFGSTranslator:
                 self._s.append(sk)
                 self._y.append(yk)
                 self._rho.append(1.0 / sy)
+                self._h0 = self._base_h0
             elif sy <= 0.0:
                 self._s.clear()
                 self._y.clear()
                 self._rho.clear()
+                # Bound adaptive secant scaling tightly around base_h0 so mode
+                # sign flips near a saddle crest never overshoot into a basin.
+                if yy > 1e-6:
+                    ss = float(np.dot(sk, sk))
+                    self._h0 = float(
+                        np.clip(
+                            np.sqrt(ss / yy),
+                            self._base_h0,
+                            min(0.05, 2.5 * self._base_h0),
+                        )
+                    )
+                else:
+                    self._h0 = self._base_h0
 
         q = g.copy()
         a_list: list[float] = []
@@ -503,6 +533,50 @@ def _prepare_initial_displacement(
     return disp
 
 
+def _prepare_lanczos_initial_state(
+    work: Atoms,
+    calc: Calculator,
+    disp_mask: np.ndarray,
+    free_idx: np.ndarray,
+    snap_constraints: list[Any],
+    *,
+    displacement: np.ndarray | None,
+    init_mode: np.ndarray | None,
+    apply_displacement: bool,
+    random_seed: int | None,
+    record_trajectory: bool,
+) -> tuple[list[Atoms], np.ndarray | None]:
+    """Initialize starting snapshot and displaced coordinates for Lanczos."""
+    calc.reset()
+    if record_trajectory:
+        e0, f0 = _eval_energy_forces(work, calc)
+        data = [
+            _snapshot_atoms(work, e0, f0, np.inf, constraints=snap_constraints)
+        ]
+    else:
+        target = work.copy()
+        if snap_constraints:
+            target.set_constraint([c.copy() for c in snap_constraints])
+        target.info["dimer_curvature"] = np.inf
+        data = [target]
+
+    if apply_displacement:
+        disp = _prepare_initial_displacement(
+            work, disp_mask, displacement, random_seed
+        )
+        work.positions[free_idx] += disp[free_idx]
+        cur_mode: np.ndarray | None = (
+            init_mode.copy() if init_mode is not None else disp.copy()
+        )
+    else:
+        cur_mode = (
+            init_mode.copy()
+            if init_mode is not None
+            else (displacement.copy() if displacement is not None else None)
+        )
+    return data, cur_mode
+
+
 def call_lanczos_saddle(
     atoms: Atoms,
     calc: Calculator,
@@ -528,6 +602,7 @@ def call_lanczos_saddle(
     lanczos_max_step: float = 0.2,
     init_mode: np.ndarray | None = None,
     apply_displacement: bool = True,
+    ref_init_pos: np.ndarray | None = None,
     **kwargs,
 ) -> DimerRunResult:
     """Run a native matrix-free Lanczos minimum-mode saddle search."""
@@ -543,50 +618,35 @@ def call_lanczos_saddle(
     work.constraints = []
     work.calc = calc
 
-    init_pos = work.get_positions().copy()
+    init_pos = (
+        np.asarray(ref_init_pos, dtype=float).copy()
+        if ref_init_pos is not None
+        else work.get_positions().copy()
+    )
     cos_thresh = (
         float(np.cos(np.deg2rad(thetacutoff)))
         if thetacutoff > 0 and known_sps is not None
         else 2.0
     )
-
-    translator: _LBFGSTranslator | _FIRETranslator
-    if str(lanczos_translator).lower() == "fire":
-        translator = _FIRETranslator(max_step=lanczos_max_step)
-    else:
-        translator = _LBFGSTranslator(max_step=lanczos_max_step)
+    translator: _LBFGSTranslator | _FIRETranslator = (
+        _FIRETranslator(max_step=lanczos_max_step)
+        if str(lanczos_translator).lower() == "fire"
+        else _LBFGSTranslator(max_step=lanczos_max_step)
+    )
 
     with _count_calculator_calls(calc) as force_calls:
-        calc.reset()
-        if record_trajectory:
-            e0, f0 = _eval_energy_forces(work, calc)
-            data = [
-                _snapshot_atoms(
-                    work, e0, f0, np.inf, constraints=snap_constraints
-                )
-            ]
-        else:
-            target = work.copy()
-            if snap_constraints:
-                target.set_constraint([c.copy() for c in snap_constraints])
-            target.info["dimer_curvature"] = np.inf
-            data = [target]
-
-        if apply_displacement:
-            disp = _prepare_initial_displacement(
-                work, disp_mask, displacement, random_seed
-            )
-            work.positions[free_idx] += disp[free_idx]
-            cur_mode = (
-                init_mode.copy() if init_mode is not None else disp.copy()
-            )
-        else:
-            cur_mode = (
-                init_mode.copy()
-                if init_mode is not None
-                else (displacement.copy() if displacement is not None else None)
-            )
-
+        data, cur_mode = _prepare_lanczos_initial_state(
+            work,
+            calc,
+            disp_mask,
+            free_idx,
+            snap_constraints,
+            displacement=displacement,
+            init_mode=init_mode,
+            apply_displacement=apply_displacement,
+            random_seed=random_seed,
+            record_trajectory=record_trajectory,
+        )
         converged = False
         n_steps = 0
         neg_curv_streak = 0
@@ -615,42 +675,38 @@ def call_lanczos_saddle(
                 max_iter=lanczos_max_iter,
                 tol=lanczos_tol,
             )
-            if cur_mode is not None:
-                prev_v = np.asarray(cur_mode, dtype=float)[free_idx].reshape(-1)
-                new_v = mode_full[free_idx].reshape(-1)
-                if float(np.dot(prev_v, new_v)) < 0.0:
-                    mode_full = -mode_full
+            if cur_mode is not None and (
+                float(
+                    np.dot(
+                        np.asarray(cur_mode, dtype=float)[free_idx].reshape(-1),
+                        mode_full[free_idx].reshape(-1),
+                    )
+                )
+                < 0.0
+            ):
+                mode_full = -mode_full
             cur_mode = mode_full
             final_eigenmode = mode_full.copy()
             final_curvature = float(curv)
 
-            if curv < 0.0:
-                neg_curv_streak += 1
-                if not was_neg:
-                    translator.reset()
-                    was_neg = True
-            else:
-                neg_curv_streak = 0
-                if was_neg:
-                    translator.reset()
-                    was_neg = False
+            is_neg = curv < 0.0
+            neg_curv_streak = neg_curv_streak + 1 if is_neg else 0
+            if is_neg != was_neg:
+                translator.reset()
+                was_neg = is_neg
 
-            fmax_cur = _free_fmax(forces, mask_arr)
-            if fmax_cur <= float(fmax) and curv < 0.0:
+            if _free_fmax(forces, mask_arr) <= float(fmax) and is_neg:
                 converged = True
-                snap = _snapshot_atoms(
+                final_atoms = _snapshot_atoms(
                     work, energy, forces, curv, constraints=snap_constraints
                 )
-                data.append(snap)
-                final_atoms = snap
+                data.append(final_atoms)
                 break
-
             if record_trajectory:
-                snap = _snapshot_atoms(
+                final_atoms = _snapshot_atoms(
                     work, energy, forces, curv, constraints=snap_constraints
                 )
-                data.append(snap)
-                final_atoms = snap
+                data.append(final_atoms)
 
             if (
                 thetacutoff > 0
@@ -680,16 +736,15 @@ def call_lanczos_saddle(
                         break
 
             x_free = cur_pos[free_idx].reshape(-1)
-            f_free = forces[free_idx].reshape(-1)
-            v_free = mode_full[free_idx].reshape(-1)
             f_eff = _effective_saddle_force(
-                f_free,
-                v_free,
+                forces[free_idx].reshape(-1),
+                mode_full[free_idx].reshape(-1),
                 curv,
                 (cur_pos - init_pos)[free_idx].reshape(-1),
             )
-            dx = translator.step(x_free, f_eff)
-            work.positions[free_idx] = (x_free + dx).reshape(-1, 3)
+            work.positions[free_idx] = (
+                x_free + translator.step(x_free, f_eff)
+            ).reshape(-1, 3)
 
         if not converged and not record_trajectory:
             energy, forces = _eval_energy_forces(work, calc)
@@ -876,6 +931,209 @@ class _GPSurrogateCalculator(Calculator):
         self.results = {"energy": e, "forces": forces}
 
 
+def _seed_gpr_initial_points(
+    gp: DerivativeGP,
+    work: Atoms,
+    calc: Calculator,
+    disp_mask: np.ndarray,
+    free_idx: np.ndarray,
+    snap_constraints: list[Any],
+    *,
+    displacement: np.ndarray | None,
+    init_mode: np.ndarray | None,
+    apply_displacement: bool,
+    random_seed: int | None,
+) -> tuple[list[Atoms], np.ndarray | None, float, np.ndarray]:
+    """Evaluate initial GP observations and return ``(data, mode, e, f)``."""
+    calc.reset()
+    e0, f0 = _eval_energy_forces(work, calc)
+    data = [_snapshot_atoms(work, e0, f0, np.inf, constraints=snap_constraints)]
+    gp.add(work.positions[free_idx].reshape(-1), e0, f0[free_idx].reshape(-1))
+
+    if apply_displacement:
+        disp = _prepare_initial_displacement(
+            work, disp_mask, displacement, random_seed
+        )
+        work.positions[free_idx] += disp[free_idx]
+        cur_mode: np.ndarray | None = (
+            init_mode.copy() if init_mode is not None else disp.copy()
+        )
+        e_cur, f_cur = _eval_energy_forces(work, calc)
+        gp.add(
+            work.positions[free_idx].reshape(-1),
+            e_cur,
+            f_cur[free_idx].reshape(-1),
+        )
+        return data, cur_mode, e_cur, f_cur
+
+    cur_mode = (
+        init_mode.copy()
+        if init_mode is not None
+        else (displacement.copy() if displacement is not None else None)
+    )
+    if cur_mode is not None:
+        cn = float(np.linalg.norm(cur_mode[free_idx]))
+        if cn > 1e-12:
+            probe = work.copy()
+            probe.positions[free_idx] += (0.05 / cn) * cur_mode[free_idx]
+            ep, fp = _eval_energy_forces(probe, calc)
+            gp.add(
+                probe.positions[free_idx].reshape(-1),
+                ep,
+                fp[free_idx].reshape(-1),
+            )
+    return data, cur_mode, e0, f0
+
+
+def _run_gpr_inner_surrogate_walk(
+    gp: DerivativeGP,
+    work: Atoms,
+    mask_arr: np.ndarray,
+    free_idx: np.ndarray,
+    init_pos: np.ndarray,
+    cur_mode: np.ndarray | None,
+    *,
+    prev_curv: float,
+    fmax: float,
+    lanczos_max_step: float,
+    lanczos_fd_step: float,
+    lanczos_max_iter: int,
+    gpr_inner_steps: int,
+    gpr_trust_radius: float,
+    gpr_sigma_tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float]:
+    """Walk the fitted GP surrogate surface within ``gpr_trust_radius``."""
+    d = 3 * len(free_idx)
+    gp_calc = _GPSurrogateCalculator(gp, mask_arr)
+    inner = work.copy()
+    inner.constraints = []
+    inner.calc = gp_calc
+    x_anchor = inner.positions[free_idx].reshape(-1).copy()
+    inner_trans = _LBFGSTranslator(max_step=min(lanczos_max_step, 0.1))
+    inner_mode = cur_mode
+    gp_curv = prev_curv
+    was_neg = False
+
+    for _ in range(max(1, int(gpr_inner_steps))):
+        x_in = inner.positions[free_idx].reshape(-1)
+        _, f_gp_free, f_std = gp.predict(x_in, with_std=True)
+        if f_std > float(gpr_sigma_tol) and (
+            float(np.linalg.norm(x_in - x_anchor)) > 1e-3
+        ):
+            break
+        f_gp_full = np.zeros((len(inner), 3), dtype=float)
+        f_gp_full[free_idx] = f_gp_free.reshape(-1, 3)
+        gp_curv, gp_mode, _ = lanczos_min_mode(
+            inner,
+            gp_calc,
+            mask_arr,
+            inner_mode,
+            f0=f_gp_full,
+            fd_step=min(lanczos_fd_step, 1e-3),
+            max_iter=min(lanczos_max_iter, d),
+            tol=1e-3,
+        )
+        if inner_mode is not None and (
+            float(
+                np.dot(
+                    inner_mode[free_idx].reshape(-1),
+                    gp_mode[free_idx].reshape(-1),
+                )
+            )
+            < 0.0
+        ):
+            gp_mode = -gp_mode
+        inner_mode = gp_mode
+        is_neg = gp_curv < 0.0
+        if is_neg != was_neg:
+            inner_trans.reset()
+            was_neg = is_neg
+        if _free_fmax(f_gp_full, mask_arr) <= 0.5 * float(fmax) and is_neg:
+            break
+
+        f_eff = _effective_saddle_force(
+            f_gp_free,
+            gp_mode[free_idx].reshape(-1),
+            gp_curv,
+            (inner.positions - init_pos)[free_idx].reshape(-1),
+        )
+        x_next = x_in + inner_trans.step(x_in, f_eff)
+        step_from_anchor = x_next - x_anchor
+        dist_anchor = float(np.linalg.norm(step_from_anchor))
+        if dist_anchor >= float(gpr_trust_radius):
+            x_next = x_anchor + step_from_anchor * (
+                float(gpr_trust_radius) / dist_anchor
+            )
+            inner.positions[free_idx] = x_next.reshape(-1, 3)
+            break
+        inner.positions[free_idx] = x_next.reshape(-1, 3)
+
+    return (
+        inner.positions[free_idx].reshape(-1).copy(),
+        x_anchor,
+        inner_mode,
+        gp_curv,
+    )
+
+
+def _polish_gpr_with_lanczos(
+    work: Atoms,
+    calc: Calculator,
+    data: list[Atoms],
+    *,
+    init_pos: np.ndarray,
+    cur_mode: np.ndarray | None,
+    rem_steps: int,
+    record_trajectory: bool,
+    snap_constraints: list[Any],
+    lanczos_kw: dict[str, Any],
+    early_matched_hash: str | None,
+    early_angle_deg: float | None,
+    audit_candidate_hash: str | None,
+) -> tuple[
+    bool,
+    Atoms,
+    np.ndarray | None,
+    float,
+    int,
+    str | None,
+    float | None,
+    str | None,
+]:
+    """Run exact Lanczos polish for remaining steps after GP surrogate walk."""
+    polish_atoms = work.copy()
+    if snap_constraints:
+        polish_atoms.set_constraint([c.copy() for c in snap_constraints])
+    polish = call_lanczos_saddle(
+        atoms=polish_atoms,
+        calc=calc,
+        displacement=None,
+        max_steps=rem_steps,
+        init_mode=cur_mode,
+        apply_displacement=False,
+        ref_init_pos=init_pos,
+        **lanczos_kw,
+    )
+    if record_trajectory and len(polish.trajectory) > 1:
+        data.extend(polish.trajectory[1:])
+    if polish.early_matched_hash is not None:
+        early_matched_hash = polish.early_matched_hash
+        early_angle_deg = polish.early_angle_deg
+    if audit_candidate_hash is None and polish.audit_candidate_hash is not None:
+        audit_candidate_hash = polish.audit_candidate_hash
+        early_angle_deg = polish.early_angle_deg
+    return (
+        polish.converged,
+        polish.final_atoms,
+        polish.eigenmode,
+        polish.curvature,
+        polish.n_steps,
+        early_matched_hash,
+        early_angle_deg,
+        audit_candidate_hash,
+    )
+
+
 def call_gpr_dimer_saddle(
     atoms: Atoms,
     calc: Calculator,
@@ -918,33 +1176,34 @@ def call_gpr_dimer_saddle(
     )
     free_idx = np.flatnonzero(mask_arr)
     d = 3 * len(free_idx)
-
-    # For large free subspaces, exact matrix-free Lanczos avoids O((n*d)^3) GP.
+    lanczos_kw: dict[str, Any] = {
+        "parse_mask_from_atoms": parse_mask_from_atoms,
+        "mask": mask,
+        "fmax": fmax,
+        "record_trajectory": record_trajectory,
+        "known_sps": known_sps,
+        "thetacutoff": thetacutoff,
+        "ip_sps_interval": ip_sps_interval,
+        "ip_sps_min_disp": ip_sps_min_disp,
+        "ip_sps_min_neg_steps": ip_sps_min_neg_steps,
+        "ip_sps_mode_cos_min": ip_sps_mode_cos_min,
+        "audit_no_ip_sps": audit_no_ip_sps,
+        "lanczos_max_iter": lanczos_max_iter,
+        "lanczos_tol": lanczos_tol,
+        "lanczos_fd_step": lanczos_fd_step,
+        "lanczos_translator": lanczos_translator,
+        "lanczos_max_step": lanczos_max_step,
+    }
     if d == 0 or np.count_nonzero(disp_mask) == 0 or d > int(gpr_max_dof):
         return call_lanczos_saddle(
             atoms=atoms,
             calc=calc,
             displacement=displacement,
-            parse_mask_from_atoms=parse_mask_from_atoms,
-            mask=mask,
             max_steps=max_steps,
-            fmax=fmax,
             random_seed=random_seed,
-            record_trajectory=record_trajectory,
-            known_sps=known_sps,
-            thetacutoff=thetacutoff,
-            ip_sps_interval=ip_sps_interval,
-            ip_sps_min_disp=ip_sps_min_disp,
-            ip_sps_min_neg_steps=ip_sps_min_neg_steps,
-            ip_sps_mode_cos_min=ip_sps_mode_cos_min,
-            audit_no_ip_sps=audit_no_ip_sps,
-            lanczos_max_iter=lanczos_max_iter,
-            lanczos_tol=lanczos_tol,
-            lanczos_fd_step=lanczos_fd_step,
-            lanczos_translator=lanczos_translator,
-            lanczos_max_step=lanczos_max_step,
             init_mode=init_mode,
             apply_displacement=apply_displacement,
+            **lanczos_kw,
         )
 
     work = atoms.copy()
@@ -956,58 +1215,22 @@ def call_gpr_dimer_saddle(
         if thetacutoff > 0 and known_sps is not None
         else 2.0
     )
-
     gp = DerivativeGP(length_scale=gpr_length_scale, noise=gpr_noise)
     outer_budget = max(2, min(int(gpr_max_train), int(max_steps)))
 
     with _count_calculator_calls(calc) as force_calls:
-        calc.reset()
-        e0, f0 = _eval_energy_forces(work, calc)
-        data = [
-            _snapshot_atoms(work, e0, f0, np.inf, constraints=snap_constraints)
-        ]
-        gp.add(
-            work.positions[free_idx].reshape(-1),
-            e0,
-            f0[free_idx].reshape(-1),
+        data, cur_mode, e_cur, f_cur = _seed_gpr_initial_points(
+            gp,
+            work,
+            calc,
+            disp_mask,
+            free_idx,
+            snap_constraints,
+            displacement=displacement,
+            init_mode=init_mode,
+            apply_displacement=apply_displacement,
+            random_seed=random_seed,
         )
-
-        if apply_displacement:
-            disp = _prepare_initial_displacement(
-                work, disp_mask, displacement, random_seed
-            )
-            work.positions[free_idx] += disp[free_idx]
-            cur_mode = (
-                init_mode.copy() if init_mode is not None else disp.copy()
-            )
-        else:
-            cur_mode = (
-                init_mode.copy()
-                if init_mode is not None
-                else (displacement.copy() if displacement is not None else None)
-            )
-            if cur_mode is not None:
-                # Seed a small probe along cur_mode so the GP sees curvature.
-                cn = float(np.linalg.norm(cur_mode[free_idx]))
-                if cn > 1e-12:
-                    probe = work.copy()
-                    probe.positions[free_idx] += (0.05 / cn) * cur_mode[
-                        free_idx
-                    ]
-                    ep, fp = _eval_energy_forces(probe, calc)
-                    gp.add(
-                        probe.positions[free_idx].reshape(-1),
-                        ep,
-                        fp[free_idx].reshape(-1),
-                    )
-
-        e_cur, f_cur = _eval_energy_forces(work, calc)
-        gp.add(
-            work.positions[free_idx].reshape(-1),
-            e_cur,
-            f_cur[free_idx].reshape(-1),
-        )
-
         converged = False
         n_steps = 0
         neg_curv_streak = 0
@@ -1019,85 +1242,30 @@ def call_gpr_dimer_saddle(
         final_atoms = _snapshot_atoms(
             work, e_cur, f_cur, np.inf, constraints=snap_constraints
         )
+        last_eval_e, last_eval_f = e_cur, f_cur
 
         for outer_idx in range(1, outer_budget + 1):
             n_steps = outer_idx
             if not gp.fit():
                 break
-            gp_calc = _GPSurrogateCalculator(gp, mask_arr)
-
-            # Inner saddle walk on the cheap GP surrogate surface.
-            inner = work.copy()
-            inner.constraints = []
-            inner.calc = gp_calc
-            x_anchor = inner.positions[free_idx].reshape(-1).copy()
-            inner_trans = _LBFGSTranslator(max_step=min(lanczos_max_step, 0.1))
-            inner_mode = cur_mode
-            gp_curv = final_curvature
-            was_neg = False
-
-            for _ in range(max(1, int(gpr_inner_steps))):
-                x_in = inner.positions[free_idx].reshape(-1)
-                e_gp, f_gp_free, f_std = gp.predict(x_in, with_std=True)
-                if f_std > float(gpr_sigma_tol) and (
-                    float(np.linalg.norm(x_in - x_anchor)) > 1e-3
-                ):
-                    break
-                f_gp_full = np.zeros((len(inner), 3), dtype=float)
-                f_gp_full[free_idx] = f_gp_free.reshape(-1, 3)
-                gp_curv, gp_mode, _ = lanczos_min_mode(
-                    inner,
-                    gp_calc,
+            x_cand, x_anchor, inner_mode, gp_curv = (
+                _run_gpr_inner_surrogate_walk(
+                    gp,
+                    work,
                     mask_arr,
-                    inner_mode,
-                    f0=f_gp_full,
-                    fd_step=min(lanczos_fd_step, 1e-3),
-                    max_iter=min(lanczos_max_iter, d),
-                    tol=1e-3,
+                    free_idx,
+                    init_pos,
+                    cur_mode,
+                    prev_curv=final_curvature,
+                    fmax=fmax,
+                    lanczos_max_step=lanczos_max_step,
+                    lanczos_fd_step=lanczos_fd_step,
+                    lanczos_max_iter=lanczos_max_iter,
+                    gpr_inner_steps=gpr_inner_steps,
+                    gpr_trust_radius=gpr_trust_radius,
+                    gpr_sigma_tol=gpr_sigma_tol,
                 )
-                if inner_mode is not None:
-                    if (
-                        float(
-                            np.dot(
-                                inner_mode[free_idx].reshape(-1),
-                                gp_mode[free_idx].reshape(-1),
-                            )
-                        )
-                        < 0.0
-                    ):
-                        gp_mode = -gp_mode
-                inner_mode = gp_mode
-                if gp_curv < 0.0 and not was_neg:
-                    inner_trans.reset()
-                    was_neg = True
-                elif gp_curv >= 0.0 and was_neg:
-                    inner_trans.reset()
-                    was_neg = False
-
-                if _free_fmax(f_gp_full, mask_arr) <= 0.5 * float(fmax) and (
-                    gp_curv < 0.0
-                ):
-                    break
-
-                f_eff = _effective_saddle_force(
-                    f_gp_free,
-                    gp_mode[free_idx].reshape(-1),
-                    gp_curv,
-                    (inner.positions - init_pos)[free_idx].reshape(-1),
-                )
-                dx = inner_trans.step(x_in, f_eff)
-                x_next = x_in + dx
-                step_from_anchor = x_next - x_anchor
-                dist_anchor = float(np.linalg.norm(step_from_anchor))
-                if dist_anchor >= float(gpr_trust_radius):
-                    x_next = x_anchor + step_from_anchor * (
-                        float(gpr_trust_radius) / dist_anchor
-                    )
-                    inner.positions[free_idx] = x_next.reshape(-1, 3)
-                    break
-                inner.positions[free_idx] = x_next.reshape(-1, 3)
-
-            x_cand = inner.positions[free_idx].reshape(-1)
+            )
             if float(np.linalg.norm(x_cand - x_anchor)) < 1e-6:
                 break
 
@@ -1107,28 +1275,21 @@ def call_gpr_dimer_saddle(
                 inner_mode.copy() if inner_mode is not None else None
             )
             final_curvature = float(gp_curv)
-
-            if np.any(np.isinf(work.positions)) or np.any(
-                np.isnan(work.positions)
-            ):
+            if not np.all(np.isfinite(work.positions)):
                 raise RuntimeError(asetools._ERR_MSG)
 
             e_true, f_true = _eval_energy_forces(work, calc)
+            last_eval_e, last_eval_f = e_true, f_true
             gp.add(x_cand, e_true, f_true[free_idx].reshape(-1))
-            if gp_curv < 0.0:
-                neg_curv_streak += 1
-            else:
-                neg_curv_streak = 0
+            neg_curv_streak = neg_curv_streak + 1 if gp_curv < 0.0 else 0
 
             if record_trajectory:
-                snap = _snapshot_atoms(
+                final_atoms = _snapshot_atoms(
                     work, e_true, f_true, gp_curv, constraints=snap_constraints
                 )
-                data.append(snap)
-                final_atoms = snap
+                data.append(final_atoms)
 
             if _free_fmax(f_true, mask_arr) <= float(fmax):
-                # Confirm genuine first-order saddle curvature on the true PES.
                 true_curv, true_mode, _ = lanczos_min_mode(
                     work,
                     calc,
@@ -1144,15 +1305,14 @@ def call_gpr_dimer_saddle(
                 cur_mode = true_mode
                 if true_curv < 0.0:
                     converged = True
-                    snap = _snapshot_atoms(
+                    final_atoms = _snapshot_atoms(
                         work,
                         e_true,
                         f_true,
                         true_curv,
                         constraints=snap_constraints,
                     )
-                    data.append(snap)
-                    final_atoms = snap
+                    data.append(final_atoms)
                     break
 
             if (
@@ -1182,57 +1342,40 @@ def call_gpr_dimer_saddle(
                         early_angle_deg = m_ang
                         break
 
-        # Seamless exact Lanczos polish if GP budget ended before convergence.
         rem_steps = int(max_steps) - n_steps
         if not converged and early_matched_hash is None and rem_steps > 0:
-            polish_atoms = work.copy()
-            if snap_constraints:
-                polish_atoms.set_constraint(
-                    [c.copy() for c in snap_constraints]
-                )
-            polish = call_lanczos_saddle(
-                atoms=polish_atoms,
-                calc=calc,
-                displacement=None,
-                parse_mask_from_atoms=parse_mask_from_atoms,
-                mask=mask,
-                max_steps=rem_steps,
-                fmax=fmax,
+            (
+                converged,
+                final_atoms,
+                final_eigenmode,
+                final_curvature,
+                add_steps,
+                early_matched_hash,
+                early_angle_deg,
+                audit_candidate_hash,
+            ) = _polish_gpr_with_lanczos(
+                work,
+                calc,
+                data,
+                init_pos=init_pos,
+                cur_mode=cur_mode,
+                rem_steps=rem_steps,
                 record_trajectory=record_trajectory,
-                known_sps=known_sps,
-                thetacutoff=thetacutoff,
-                ip_sps_interval=ip_sps_interval,
-                ip_sps_min_disp=ip_sps_min_disp,
-                ip_sps_min_neg_steps=ip_sps_min_neg_steps,
-                ip_sps_mode_cos_min=ip_sps_mode_cos_min,
-                audit_no_ip_sps=audit_no_ip_sps,
-                lanczos_max_iter=lanczos_max_iter,
-                lanczos_tol=lanczos_tol,
-                lanczos_fd_step=lanczos_fd_step,
-                lanczos_translator=lanczos_translator,
-                lanczos_max_step=lanczos_max_step,
-                init_mode=cur_mode,
-                apply_displacement=False,
+                snap_constraints=snap_constraints,
+                lanczos_kw=lanczos_kw,
+                early_matched_hash=early_matched_hash,
+                early_angle_deg=early_angle_deg,
+                audit_candidate_hash=audit_candidate_hash,
             )
-            converged = polish.converged
-            final_atoms = polish.final_atoms
-            final_eigenmode = polish.eigenmode
-            final_curvature = polish.curvature
-            n_steps += polish.n_steps
-            if record_trajectory and len(polish.trajectory) > 1:
-                data.extend(polish.trajectory[1:])
-            if polish.early_matched_hash is not None:
-                early_matched_hash = polish.early_matched_hash
-                early_angle_deg = polish.early_angle_deg
-            if (
-                audit_candidate_hash is None
-                and polish.audit_candidate_hash is not None
-            ):
-                audit_candidate_hash = polish.audit_candidate_hash
-                early_angle_deg = polish.early_angle_deg
+            n_steps += add_steps
         elif not converged and not record_trajectory:
-            e_fin, f_fin = _eval_energy_forces(work, calc)
-            final_atoms = _snapshot_atoms(work, e_fin, f_fin, final_curvature)
+            final_atoms = _snapshot_atoms(
+                work,
+                last_eval_e,
+                last_eval_f,
+                final_curvature,
+                constraints=snap_constraints,
+            )
 
     return DimerRunResult(
         trajectory=data if record_trajectory else [data[0], final_atoms],

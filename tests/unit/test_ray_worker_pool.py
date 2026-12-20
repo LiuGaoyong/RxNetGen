@@ -738,111 +738,14 @@ def test_compact_adsorbate_work_item_and_clean_opt_message(
     assert "CO-test" in opt_res.message
 
 
-def test_parallel_analysis_batch_and_dynamic_match_chunks(
-    tmp_path: Path,
+def _verify_dynamic_match_chunks(
+    cfg: Config,
+    sys_a: System,
     monkeypatch,
 ) -> None:
-    """analysis_batch optimizes uncached systems in parallel; match fans out."""
-    from ase.cluster import Octahedron
-    from rxnetgen.runner.ray import _runner
+    """Helper testing dynamic chunk sizing in ``RayOTFKMC._solve_matching``."""
     from rxnetgen.runner.ray import otfkmc as ray_otfkmc
 
-    cfg = Config(
-        atoms=None,
-        bonds=None,
-        system=None,
-        calculator=None,
-        outputs=str(tmp_path / "run"),
-        restart=False,
-        ray_match_chunk_size=64,
-        geometry=GeometryConfig(tolerance=0.0),
-        exploration=ExplConfig(optimization_for_system=True),
-        event=EventConfig(),
-    )
-    sys_a = System.from_ase(
-        Octahedron("Pd", 3), parse_atoms_is_outer_or_not=True
-    )
-    atoms_b = Octahedron("Pd", 4)
-    sys_b = System.from_ase(atoms_b, parse_atoms_is_outer_or_not=True)
-    atoms_c = Octahedron("Pd", 5)
-    sys_c = System.from_ase(atoms_c, parse_atoms_is_outer_or_not=True)
-
-    sk_a = sys_a.get_key_for_metadata(False)
-    sk_b = sys_b.get_key_for_metadata(False)
-    sk_c = sys_c.get_key_for_metadata(False)
-
-    actor_calls: list[str] = []
-
-    def fake_actor_call(_actor, method: str, *args, **_kw):
-        actor_calls.append(method)
-        if method == "batch_read_atoms":
-            return {sk_a: sys_a.to_ase()}
-        if method == "batch_write_sysgraph":
-            return [True] * len(args[0])
-        raise AssertionError(method)
-
-    class _OptPool:
-        size = 4
-
-        def __init__(self) -> None:
-            self._q: deque[tuple[Any, Any]] = deque()
-            self.max_inflight = 0
-
-        @property
-        def inflight_count(self) -> int:
-            return len(self._q)
-
-        def has_idle(self) -> bool:
-            return len(self._q) < self.size
-
-        def submit(self, method: str, *args, meta=None, **_kw):
-            assert method == "run_optimization"
-            self._q.append((args[0], meta))
-            self.max_inflight = max(self.max_inflight, len(self._q))
-
-        def wait_batch(self, *, max_returns: int = 16, timeout=0.0):
-            out = []
-            while self._q and len(out) < max_returns:
-                graph, meta = self._q.popleft()
-                out.append(
-                    (
-                        HelperOptimizationResult(
-                            result=graph, message="ok", graph_label=meta
-                        ),
-                        meta,
-                        None,
-                    )
-                )
-            return out
-
-    monkeypatch.setattr(_runner, "actor_call", fake_actor_call)
-    monkeypatch.setattr(
-        _runner,
-        "find_clusters",
-        lambda _c, s, _g, _l: ({}, 0.0),
-    )
-
-    runner = object.__new__(_runner.RayRunnerBase)
-    runner.config = cfg
-    runner._actor = None
-    runner._worker_pool = _OptPool()
-    runner._gas_lst = []
-    runner._gas_sticking = {}
-    runner.logger = SimpleNamespace(
-        info=lambda *a, **k: None,
-        warning=lambda *a, **k: None,
-        error=lambda *a, **k: None,
-    )
-
-    res = runner.analysis_batch({"a": sys_a, "b": sys_b, "c": sys_c})
-    assert set(res.keys()) == {"a", "b", "c"}
-    assert res["a"][1] == sk_a and res["b"][1] == sk_b and res["c"][1] == sk_c
-    # Both uncached systems were submitted concurrently in one wave!
-    assert runner._worker_pool.max_inflight == 2
-    assert actor_calls == ["batch_read_atoms", "batch_write_sysgraph"]
-
-    # Dynamic chunk sizing in RayOTFKMC._solve_matching: 8 patterns across
-    # pool.size=4 yields eff_chunk = ceil(8 / 8) = 1 (8 parallel chunks, not 1).
     submitted_chunks: list[list[tuple[str, float]]] = []
 
     class _MatchPool:
@@ -894,9 +797,113 @@ def test_parallel_analysis_batch_and_dynamic_match_chunks(
     kmc._worker_pool = _MatchPool()
     kmc._pattern_cache = {}
     kmc._pattern_ref = None
+    kmc._inc_state = ray_otfkmc.IncrementalKMCState()
     kmc._solve_matching(sys_a)
     assert len(submitted_chunks) == 8
     assert all(len(c) == 1 for c in submitted_chunks)
+
+
+def test_parallel_analysis_batch_and_dynamic_match_chunks(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """analysis_batch optimizes uncached systems in parallel; match fans out."""
+    from ase.cluster import Octahedron
+    from rxnetgen.runner.ray import _runner
+
+    cfg = Config(
+        atoms=None,
+        bonds=None,
+        system=None,
+        calculator=None,
+        outputs=str(tmp_path / "run"),
+        restart=False,
+        ray_match_chunk_size=64,
+        geometry=GeometryConfig(tolerance=0.0),
+        exploration=ExplConfig(optimization_for_system=True),
+        event=EventConfig(),
+    )
+    sys_a = System.from_ase(
+        Octahedron("Pd", 3), parse_atoms_is_outer_or_not=True
+    )
+    sys_b = System.from_ase(
+        Octahedron("Pd", 4), parse_atoms_is_outer_or_not=True
+    )
+    sys_c = System.from_ase(
+        Octahedron("Pd", 5), parse_atoms_is_outer_or_not=True
+    )
+
+    sk_a = sys_a.get_key_for_metadata(False)
+    sk_b = sys_b.get_key_for_metadata(False)
+    sk_c = sys_c.get_key_for_metadata(False)
+    actor_calls: list[str] = []
+
+    def fake_actor_call(_actor, method: str, *args, **_kw):
+        actor_calls.append(method)
+        if method == "batch_read_sysgraphs":
+            return {sk_a: sys_a}
+        if method == "batch_write_sysgraph":
+            return [True] * len(args[0])
+        raise AssertionError(method)
+
+    class _OptPool:
+        size = 4
+
+        def __init__(self) -> None:
+            self._q: deque[tuple[Any, Any]] = deque()
+            self.max_inflight = 0
+
+        @property
+        def inflight_count(self) -> int:
+            return len(self._q)
+
+        def has_idle(self) -> bool:
+            return len(self._q) < self.size
+
+        def submit(self, method: str, *args, meta=None, **_kw):
+            assert method == "run_optimization"
+            self._q.append((args[0], meta))
+            self.max_inflight = max(self.max_inflight, len(self._q))
+
+        def wait_batch(self, *, max_returns: int = 16, timeout=0.0):
+            out = []
+            while self._q and len(out) < max_returns:
+                graph, meta = self._q.popleft()
+                out.append(
+                    (
+                        HelperOptimizationResult(
+                            result=graph, message="ok", graph_label=meta
+                        ),
+                        meta,
+                        None,
+                    )
+                )
+            return out
+
+    monkeypatch.setattr(_runner, "actor_call", fake_actor_call)
+    monkeypatch.setattr(
+        _runner, "find_clusters", lambda _c, s, _g, _l: ({}, 0.0)
+    )
+
+    runner = object.__new__(_runner.RayRunnerBase)
+    runner.config = cfg
+    runner._actor = None
+    runner._worker_pool = _OptPool()
+    runner._gas_lst = []
+    runner._gas_sticking = {}
+    runner.logger = SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+    )
+
+    res = runner.analysis_batch({"a": sys_a, "b": sys_b, "c": sys_c})
+    assert set(res.keys()) == {"a", "b", "c"}
+    assert res["a"][1] == sk_a and res["b"][1] == sk_b and res["c"][1] == sk_c
+    assert runner._worker_pool.max_inflight == 2
+    assert actor_calls == ["batch_read_sysgraphs", "batch_write_sysgraph"]
+
+    _verify_dynamic_match_chunks(cfg, sys_a, monkeypatch)
 
 
 def test_actor_scoped_snapshot_incremental_keys_and_apply_info(

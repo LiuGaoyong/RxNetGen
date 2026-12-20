@@ -19,7 +19,7 @@ from rxnetgen.config import Config, EMTCalcConfig, SuperbasinConfig
 from rxnetgen.config.atoms import AseReadAtomsConfig
 from rxnetgen.config.bonds import RawBondsConfig
 from rxnetgen.network import ChannelRate, SuperbasinManager
-from rxnetgen.runner.otfkmc import OTFKMC
+from rxnetgen.runner import OTFKMC
 
 
 def _dummy_atoms(x: float = 0.0) -> Atoms:

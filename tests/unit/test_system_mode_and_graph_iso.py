@@ -49,8 +49,7 @@ from rxnetgen.runner.common._orchestrator import (
     build_adsorption_items,
     build_bulk_candidates,
 )
-from rxnetgen.runner.otfkmc import OTFKMC
-from rxnetgen.runner.rxngen import ReactionNetworkGenerator
+from rxnetgen.runner import OTFKMC, ReactionNetworkGenerator
 
 
 def _make_config(

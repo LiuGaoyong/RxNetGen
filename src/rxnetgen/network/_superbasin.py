@@ -88,7 +88,7 @@ class MCAMCJump:
     exit_atoms: Atoms
     rxn_key: str
     is_forward: bool
-    match_mode: np.ndarray
+    match_mode: np.ndarray | None
     dt: float
     rate_tot: float
     superbasin_size: int
@@ -107,16 +107,58 @@ class SuperbasinDecision:
     superbasin_size: int = 1
 
 
+@dc.dataclass(frozen=True)
+class _MCAMCAnchor:
+    """Shared reference geometry for delta-patch storage inside a superbasin."""
+
+    numbers: np.ndarray
+    cell: np.ndarray
+    pbc: np.ndarray
+    base_positions: np.ndarray
+
+
+@dc.dataclass(frozen=True)
+class _AtomsDeltaPatch:
+    """Sparse coordinate diff relative to an :class:`_MCAMCAnchor`."""
+
+    anchor_key: str
+    changed_indices: np.ndarray  # int32 (k,)
+    new_positions: np.ndarray  # float64 (k, 3)
+
+    def reconstruct(self, anchor: _MCAMCAnchor) -> Atoms:
+        pos = anchor.base_positions.copy()
+        if self.changed_indices.size > 0:
+            pos[self.changed_indices] = self.new_positions
+        return Atoms(
+            numbers=anchor.numbers.copy(),
+            positions=pos,
+            cell=anchor.cell.copy(),
+            pbc=anchor.pbc.copy(),
+        )
+
+
 @dc.dataclass
 class _MCAMCStateCache:
-    """Cached outgoing channels and geometry for one visited KMC state."""
+    """Cached outgoing channels and geometry patch for a visited state."""
 
     state_key: str
     energy: float
-    atoms: Atoms | None
     channels: list[ChannelRate]
     match_modes: dict[tuple[str, bool], np.ndarray]
     dest_map: dict[tuple[str, bool], str] = dc.field(default_factory=dict)
+    patch: _AtomsDeltaPatch | None = None
+    _anchors_ref: dict[str, _MCAMCAnchor] | None = dc.field(
+        default=None, repr=False
+    )
+
+    @property
+    def atoms(self) -> Atoms | None:
+        if self.patch is None or self._anchors_ref is None:
+            return None
+        anchor = self._anchors_ref.get(self.patch.anchor_key)
+        if anchor is None:
+            return None
+        return self.patch.reconstruct(anchor)
 
 
 class SuperbasinManager:
@@ -148,8 +190,10 @@ class SuperbasinManager:
 
         # MCAMC state graph & union-find superbasins
         self._mcamc_states: dict[str, _MCAMCStateCache] = {}
+        self._mcamc_anchors: dict[str, _MCAMCAnchor] = {}
         self._mcamc_pair_counts: dict[tuple[str, str], int] = defaultdict(int)
         self._uf_parent: dict[str, str] = {}
+        self._uf_members: dict[str, set[str]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -175,6 +219,7 @@ class SuperbasinManager:
     def _uf_find(self, s: str) -> str:
         if s not in self._uf_parent:
             self._uf_parent[s] = s
+            self._uf_members[s] = {s}
             return s
         root = s
         while self._uf_parent[root] != root:
@@ -189,6 +234,9 @@ class SuperbasinManager:
         if s not in self._uf_parent:
             return [s]
         root = self._uf_find(s)
+        members = self._uf_members.get(root)
+        if members is not None:
+            return sorted(members)
         return sorted(k for k in self._uf_parent if self._uf_find(k) == root)
 
     def _uf_union(self, s_a: str, s_b: str) -> bool:
@@ -196,15 +244,19 @@ class SuperbasinManager:
         rb = self._uf_find(s_b)
         if ra == rb:
             return False
-        ma = self._basin_members(ra)
-        mb = self._basin_members(rb)
+        ma = self._uf_members.setdefault(ra, {ra})
+        mb = self._uf_members.setdefault(rb, {rb})
         max_sz = max(2, int(getattr(self.cfg, "mcamc_max_basin_size", 128)))
         if len(ma) + len(mb) > max_sz:
             return False
         if ra < rb:
             self._uf_parent[rb] = ra
+            ma.update(mb)
+            self._uf_members.pop(rb, None)
         else:
             self._uf_parent[ra] = rb
+            mb.update(ma)
+            self._uf_members.pop(ra, None)
         return True
 
     # ------------------------------------------------------------------
@@ -221,21 +273,63 @@ class SuperbasinManager:
     ) -> None:
         """Cache a visited state's outgoing channels for MCAMC / AS-KMC."""
         if self.scheme == "mcamc":
+            root = self._uf_find(state_key)
             prev = self._mcamc_states.get(state_key)
             dest_map = dict(prev.dest_map) if prev is not None else {}
+            e_val = float(energy)
+            if not np.isfinite(e_val) and prev is not None:
+                e_val = prev.energy
+            patch: _AtomsDeltaPatch | None = (
+                prev.patch if prev is not None else None
+            )
+            if atoms is not None:
+                nums = np.asarray(atoms.get_atomic_numbers(), dtype=np.int32)
+                cell = np.asarray(atoms.get_cell().array, dtype=float)
+                pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+                pos = np.asarray(atoms.get_positions(), dtype=float)
+                anchor_key = root
+                anchor = self._mcamc_anchors.get(anchor_key)
+                if (
+                    anchor is None
+                    or len(anchor.numbers) != len(nums)
+                    or not np.array_equal(anchor.numbers, nums)
+                    or not np.allclose(anchor.cell, cell, atol=1e-8)
+                ):
+                    anchor_key = state_key
+                    anchor = self._mcamc_anchors.get(anchor_key)
+                    if anchor is None:
+                        anchor = _MCAMCAnchor(
+                            numbers=nums.copy(),
+                            cell=cell.copy(),
+                            pbc=pbc.copy(),
+                            base_positions=pos.copy(),
+                        )
+                        self._mcamc_anchors[anchor_key] = anchor
+                        if root not in self._mcamc_anchors:
+                            self._mcamc_anchors[root] = anchor
+                            anchor_key = root
+                diff_mask = np.any(
+                    np.abs(pos - anchor.base_positions) > 1e-12, axis=1
+                )
+                chg_idx = np.flatnonzero(diff_mask).astype(np.int32)
+                patch = _AtomsDeltaPatch(
+                    anchor_key=anchor_key,
+                    changed_indices=chg_idx,
+                    new_positions=pos[chg_idx].copy(),
+                )
             self._mcamc_states[state_key] = _MCAMCStateCache(
                 state_key=state_key,
-                energy=float(energy) if np.isfinite(energy) else 0.0,
-                atoms=atoms.copy() if atoms is not None else None,
+                energy=e_val,
                 channels=list(channels),
                 match_modes=(
                     {k: np.array(v, copy=True) for k, v in match_modes.items()}
                     if match_modes is not None
-                    else {}
+                    else (prev.match_modes if prev is not None else {})
                 ),
                 dest_map=dest_map,
+                patch=patch,
+                _anchors_ref=self._mcamc_anchors,
             )
-            self._uf_find(state_key)
 
     def prepare_step(
         self,
@@ -361,30 +455,19 @@ class SuperbasinManager:
             superbasin_size=1,
         )
 
-    def _try_mcamc_escape(
+    def _build_mcamc_transient_system(
         self,
+        basin: list[str],
         state_key: str,
         env_pressure: dict[str, float],
         base_rate_overrides: dict[tuple[str, bool], float] | None,
-        *,
-        rng: np.random.Generator | None = None,
-    ) -> MCAMCJump | None:
-        basin = self._basin_members(state_key)
+    ) -> (
+        tuple[np.ndarray, np.ndarray, list[tuple[int, ChannelRate, float]]]
+        | None
+    ):
+        """Assemble transient Markov matrix ``T``, ``K_out``, and ``exits``."""
         m = len(basin)
-        if m < 2:
-            return None
-        for sk in basin:
-            st = self._mcamc_states.get(sk)
-            if st is None or st.atoms is None or not st.channels:
-                return None
-
         idx_map = {sk: i for i, sk in enumerate(basin)}
-        i0 = idx_map[state_key]
-
-        # Build dimensionless transient transition matrix T and exit list.
-        # Self-loops (dest == sk without gas exchange) cancel analytically out
-        # of both exit probabilities and mean escape time, so omit them to keep
-        # (I - T) strictly well-conditioned.
         T = np.zeros((m, m), dtype=float)
         K_out = np.zeros(m, dtype=float)
         exits: list[tuple[int, ChannelRate, float]] = []
@@ -399,7 +482,6 @@ class SuperbasinManager:
                 if k_ch <= 0.0:
                     continue
                 if ch.has_gas:
-                    # Open-system safety: gas exchange is ALWAYS absorbing.
                     local_exits.append((ch, k_ch))
                     continue
                 dest = st.dest_map.get((ch.rxn_key, ch.is_forward))
@@ -421,8 +503,32 @@ class SuperbasinManager:
             for ch, k_ch in local_exits:
                 exits.append((i, ch, k_ch))
 
-        if not exits:
+        return (T, K_out, exits) if exits else None
+
+    def _try_mcamc_escape(
+        self,
+        state_key: str,
+        env_pressure: dict[str, float],
+        base_rate_overrides: dict[tuple[str, bool], float] | None,
+        *,
+        rng: np.random.Generator | None = None,
+    ) -> MCAMCJump | None:
+        basin = self._basin_members(state_key)
+        m = len(basin)
+        if m < 2:
             return None
+        for sk in basin:
+            st = self._mcamc_states.get(sk)
+            if st is None or st.patch is None or not st.channels:
+                return None
+
+        built = self._build_mcamc_transient_system(
+            basin, state_key, env_pressure, base_rate_overrides
+        )
+        if built is None:
+            return None
+        T, K_out, exits = built
+        i0 = basin.index(state_key)
 
         M = np.eye(m, dtype=float) - T
         cond_limit = float(getattr(self.cfg, "mcamc_cond_limit", 1e12))
@@ -436,7 +542,6 @@ class SuperbasinManager:
         e0 = np.zeros(m, dtype=float)
         e0[i0] = 1.0
         try:
-            # Solve (I - T)^T n = e_{i0} => n_j = expected visits to state j
             n_visits = np.linalg.solve(M.T, e0)
         except np.linalg.LinAlgError:
             return None
@@ -445,7 +550,6 @@ class SuperbasinManager:
             return None
         n_visits = np.maximum(0.0, n_visits)
 
-        # Expected residence time in each state j: t_j = n_j / K_out[j]
         t_res = n_visits / K_out
         mean_escape_time = float(np.sum(t_res))
         if not np.isfinite(mean_escape_time) or mean_escape_time <= 0.0:
@@ -459,10 +563,7 @@ class SuperbasinManager:
             return None
         exit_probs = np.maximum(0.0, exit_probs) / prob_sum
 
-        if rng is None:
-            rho1, rho2 = np.random.random(2)
-        else:
-            rho1, rho2 = rng.random(2)
+        rho1, rho2 = np.random.random(2) if rng is None else rng.random(2)
         pick = int(
             min(
                 np.searchsorted(np.cumsum(exit_probs), rho1),
@@ -472,17 +573,17 @@ class SuperbasinManager:
         exit_idx, exit_ch, _ = exits[pick]
         exit_sk = basin[exit_idx]
         exit_st = self._mcamc_states[exit_sk]
-        mm = exit_st.match_modes.get((exit_ch.rxn_key, exit_ch.is_forward))
-        if mm is None or exit_st.atoms is None:
+        if exit_st.atoms is None:
             return None
+        mm = exit_st.match_modes.get((exit_ch.rxn_key, exit_ch.is_forward))
 
         dt = float(-mean_escape_time * np.log(max(1e-300, 1.0 - float(rho2))))
         return MCAMCJump(
             exit_state_key=exit_sk,
-            exit_atoms=exit_st.atoms.copy(),
+            exit_atoms=exit_st.atoms,
             rxn_key=exit_ch.rxn_key,
             is_forward=exit_ch.is_forward,
-            match_mode=mm.copy(),
+            match_mode=(mm.copy() if mm is not None else None),
             dt=dt,
             rate_tot=1.0 / mean_escape_time,
             superbasin_size=m,
@@ -541,6 +642,58 @@ class SuperbasinManager:
                 env_pressure=pres,
             )
 
+    def _max_unscaled_channel_rate(
+        self,
+        *,
+        edge: tuple[str, str, str],
+        prev_state: str,
+        next_state: str,
+        rxn_key: str,
+        is_forward: bool,
+        prev_channels: list[ChannelRate] | None,
+        env_pressure: dict[str, float],
+    ) -> float:
+        """Compute maximum rate among unscaled channels adjacent to ``edge``."""
+        k_slow_max = 0.0
+        for st_k, skip_ch in (
+            (prev_state, (rxn_key, is_forward)),
+            (next_state, (rxn_key, not is_forward)),
+        ):
+            for (rk_o, fwd_o), r_o in self._state_chan_rates.get(
+                st_k, {}
+            ).items():
+                if (rk_o, fwd_o) == skip_ch:
+                    continue
+                dest = self._known_dest.get((st_k, rk_o, fwd_o))
+                e_other = (
+                    self._edge_key(st_k, dest, rk_o)
+                    if dest is not None
+                    else None
+                )
+                if e_other == edge:
+                    continue
+                if (
+                    e_other is None
+                    or self._pair_scales.get(e_other, 1.0) >= 1.0
+                ):
+                    k_slow_max = max(k_slow_max, float(r_o))
+        if prev_channels is None:
+            return k_slow_max
+        for ch in prev_channels:
+            if ch.rxn_key == rxn_key and ch.is_forward == is_forward:
+                continue
+            dest = self._known_dest.get((prev_state, ch.rxn_key, ch.is_forward))
+            e_other = (
+                self._edge_key(prev_state, dest, ch.rxn_key)
+                if dest is not None
+                else None
+            )
+            if e_other == edge:
+                continue
+            if e_other is None or self._pair_scales.get(e_other, 1.0) >= 1.0:
+                k_slow_max = max(k_slow_max, ch.total_rate(env_pressure))
+        return k_slow_max
+
     def _record_askmc_transition(
         self,
         *,
@@ -570,79 +723,41 @@ class SuperbasinManager:
         self._pair_crossings[edge] += 1
         nf = max(1, int(getattr(self.cfg, "askmc_nf", 10)))
         if (
-            prev_state != next_state
-            and self._pair_crossings[edge] >= nf
-            and (self._pair_crossings[edge] % nf) == 0
+            prev_state == next_state
+            or self._pair_crossings[edge] < nf
+            or (self._pair_crossings[edge] % nf) != 0
         ):
-            alpha_step = float(getattr(self.cfg, "askmc_alpha", 0.5))
-            gamma = float(getattr(self.cfg, "askmc_gamma", 10.0))
-            old_scale = float(self._pair_scales.get(edge, 1.0))
+            return
 
-            # Symmetric rate floor across both directions of `edge`.
-            k_fwd = self._known_chan_rate.get((prev_state, rxn_key, is_forward))
-            k_rev = self._known_chan_rate.get(
-                (next_state, rxn_key, not is_forward)
-            )
-            cand_rates = [r for r in (k_fwd, k_rev) if r is not None and r > 0]
-            k_edge_min = min(cand_rates) if cand_rates else 0.0
+        alpha_step = float(getattr(self.cfg, "askmc_alpha", 0.5))
+        gamma = float(getattr(self.cfg, "askmc_gamma", 10.0))
+        old_scale = float(self._pair_scales.get(edge, 1.0))
 
-            k_slow_max = 0.0
-            for st_k, skip_ch in (
-                (prev_state, (rxn_key, is_forward)),
-                (next_state, (rxn_key, not is_forward)),
-            ):
-                for (rk_o, fwd_o), r_o in self._state_chan_rates.get(
-                    st_k, {}
-                ).items():
-                    if (rk_o, fwd_o) == skip_ch:
-                        continue
-                    dest = self._known_dest.get((st_k, rk_o, fwd_o))
-                    e_other = (
-                        self._edge_key(st_k, dest, rk_o)
-                        if dest is not None
-                        else None
-                    )
-                    if e_other == edge:
-                        continue
-                    if (
-                        e_other is None
-                        or self._pair_scales.get(e_other, 1.0) >= 1.0
-                    ):
-                        k_slow_max = max(k_slow_max, float(r_o))
-            if prev_channels is not None:
-                for ch in prev_channels:
-                    if ch.rxn_key == rxn_key and ch.is_forward == is_forward:
-                        continue
-                    dest = self._known_dest.get(
-                        (prev_state, ch.rxn_key, ch.is_forward)
-                    )
-                    e_other = (
-                        self._edge_key(prev_state, dest, ch.rxn_key)
-                        if dest is not None
-                        else None
-                    )
-                    if e_other == edge:
-                        continue
-                    if (
-                        e_other is None
-                        or self._pair_scales.get(e_other, 1.0) >= 1.0
-                    ):
-                        k_slow_max = max(
-                            k_slow_max, ch.total_rate(env_pressure)
-                        )
+        k_fwd = self._known_chan_rate.get((prev_state, rxn_key, is_forward))
+        k_rev = self._known_chan_rate.get((next_state, rxn_key, not is_forward))
+        cand_rates = [r for r in (k_fwd, k_rev) if r is not None and r > 0]
+        k_edge_min = min(cand_rates) if cand_rates else 0.0
+        k_slow_max = self._max_unscaled_channel_rate(
+            edge=edge,
+            prev_state=prev_state,
+            next_state=next_state,
+            rxn_key=rxn_key,
+            is_forward=is_forward,
+            prev_channels=prev_channels,
+            env_pressure=env_pressure,
+        )
 
-            new_scale = old_scale * alpha_step
-            if k_edge_min > 0.0 and k_slow_max > 0.0:
-                min_allowed = (gamma * k_slow_max) / k_edge_min
-                new_scale = max(new_scale, min_allowed)
-            cap_alpha = self._cap_alpha()
-            if cap_alpha > 0.0:
-                new_scale = max(new_scale, cap_alpha)
-            new_scale = float(min(1.0, max(1e-15, new_scale)))
-            if new_scale < 1.0:
-                self._pair_scales[edge] = new_scale
-                self._basin_states.add(prev_state)
-                self._basin_states.add(next_state)
+        new_scale = old_scale * alpha_step
+        if k_edge_min > 0.0 and k_slow_max > 0.0:
+            new_scale = max(new_scale, (gamma * k_slow_max) / k_edge_min)
+        cap_alpha = self._cap_alpha()
+        if cap_alpha > 0.0:
+            new_scale = max(new_scale, cap_alpha)
+        new_scale = float(min(1.0, max(1e-15, new_scale)))
+        if new_scale < 1.0:
+            self._pair_scales[edge] = new_scale
+            self._basin_states.add(prev_state)
+            self._basin_states.add(next_state)
 
     def _record_reaction_scaling_transition(
         self,
@@ -765,9 +880,13 @@ class SuperbasinManager:
                     self._uf_union(prev_state, next_state)
         elif grouping == "energy_level":
             e_win = float(getattr(self.cfg, "mcamc_energy_window_ev", 0.3))
-            if st_prev is not None and st_next is not None:
-                if abs(st_prev.energy - st_next.energy) <= e_win:
-                    self._uf_union(prev_state, next_state)
+            if (
+                st_prev is not None
+                and st_next is not None
+                and np.isfinite(st_prev.energy)
+                and np.isfinite(st_next.energy)
+            ) and abs(st_prev.energy - st_next.energy) <= e_win:
+                self._uf_union(prev_state, next_state)
 
     # ------------------------------------------------------------------
     #  JSON persistence for restart
@@ -796,6 +915,29 @@ class SuperbasinManager:
                 [k[0], k[1], int(v)] for k, v in self._mcamc_pair_counts.items()
             ],
             "uf_parent": dict(self._uf_parent),
+            "mcamc_states_meta": {
+                sk: {
+                    "energy": (
+                        float(st.energy) if np.isfinite(st.energy) else None
+                    ),
+                    "channels": [
+                        [
+                            ch.rxn_key,
+                            bool(ch.is_forward),
+                            int(ch.nmatched),
+                            float(ch.base_rate),
+                            bool(ch.has_gas),
+                            ch.gas_key,
+                        ]
+                        for ch in st.channels
+                    ],
+                    "dest_map": [
+                        [rk, bool(fwd), str(dst)]
+                        for (rk, fwd), dst in st.dest_map.items()
+                    ],
+                }
+                for sk, st in self._mcamc_states.items()
+            },
         }
 
     def save(self, path: Path | str) -> None:
@@ -835,3 +977,37 @@ class SuperbasinManager:
         self._uf_parent = {
             str(k): str(v) for k, v in data.get("uf_parent", {}).items()
         }
+        self._uf_members = defaultdict(set)
+        for node in list(self._uf_parent):
+            root = self._uf_find(node)
+            self._uf_members.setdefault(root, set()).add(node)
+        self._uf_members = dict(self._uf_members)
+        self._mcamc_states = {}
+        self._mcamc_anchors = {}
+        for sk, meta in data.get("mcamc_states_meta", {}).items():
+            e_raw = meta.get("energy")
+            e_val = float(e_raw) if e_raw is not None else float("nan")
+            ch_list = [
+                ChannelRate(
+                    rxn_key=str(c[0]),
+                    is_forward=bool(c[1]),
+                    nmatched=int(c[2]),
+                    base_rate=float(c[3]),
+                    has_gas=bool(c[4]),
+                    gas_key=str(c[5]) if c[5] is not None else None,
+                )
+                for c in meta.get("channels", [])
+            ]
+            d_map = {
+                (str(rk), bool(fwd)): str(dst)
+                for rk, fwd, dst in meta.get("dest_map", [])
+            }
+            self._mcamc_states[str(sk)] = _MCAMCStateCache(
+                state_key=str(sk),
+                energy=e_val,
+                channels=ch_list,
+                match_modes={},
+                dest_map=d_map,
+                patch=None,
+                _anchors_ref=self._mcamc_anchors,
+            )

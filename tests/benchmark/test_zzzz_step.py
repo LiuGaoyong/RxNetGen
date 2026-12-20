@@ -13,12 +13,9 @@ from rxnetgen.runner import (  # noqa: F401
     ReactionNetworkGenerator,
 )
 from rxnetgen.runner.common._base import RunnerABC
-from rxnetgen.runner.otfkmc import (
-    OTFKMC as OnTheFlyKMC_v2,  # noqa: F401
-)
-from rxnetgen.runner.rxngen import (
-    ReactionNetworkGenerator as ReactionNetworkGenerator_v2,  # noqa: F401
-)
+
+OnTheFlyKMC_v2 = OnTheFlyKMC
+ReactionNetworkGenerator_v2 = ReactionNetworkGenerator
 
 this_dir = Path(__file__).parent
 

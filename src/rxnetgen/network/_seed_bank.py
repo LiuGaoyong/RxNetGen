@@ -18,10 +18,12 @@ Implements the P2 seed-generation design from ``roundtable-event-search.md``:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 from typing import TYPE_CHECKING
 
 import numpy as np
+from ase.geometry import find_mic
 from graphatoms.system import SysGraph
 
 if TYPE_CHECKING:
@@ -150,6 +152,54 @@ def _active_free_atoms(graph: SysGraph, mask: np.ndarray) -> np.ndarray:
     return np.asarray(sorted(active), dtype=int)
 
 
+_L1_BANK_CACHE: OrderedDict[tuple[str, int, int, int], list[np.ndarray]] = (
+    OrderedDict()
+)
+_L1_BANK_CACHE_MAX = 256
+
+
+def _collect_l1_active_bonds(
+    graph: SysGraph,
+    mask: np.ndarray,
+    active_set: set[int],
+) -> list[tuple[float, int, int, np.ndarray]]:
+    """Collect sorted active bond unit vectors ``(dist, i, j, unit_vec)``."""
+    pair = getattr(graph, "pair", None)
+    if pair is None or len(pair) == 0:
+        return []
+    positions = np.asarray(graph.positions, dtype=float)
+    use_pbc = bool(getattr(graph, "is_periodic", False))
+    cell = graph.ase_cell if use_pbc else None
+    pbc = graph.ase_pbc if use_pbc else None
+    bonds: list[tuple[float, int, int, np.ndarray]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for raw_i, raw_j in np.asarray(pair, dtype=int):
+        i, j = int(raw_i), int(raw_j)
+        if i == j or not (mask[i] and mask[j]):
+            continue
+        if i not in active_set and j not in active_set:
+            continue
+        edge = (i, j) if i < j else (j, i)
+        if edge in seen_pairs:
+            continue
+        seen_pairs.add(edge)
+        delta = positions[edge[1]] - positions[edge[0]]
+        if use_pbc:
+            delta_mic, dist_arr = find_mic(
+                delta,
+                cell,
+                pbc=pbc,  # type: ignore[arg-type]
+            )
+            delta = np.asarray(delta_mic, dtype=float).reshape(3)
+            dist = float(np.asarray(dist_arr).reshape(-1)[0])
+        else:
+            dist = float(np.linalg.norm(delta))
+        if dist > 1e-6:
+            bonds.append((dist, edge[0], edge[1], delta / dist))
+    bonds.sort(key=lambda item: (item[0], item[1], item[2]))
+    return bonds
+
+
 def _build_l1_primitives(
     graph: SysGraph,
     mask: np.ndarray,
@@ -172,8 +222,6 @@ def _build_l1_primitives(
     sphere_dirs = _fibonacci_sphere(n_sphere_dirs) @ rot3.T
 
     candidates: list[np.ndarray] = []
-
-    # 1. Single-atom quasi-uniform directions on core/adsorbate atoms.
     for atom_i in active[:max_single_atoms]:
         slot = pos_to_slot[int(atom_i)]
         for u in sphere_dirs:
@@ -181,47 +229,21 @@ def _build_l1_primitives(
             vec[slot] = u
             candidates.append(vec.reshape(-1))
 
-    # 2. Bond-stretch (dissociation/association) and concerted pair moves.
-    pair = getattr(graph, "pair", None)
-    if pair is not None and len(pair) > 0:
-        positions = np.asarray(graph.positions, dtype=float)
-        bonds: list[tuple[float, int, int]] = []
-        seen_pairs: set[tuple[int, int]] = set()
-        for raw_i, raw_j in np.asarray(pair, dtype=int):
-            i, j = int(raw_i), int(raw_j)
-            if i == j or not (mask[i] and mask[j]):
-                continue
-            if i not in active_set and j not in active_set:
-                continue
-            edge = (i, j) if i < j else (j, i)
-            if edge in seen_pairs:
-                continue
-            seen_pairs.add(edge)
-            dist = float(
-                np.linalg.norm(positions[edge[1]] - positions[edge[0]])
-            )
-            if dist > 1e-6:
-                bonds.append((dist, edge[0], edge[1]))
-        bonds.sort(key=lambda item: (item[0], item[1], item[2]))
-        inv_sqrt2 = 1.0 / np.sqrt(2.0)
-        for _, i, j in bonds[:max_bonds]:
-            delta = positions[j] - positions[i]
-            u = delta / float(np.linalg.norm(delta))
-            si, sj = pos_to_slot[i], pos_to_slot[j]
-            # Anti-symmetric stretch (+ / -)
-            for sign in (1.0, -1.0):
-                v_stretch = np.zeros((n_free, 3), dtype=float)
-                v_stretch[si] = -sign * inv_sqrt2 * u
-                v_stretch[sj] = sign * inv_sqrt2 * u
-                candidates.append(v_stretch.reshape(-1))
-            # Concerted pair slide (+ / -)
-            for sign in (1.0, -1.0):
-                v_pair = np.zeros((n_free, 3), dtype=float)
-                v_pair[si] = sign * inv_sqrt2 * u
-                v_pair[sj] = sign * inv_sqrt2 * u
-                candidates.append(v_pair.reshape(-1))
+    bonds = _collect_l1_active_bonds(graph, mask, active_set)
+    inv_sqrt2 = 1.0 / np.sqrt(2.0)
+    for _, i, j, u in bonds[:max_bonds]:
+        si, sj = pos_to_slot[i], pos_to_slot[j]
+        for sign in (1.0, -1.0):
+            v_stretch = np.zeros((n_free, 3), dtype=float)
+            v_stretch[si] = -sign * inv_sqrt2 * u
+            v_stretch[sj] = sign * inv_sqrt2 * u
+            candidates.append(v_stretch.reshape(-1))
+        for sign in (1.0, -1.0):
+            v_pair = np.zeros((n_free, 3), dtype=float)
+            v_pair[si] = sign * inv_sqrt2 * u
+            v_pair[sj] = sign * inv_sqrt2 * u
+            candidates.append(v_pair.reshape(-1))
 
-    # Deduplicate near-identical signed directions while preserving opposites.
     unique: list[np.ndarray] = []
     for vec in candidates:
         norm = float(np.linalg.norm(vec))
@@ -254,8 +276,23 @@ def _l2_sobol_direction(
 
     active = _active_free_atoms(graph, mask)
     positions = np.asarray(graph.positions, dtype=float)
-    centroid = np.mean(positions[active], axis=0)
-    dists = np.linalg.norm(positions[free_idx] - centroid, axis=1)
+    if bool(getattr(graph, "is_periodic", False)):
+        anchor = positions[int(active[0])]
+        rel_act, _ = find_mic(
+            positions[active] - anchor,
+            graph.ase_cell,
+            pbc=graph.ase_pbc,  # type: ignore[arg-type]
+        )
+        centroid = anchor + np.mean(rel_act, axis=0)
+        _, dists = find_mic(
+            positions[free_idx] - centroid,
+            graph.ase_cell,
+            pbc=graph.ase_pbc,  # type: ignore[arg-type]
+        )
+        dists = np.asarray(dists, dtype=float).reshape(-1)
+    else:
+        centroid = np.mean(positions[active], axis=0)
+        dists = np.linalg.norm(positions[free_idx] - centroid, axis=1)
     order = np.argsort(dists, kind="mergesort")
     sub_atoms = free_idx[order[: min(max_sub_atoms, n_free)]]
     d_eff = 3 * len(sub_atoms)
@@ -358,13 +395,24 @@ def generate_local_bank_displacement(
             )
             return disp
 
-    # L1: local structured primitives (core/adsorbate sphere + bond/pair).
+    # L1: local structured primitives (cached per cluster geometry & mask).
     l1_idx = local_idx - n_l0
-    l1_bank = _build_l1_primitives(
-        graph,
-        mask,
-        rot_rng=np.random.default_rng(cluster_seed),
+    pos_hash = int(
+        np.round(np.sum(np.asarray(graph.positions, dtype=float)) * 1e4)
     )
+    l1_cache_key = (str(spec.cluster_key), graph.natoms, n_free, pos_hash)
+    l1_bank = _L1_BANK_CACHE.get(l1_cache_key)
+    if l1_bank is not None:
+        _L1_BANK_CACHE.move_to_end(l1_cache_key)
+    else:
+        l1_bank = _build_l1_primitives(
+            graph,
+            mask,
+            rot_rng=np.random.default_rng(cluster_seed),
+        )
+        _L1_BANK_CACHE[l1_cache_key] = l1_bank
+        while len(_L1_BANK_CACHE) > _L1_BANK_CACHE_MAX:
+            _L1_BANK_CACHE.popitem(last=False)
     if l1_idx < len(l1_bank):
         disp[free_idx] = (scale_norm * l1_bank[l1_idx]).reshape(n_free, 3)
         return disp

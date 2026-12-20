@@ -14,7 +14,19 @@ Guidance for AI coding agents working in this repository.
   comments, docstrings, commit messages and this file stay in English.
 - **Environments: uv first.** Create and manage the virtual environment with
   `uv`. Use `pixi` only to refresh `pixi.lock` (`pixi lock`); do not use
-  `pixi install`, `pixi run` or `pixi shell` to run code.
+  `pixi install`, `pixi run` or `pixi shell` to run code. Whenever
+  `pyproject.toml` is modified — including updating `version` or changing
+  dependencies / build metadata — run **both** `uv lock` and `pixi lock` in
+  the same change so `uv.lock` and `pixi.lock` stay synchronized with the
+  workspace. Do not bump `version` in `pyproject.toml` unless the user
+  explicitly asks for it.
+- **Changelog linked to PyPI.** Keep `CHANGELOG.md` synchronized with actual
+  published releases on PyPI (`https://pypi.org/pypi/rxnetgen/json` /
+  `https://pypi.org/project/rxnetgen/#history`). Published version headings,
+  release dates (`YYYY-MM-DD`), and bottom reference links
+  (`https://pypi.org/project/rxnetgen/<version>/`) must match PyPI releases,
+  while unpublished changes stay under the planned next version heading
+  (e.g., `## [0.0.2] - Unreleased`).
 
 ## Project overview
 
@@ -57,12 +69,14 @@ uv sync --group notebook      # jupyterlab / chemiscope / nglview
 uv run ruff check src tests
 uv run ruff format src tests
 uv run pytest                 # runs tests/unit
-pixi lock                     # only after changing dependencies
+pixi lock                     # after any version or dependency change in pyproject.toml
 ```
 
-After changing dependencies in `pyproject.toml`, run `uv lock` **and**
-`pixi lock`; never hand-edit either lock file or resolve their merge
-conflicts by hand.
+Whenever `pyproject.toml` changes (including bumping `version` or modifying
+dependencies), run `uv lock` **and** `pixi lock` (verify with
+`uv lock --check` and `pixi lock --check`); never hand-edit either lock file
+or resolve their merge conflicts by hand. Keep `pyproject.toml` and `uv.lock`
+pinned to official PyPI (`https://pypi.org/simple`) rather than local mirrors.
 
 ## Testing notes
 

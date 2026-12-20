@@ -44,7 +44,7 @@ from rxnetgen.runner.common._helper import (
     helper_dimer_detailed,
     helper_optimization,
 )
-from rxnetgen.runner.otfkmc import OTFKMC
+from rxnetgen.runner import OTFKMC
 
 DATA = Path(__file__).parent.parent / "data"
 _H_EV_S = _hplanck / _e

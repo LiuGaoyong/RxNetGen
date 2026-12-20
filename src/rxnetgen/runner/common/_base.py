@@ -2,7 +2,6 @@ import json
 import os
 import sys
 from abc import abstractmethod
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +14,7 @@ os.environ["LOGURU_FORMAT"] = LOGURU_FORMAT = (
 import hydra
 import numpy as np
 from ase import Atoms
-from ase.io import iread
+from ase.io import read as ase_read
 from ase.units import _e as _electron_charge
 from ase.units import kB as _boltzmann_constant
 from loguru._logger import Core, Logger
@@ -36,6 +35,7 @@ from graphatoms.utils.bytestool import atomic_write_text
 from graphatoms.utils.parser import hydra_parse
 
 from ._helper import helper_optimization
+import contextlib
 
 _kB_in_JperK = _boltzmann_constant * _electron_charge
 LOGURU_FORMAT = os.environ["LOGURU_FORMAT"]
@@ -189,66 +189,132 @@ def parse_system(
     return result
 
 
+def read_configured_batch_atoms(
+    config: Config,
+) -> tuple[str, list[Atoms]] | None:
+    """Read multi-frame trajectory if ``config.atoms`` specifies a file read."""
+    atoms_cfg = getattr(config, "atoms", None)
+    if atoms_cfg is None:
+        return None
+    filename: str | None = None
+    if isinstance(atoms_cfg, AseReadAtomsConfig):
+        filename = str(atoms_cfg.filename)
+    elif isinstance(atoms_cfg, DictConfig):
+        cfg_type = OmegaConf.get_type(atoms_cfg)
+        target = str(atoms_cfg.get("_target_", ""))
+        if (
+            cfg_type is AseReadAtomsConfig or target == "ase.io.read"
+        ) and atoms_cfg.get("filename") is not None:
+            filename = str(atoms_cfg.filename)
+    if not filename:
+        return None
+    frames = ase_read(filename, index=":")
+    if isinstance(frames, Atoms):
+        return filename, [frames]
+    return filename, list(frames)
+
+
+def _collect_bulk_clusters_for_system(
+    config: Config,
+    system: System,
+    spatial_index: Any,
+    active_mask: np.ndarray | None,
+) -> list[Cluster]:
+    """Carve bulk single-core clusters for inner unfixed atoms."""
+    if system.is_outer is None:
+        raise ValueError("System.is_outer is None.")
+    is_moved = (
+        np.ones_like(system.is_outer, dtype=bool)
+        if system.is_fix is None
+        else np.logical_not(system.is_fix)
+    )
+    mask = np.logical_and(np.logical_not(system.is_outer), is_moved)
+    if active_mask is not None:
+        mask = np.logical_and(mask, np.asarray(active_mask, dtype=bool))
+    bulk_cores = [
+        np.array([int(idx)], dtype=np.int32) for idx in np.flatnonzero(mask)
+    ]
+    if not bulk_cores:
+        return []
+    return Cluster.batch_from_select(
+        system,
+        bulk_cores,
+        env_threshold=config.site.env_threshold,
+        max_moved_threshold=config.site.max_moved_threshold,
+        method=config.site.method,
+        spatial_index=spatial_index,
+    )
+
+
 def find_clusters(
     config: Config,
     system: System,
     gas_lst: list[Gas],
     logger: Logger | None = None,
     equivalence: EquivalenceRegistry | None = None,
+    *,
+    active_mask: np.ndarray | None = None,
 ) -> tuple[dict[tuple[bool, int, str], Cluster], float]:
-    """Enumerate the unique clusters of a system for exploration.
-
-    Exact graph hashes are deduplicated first. When
-    `config.geometry.tolerance > 0` and `equivalence` is given, an ITLEE
-    pass then merges geometrically equivalent local environments.
-    """
+    """Enumerate the unique clusters of a system for exploration."""
     oesc = bool(config.exploration.surface_only_explore_single_core)
-    if oesc and len(gas_lst) == 0:
-        max_ncore = 1
-    else:
-        max_ncore = int(config.exploration.max_ncore_for_surface)
+    max_ncore = (
+        1
+        if oesc and len(gas_lst) == 0
+        else int(config.exploration.max_ncore_for_surface)
+    )
+    spatial_cutoff = (
+        max(6.0, float(config.site.env_threshold))
+        if str(config.site.method).lower() == "distance"
+        else 6.0
+    )
+    spatial_index = system.get_spatial_index(cutoff=spatial_cutoff)
 
     values: list[Cluster] = []
     keys: list[tuple[bool, int, str]] = []
-    for core in system.get_site_core(max_ncore=max_ncore):  # type: ignore
-        idx_core = np.unique(np.where(core)).astype(int)  # type: ignore
-        values.append(
-            Cluster.from_select(
-                system,
-                idx_core,
-                env_threshold=config.site.env_threshold,
-                max_moved_threshold=config.site.max_moved_threshold,
-                method=config.site.method,
-            )
-        )
-        keys.append((True, len(idx_core), values[-1].hash))
-    if bool(config.exploration.allow_explore_bulk):
-        if system.is_outer is None:
-            msg = "System.is_outer is None."
-            raise ValueError(msg)
-        if system.is_fix is None:
-            is_moved = np.ones_like(system.is_outer, dtype=bool)
-        else:
-            is_moved = np.logical_not(system.is_fix)
-        is_inner = np.logical_not(system.is_outer)
-        mask = np.logical_and(is_inner, is_moved)
-        for idx in np.unique(np.where(mask)).astype(int):
-            values.append(
-                Cluster.from_select(
-                    system,
-                    np.array([idx]),
-                    env_threshold=config.site.env_threshold,
-                    max_moved_threshold=config.site.max_moved_threshold,
-                    method=config.site.method,
-                )
-            )
-            keys.append((False, 1, values[-1].hash))
+    eff_surface_active = (
+        np.asarray(active_mask, dtype=bool)
+        & np.asarray(system.is_outer, dtype=bool)
+        if active_mask is not None and system.is_outer is not None
+        else None
+    )
+    cores_by_k = system.get_site_cores(
+        max_ncore=max_ncore,
+        surface_only=True,
+        active=eff_surface_active,
+    )
+    for k in range(1, max_ncore + 1):
+        cores_k = cores_by_k.get(k)
+        if cores_k is None or len(cores_k) == 0:
+            continue
+        for c in Cluster.batch_from_select(
+            system,
+            cores_k,
+            env_threshold=config.site.env_threshold,
+            max_moved_threshold=config.site.max_moved_threshold,
+            method=config.site.method,
+            spatial_index=spatial_index,
+        ):
+            values.append(c)
+            keys.append((True, k, c.hash))
 
-    _, idxs = np.unique([i.hash for i in values], return_index=True)
+    if bool(config.exploration.allow_explore_bulk):
+        for c in _collect_bulk_clusters_for_system(
+            config, system, spatial_index, active_mask
+        ):
+            values.append(c)
+            keys.append((False, 1, c.hash))
+
+    seen_keys: set[tuple[bool, int, str]] = set()
+    unique_idxs = [
+        idx
+        for idx, key in enumerate(keys)
+        if not (key in seen_keys or seen_keys.add(key))  # type: ignore[func-returns-value]
+    ]
+    idxs = np.asarray(unique_idxs, dtype=int)
     n_exact = len(idxs)
     geometry = config.geometry
     tolerance = float(geometry.tolerance)
-    if tolerance > 0 and equivalence is not None:
+    if tolerance > 0 and equivalence is not None and len(idxs) > 0:
         idxs = _unique_clusters_by_itlee(
             values=values,
             keys=keys,
@@ -265,7 +331,7 @@ def find_clusters(
             f"{system.hash}. And {n_exact} exact-unique, "
             f"{len(idxs)} ITLEE-unique cluster."
         )
-    result = {keys[int(id)]: values[int(id)] for id in idxs}
+    result = {keys[int(i)]: values[int(i)] for i in idxs}
     energy = np.nan if system.energy is None else system.energy
     return result, energy
 
@@ -279,32 +345,30 @@ class RunnerABC:
     """
 
     def __init__(self, *, config: Config) -> None:
-        assert isinstance(config, DictConfig | Config)
+        if not isinstance(config, DictConfig | Config):
+            raise TypeError(
+                f"Expected Config or DictConfig, got {type(config)}"
+            )
         self.config: Config = config
         self.path = Path(config.outputs)
         self.path.mkdir(parents=True, exist_ok=True)
 
-        # Logger Configuration
         loglevel = str(config.loglevel).upper()
         try:
             hydracfg = hydra.core.hydra_config.HydraConfig.get()  # type: ignore
-            outlogfile = str(hydracfg.job_logging.handlers.file.filename)
         except Exception:
-            outlogfile = hydracfg = None
-        outlogfile = config.logfile
-        assert outlogfile is not None
-        outlogfile = str(outlogfile)
+            hydracfg = None
+        if config.logfile is None:
+            raise ValueError("config.logfile must not be None.")
+        outlogfile = str(config.logfile)
 
-        # Logger Setting
         self.logger = log = create_logger(config, self.path)
-
-        # logging directory configuration
-        if hydracfg is not None:
-            output_dir = hydracfg.runtime.output_dir
-        else:
-            output_dir = config.outputs
-        output_dir = Path(output_dir).absolute()
-        self._log_length = 80  # the maximum length of the line in loguru
+        output_dir = Path(
+            hydracfg.runtime.output_dir
+            if hydracfg is not None
+            else config.outputs
+        ).absolute()
+        self._log_length = 80
         log.info("=" * self._log_length)
         log.info("The Configuration:\n" + OmegaConf.to_yaml(config))
         log.info(f"Working floder   : {os.getcwd()}")
@@ -314,54 +378,78 @@ class RunnerABC:
         log.info(f"Output loglevel  : {loglevel.upper()}")
         log.info("=" * self._log_length)
 
-        # check parallel mode
-        parallel = str(config.parallel).lower()
-        if hydracfg is not None and hydracfg.mode == "MULTIRUN":
-            if parallel != "serial":
-                msg = (
-                    "Please delete '--multirun,-m' option "
-                    "when running this script. The multirun "
-                    "mode is not supported because this program "
-                    f"will be parallelized by '{parallel}' innerly."
-                )
-                self.logger.error(self._reformat_message(msg))
-                raise ValueError(msg)
-        if parallel not in [
-            "serial",
-            "multiprocessing",
-            "ray",
-        ]:
+        parallel = self._validate_runner_mode(hydracfg)
+        T = self.config.event.temperature
+        self.__kBT_in_J = T * _kB_in_JperK
+        gas_box_length = self.config.gas_pressure_cache_box_length
+        self.__gas_box_volume: float = (gas_box_length * 1e-10) ** 3
+        self.network = ReactionNetwork.from_config(
+            self.config, restart=None, remote_mode=False
+        )
+        self.gas_number_dct: dict[str, float] = {}
+        self.__gas_lst: list[Gas] = []
+        self._initialize_gases_and_executor(parallel)
+        self.logger.info(
+            "The configuration of network-metadata:\n"
+            + OmegaConf.to_yaml(self.network.metadata.basic)
+        )
+        self.logger.info("=" * self._log_length)
+        msg = f"Gas number dict: {self.gas_number_dct}"
+        self.logger.info(self._reformat_message(msg))
+        self.__gas_number_path = self.path.joinpath("gas_number.json")
+        if self.config.run_type.lower() == "otfkmc":
+            if self.config.restart:
+                self.load_gas_number_dct()
+                msg1 = f"Load gas number dict from {self.__gas_number_path}"
+                msg2 = f"Gas number dict(reload): {self.gas_number_dct}"
+                self.logger.info(self._reformat_message(msg1))
+                self.logger.info(self._reformat_message(msg2))
+            else:
+                self.persist_gas_number_dct()
+                msg = f"Persist gas number dict to {self.__gas_number_path}"
+                self.logger.info(self._reformat_message(msg))
+        self.network.persistence()
+
+    def _validate_runner_mode(self, hydracfg: Any) -> str:
+        """Validate ``parallel`` backend and ``run_type`` options."""
+        parallel = str(self.config.parallel).lower()
+        if (
+            hydracfg is not None
+            and hydracfg.mode == "MULTIRUN"
+            and parallel != "serial"
+        ):
+            msg = (
+                "Please delete '--multirun,-m' option "
+                "when running this script. The multirun "
+                "mode is not supported because this program "
+                f"will be parallelized by '{parallel}' innerly."
+            )
+            self.logger.error(self._reformat_message(msg))
+            raise ValueError(msg)
+        if parallel not in ["serial", "multiprocessing", "ray"]:
             msg = (
                 f"Invalid parallel mode: {parallel}. Please choose one from "
                 "'serial', 'multiprocessing', 'ray'."
             )
             self.logger.error(self._reformat_message(msg))
             raise ValueError(msg)
-        # check run_type
         if self.config.run_type not in ["otfkmc", "rxngen"]:
-            msg = f"Invalid run_type: {self.config.run_type}."
-            msg += " Please choose one from 'otfkmc', 'rxngen'."
+            msg = (
+                f"Invalid run_type: {self.config.run_type}. "
+                "Please choose one from 'otfkmc', 'rxngen'."
+            )
             self.logger.error(self._reformat_message(msg))
             raise ValueError(msg)
         validate_search_reuse_modes(self.config)
+        return parallel
 
-        T = self.config.event.temperature
-        self.__kBT_in_J = T * _kB_in_JperK
-        gas_box_length = self.config.gas_pressure_cache_box_length
-        self.__gas_box_volume: float = (gas_box_length * 1e-10) ** 3  # m^3
-        self.network = ReactionNetwork.from_config(
-            self.config, restart=None, remote_mode=False
-        )
+    def _initialize_gases_and_executor(self, parallel: str) -> None:
+        """Parse gases, create worker executor, and relax uncached gases."""
         gas_name_set = sorted(
             set(self.network.metadata.basic.gas_sticking.keys())
             | set(self.config.initial_gas_pressure.keys())
         )
         new_gas_sticking_dct: dict[str, float] = {}
-        self.gas_number_dct: dict[str, float] = {}
-        self.__gas_lst: list[Gas] = []
-
-        # Parse all gases first so gas_sticking is normalized before creating
-        # multiprocessing workers (which receive a frozen worker_config copy).
         parsed_gases: list[tuple[str, float, Gas, str]] = []
         cached_gases: dict[str, Gas] = {}
         to_opt_gases: list[tuple[str, float, Gas, str]] = []
@@ -378,15 +466,15 @@ class RunnerABC:
             new_gas_sticking_dct[gas.smiles] = sticking
             if gas_k in self.network.db_gas:
                 loaded_gas = self.network.read_sysgraph(gas_k, "gas")
-                assert isinstance(loaded_gas, Gas)
+                if not isinstance(loaded_gas, Gas):
+                    raise TypeError(f"Expected Gas for {gas_k}")
                 cached_gases[gas_name] = loaded_gas
             else:
                 to_opt_gases.append((gas_name, sticking, gas, gas_k))
 
         self.config.event.gas_sticking = new_gas_sticking_dct
-
-        pworkers = int(self.config.parallel_workers)
-        pworkers: int | None = None if pworkers <= 0 else pworkers
+        raw_pw = int(self.config.parallel_workers)
+        pworkers: int | None = None if raw_pw <= 0 else raw_pw
         self.executor = get_executor(
             backend=parallel,
             nworkers=pworkers,
@@ -399,7 +487,36 @@ class RunnerABC:
                 getattr(self.config, "ray_reserve_driver_cpus", -1)
             ),
         )
+        self._optimize_missing_gases(parallel, to_opt_gases, cached_gases)
 
+        for gas_name, sticking, _, gas_k in parsed_gases:
+            gas = cached_gases[gas_name]
+            self.__gas_lst.append(gas)
+            self.network.write_sysgraph(gas, type="gas")
+            p = self.config.initial_gas_pressure.get(gas_name, 0.0)
+            self.gas_number_dct[gas_k] = (
+                p * self.__gas_box_volume / self.__kBT_in_J
+            )
+            new_gas_sticking_dct[gas.smiles] = sticking
+        self.network.metadata.basic.gas_sticking = new_gas_sticking_dct
+        self.config.event.gas_sticking = new_gas_sticking_dct
+        log = self.logger
+        log.info("=" * self._log_length)
+        log.info(f"New gas sticking dict: {new_gas_sticking_dct}")
+        log.info("The Configuration:\n" + OmegaConf.to_yaml(self.config))
+        log.info("Update the Configuration of `gas_sticking`.")
+        log.info("=" * self._log_length)
+
+    def _optimize_missing_gases(
+        self,
+        parallel: str,
+        to_opt_gases: list[tuple[str, float, Gas, str]],
+        cached_gases: dict[str, Gas],
+    ) -> None:
+        """Optimize any gases not yet stored in ``network.db_gas``."""
+        run_vib = event_requires_vibration(
+            self.config.event
+        ) or event_uses_lazy_vibration(self.config.event)
         if len(to_opt_gases) > 1 and parallel == "multiprocessing":
             from ._helper_tasks import (
                 HelperOptimizationResult,
@@ -419,10 +536,7 @@ class RunnerABC:
                     graph_label=gas_name,
                     allow_hash_change=False,
                     allow_not_connected=False,
-                    run_vibration=(
-                        event_requires_vibration(self.config.event)
-                        or event_uses_lazy_vibration(self.config.event)
-                    ),
+                    run_vibration=run_vib,
                     deep_copy=True,
                 )
                 for gas_name, _, gas, _ in to_opt_gases
@@ -431,85 +545,44 @@ class RunnerABC:
                 while gas_futs:
                     batch_res, gas_futs = self.executor.wait_batch(gas_futs)
                     for opt_res in batch_res:
-                        assert isinstance(opt_res, HelperOptimizationResult)
+                        if not isinstance(opt_res, HelperOptimizationResult):
+                            raise TypeError("Unexpected optimization result.")
                         gname = str(opt_res.graph_label)
-                        if isinstance(opt_res.result, Gas):
-                            cached_gases[gname] = opt_res.result
-                            msg = (
-                                f"Optimized gas({gname}) in "
-                                f"{opt_res.cost_time:.2f} seconds."
-                            )
-                            self.logger.info(self._reformat_message(msg))
-                        else:
+                        if not isinstance(opt_res.result, Gas):
                             msg = (
                                 f"Failed to optimize gas({gname}): "
                                 f"{opt_res.message}"
                             )
                             self.logger.error(self._reformat_message(msg))
                             raise ValueError(msg)
+                        cached_gases[gname] = opt_res.result
+                        msg = (
+                            f"Optimized gas({gname}) in "
+                            f"{opt_res.cost_time:.2f} seconds."
+                        )
+                        self.logger.info(self._reformat_message(msg))
             except Exception:
                 self.executor.shutdown()
                 raise
-        else:
-            for gas_name, _, gas, _ in to_opt_gases:
-                opt_gas, _, cost_time = helper_optimization(
-                    config=self.config,
-                    graph=gas,
-                    raise_when_fail=True,
-                    allow_hash_change=False,
-                    allow_not_connected=False,
-                    run_vibration=(
-                        event_requires_vibration(self.config.event)
-                        or event_uses_lazy_vibration(self.config.event)
-                    ),
-                    deep_copy=True,
-                )
-                msg = f"Optimized gas({gas_name}) in {cost_time:.2f} seconds."
-                self.logger.info(self._reformat_message(msg))
-                if not isinstance(opt_gas, Gas):
-                    msg = f"Failed to optimize gas({gas_name})."
-                    self.logger.error(self._reformat_message(msg))
-                    raise ValueError(msg)
-                cached_gases[gas_name] = opt_gas
+            return
 
-        for gas_name, sticking, _, gas_k in parsed_gases:
-            gas = cached_gases[gas_name]
-            self.__gas_lst.append(gas)
-            self.network.write_sysgraph(gas, type="gas")
-            p = self.config.initial_gas_pressure.get(gas_name, 0.0)
-            V, kBT = self.__gas_box_volume, self.__kBT_in_J
-            self.gas_number_dct[gas_k] = p * V / kBT
-            new_gas_sticking_dct[gas.smiles] = sticking
-        self.network.metadata.basic.gas_sticking = new_gas_sticking_dct
-        self.config.event.gas_sticking = new_gas_sticking_dct
-        log.info("=" * self._log_length)
-        log.info(f"New gas sticking dict: {new_gas_sticking_dct}")
-        log.info("The Configuration:\n" + OmegaConf.to_yaml(self.config))
-        log.info("Update the Configuration of `gas_sticking`.")
-        log.info("=" * self._log_length)
-        log.info(
-            "The configuration of network-metadata:\n"
-            + OmegaConf.to_yaml(self.network.metadata.basic)
-        )
-        log.info("=" * self._log_length)
-
-        msg = f"Gas number dict: {self.gas_number_dct}"
-        self.logger.info(self._reformat_message(msg))
-        self.__gas_number_path = self.path.joinpath("gas_number.json")
-        if self.config.run_type.lower() == "otfkmc":
-            if self.config.restart:
-                self.load_gas_number_dct()
-                msg1 = f"Load gas number dict from {self.__gas_number_path}"
-                msg2 = f"Gas number dict(reload): {self.gas_number_dct}"
-                self.logger.info(self._reformat_message(msg1))
-                self.logger.info(self._reformat_message(msg2))
-            else:
-                self.persist_gas_number_dct()
-                msg = f"Persist gas number dict to {self.__gas_number_path}"
-                self.logger.info(self._reformat_message(msg))
-
-        # persist the network for restart. [gas list]
-        self.network.persistence()
+        for gas_name, _, gas, _ in to_opt_gases:
+            opt_gas, _, cost_time = helper_optimization(
+                config=self.config,
+                graph=gas,
+                raise_when_fail=True,
+                allow_hash_change=False,
+                allow_not_connected=False,
+                run_vibration=run_vib,
+                deep_copy=True,
+            )
+            msg = f"Optimized gas({gas_name}) in {cost_time:.2f} seconds."
+            self.logger.info(self._reformat_message(msg))
+            if not isinstance(opt_gas, Gas):
+                msg = f"Failed to optimize gas({gas_name})."
+                self.logger.error(self._reformat_message(msg))
+                raise ValueError(msg)
+            cached_gases[gas_name] = opt_gas
 
     def _reformat_message(self, msg: str) -> str:
         return self.network.reformat_message(msg)
@@ -555,13 +628,41 @@ class RunnerABC:
     def get_batch_system_for(self) -> list[System]:
         """Get the batch of systems for the Reaction Network."""
         if self.config.run_type == "rxngen":
-            if isinstance(self.config.atoms, AseReadAtomsConfig):
-                msg = "Read the system list from "
-                msg += f"{self.config.atoms.filename}"
+            batch = read_configured_batch_atoms(self.config)
+            if batch is not None:
+                filename, frames = batch
+                msg = f"Read the system list from {filename}"
                 self.logger.info(self._reformat_message(msg))
-                lst: Iterable[Atoms] = iread(self.config.atoms.filename)
-                return [self.get_system_for(inp=atoms) for atoms in lst]
+                return [self.get_system_for(inp=atoms) for atoms in frames]
         return [self.get_system_for(inp=None)]
+
+    def close(self) -> None:
+        """Release executor, database resources, and logger file handlers."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            with contextlib.suppress(Exception):
+                executor.shutdown(wait=True)
+        network = getattr(self, "network", None)
+        if network is not None and hasattr(network, "close"):
+            with contextlib.suppress(Exception):
+                network.close()
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            with contextlib.suppress(Exception):
+                logger.remove()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
 
     def get_system_for(self, inp: Atoms | None) -> System:
         """Get the system object for exploration.
@@ -595,8 +696,17 @@ class RunnerABC:
             msg = f"Unknown type of input: {type(system)}"
             self.logger.error(self._reformat_message(msg))
             raise ValueError(msg)
-        sys_k = system.get_key_for_metadata(False)
-        if self.network.contain_sysgraph(sys_k, "system"):
+        from ._incremental import fast_state_key
+
+        opt_sys_enabled = bool(self.config.exploration.optimization_for_system)
+        sys_k = (
+            system.get_key_for_metadata(False)
+            if opt_sys_enabled or len(self.network.db_system) > 0
+            else fast_state_key(system)
+        )
+        if len(self.network.db_system) > 0 and self.network.contain_sysgraph(
+            sys_k, "system"
+        ):
             loaded = self.network.read_sysgraph(sys_k, "system", False)
             assert isinstance(loaded, System)
             system = loaded
@@ -636,52 +746,20 @@ class RunnerABC:
             self.gas_lst,
             self.logger,
             equivalence=self.network.equivalence,
+            active_mask=kwargs.get("active_mask"),
         )
-        return result, system.get_key_for_metadata(False), energy
+        return result, sys_k, energy
 
-    def analysis_batch(
+    def _optimize_uncached_systems_batch(
         self,
-        systems: dict[str, System | Atoms | None],
-    ) -> dict[str, tuple[dict[tuple[bool, int, str], Cluster], str, float]]:
-        """Analyze multiple systems, parallelizing uncached relaxations."""
-        if (
-            len(systems) <= 1
-            or str(self.config.parallel).lower() == "serial"
-            or not bool(self.config.exploration.optimization_for_system)
-        ):
-            return {
-                req_key: self.analysis(system=sys_obj)
-                for req_key, sys_obj in systems.items()
-            }
-
+        to_opt: dict[str, System],
+        resolved_systems: dict[str, System],
+    ) -> set[str]:
+        """Relax uncached systems in ``to_opt`` and return failed keys."""
         from ._helper_tasks import (
             HelperOptimizationResult,
             compute_optimization,
         )
-
-        resolved_systems: dict[str, System] = {}
-        to_opt: dict[str, System] = {}
-        req_to_initial_key: dict[str, str] = {}
-
-        for req_key, sys_obj in systems.items():
-            if not isinstance(sys_obj, System):
-                sys_obj = self.get_system_for(sys_obj)
-            if not isinstance(sys_obj, System):
-                msg = f"Unknown type of input: {type(sys_obj)}"
-                self.logger.error(self._reformat_message(msg))
-                raise ValueError(msg)
-            sys_k = sys_obj.get_key_for_metadata(False)
-            req_to_initial_key[req_key] = sys_k
-            if sys_k in resolved_systems or sys_k in to_opt:
-                continue
-            if self.network.contain_sysgraph(sys_k, "system"):
-                loaded = self.network.read_sysgraph(sys_k, "system", False)
-                assert isinstance(loaded, System)
-                resolved_systems[sys_k] = loaded
-                msg = f"Load system({sys_k}) from database."
-                self.logger.info(self._reformat_message(msg))
-            else:
-                to_opt[sys_k] = sys_obj
 
         failed_keys: set[str] = set()
         if len(to_opt) == 1:
@@ -713,29 +791,43 @@ class RunnerABC:
                 self.logger.info(self._reformat_message(msg))
                 self.network.write_sysgraph(system_or_msg, "system")
                 resolved_systems[sys_k] = system_or_msg
-        elif len(to_opt) > 1:
+            return failed_keys
+
+        if len(to_opt) > 1:
             worker_cfg = (
                 None
                 if getattr(self.executor, "has_worker_config", False)
                 else self.config
             )
-            futures = [
-                self.executor.submit(
-                    compute_optimization,
-                    config=worker_cfg,
-                    graph=sys_obj,
-                    graph_label=sys_k,
-                    allow_hash_change=True,
-                    allow_not_connected=False,
-                    run_vibration=False,
-                    deep_copy=True,
+            eff_nw = max(1, int(getattr(self.executor, "nworkers", 1)))
+            max_inflight = max(2, eff_nw * 2)
+            opt_items = list(to_opt.items())
+            next_idx = 0
+            futures: list[Any] = []
+            while next_idx < len(opt_items) or futures:
+                while next_idx < len(opt_items) and len(futures) < max_inflight:
+                    sys_k_sub, sys_obj_sub = opt_items[next_idx]
+                    next_idx += 1
+                    futures.append(
+                        self.executor.submit(
+                            compute_optimization,
+                            config=worker_cfg,
+                            graph=sys_obj_sub,
+                            graph_label=sys_k_sub,
+                            allow_hash_change=True,
+                            allow_not_connected=False,
+                            run_vibration=False,
+                            deep_copy=True,
+                        )
+                    )
+                if not futures:
+                    break
+                batch_res, futures = self.executor.wait_batch(
+                    futures, max_returns=max(16, eff_nw // 2)
                 )
-                for sys_k, sys_obj in to_opt.items()
-            ]
-            while futures:
-                batch_res, futures = self.executor.wait_batch(futures)
                 for opt_res in batch_res:
-                    assert isinstance(opt_res, HelperOptimizationResult)
+                    if not isinstance(opt_res, HelperOptimizationResult):
+                        raise TypeError("Unexpected optimization result.")
                     sys_k = str(opt_res.graph_label)
                     if isinstance(opt_res.result, System):
                         msg = (
@@ -752,6 +844,51 @@ class RunnerABC:
                         msg = f"Optimization system({sys_k}) failed. skip it."
                         self.logger.info(self._reformat_message(msg))
                         failed_keys.add(sys_k)
+        return failed_keys
+
+    def analysis_batch(
+        self,
+        systems: dict[str, System | Atoms | None],
+    ) -> dict[str, tuple[dict[tuple[bool, int, str], Cluster], str, float]]:
+        """Analyze multiple systems, parallelizing uncached relaxations."""
+        if (
+            len(systems) <= 1
+            or str(self.config.parallel).lower() == "serial"
+            or not bool(self.config.exploration.optimization_for_system)
+        ):
+            return {
+                req_key: self.analysis(system=sys_obj)
+                for req_key, sys_obj in systems.items()
+            }
+
+        resolved_systems: dict[str, System] = {}
+        to_opt: dict[str, System] = {}
+        req_to_initial_key: dict[str, str] = {}
+
+        for req_key, sys_obj in systems.items():
+            if not isinstance(sys_obj, System):
+                sys_obj = self.get_system_for(sys_obj)
+            if not isinstance(sys_obj, System):
+                msg = f"Unknown type of input: {type(sys_obj)}"
+                self.logger.error(self._reformat_message(msg))
+                raise ValueError(msg)
+            sys_k = sys_obj.get_key_for_metadata(False)
+            req_to_initial_key[req_key] = sys_k
+            if sys_k in resolved_systems or sys_k in to_opt:
+                continue
+            if self.network.contain_sysgraph(sys_k, "system"):
+                loaded = self.network.read_sysgraph(sys_k, "system", False)
+                if not isinstance(loaded, System):
+                    raise TypeError(f"Expected System for {sys_k}")
+                resolved_systems[sys_k] = loaded
+                msg = f"Load system({sys_k}) from database."
+                self.logger.info(self._reformat_message(msg))
+            else:
+                to_opt[sys_k] = sys_obj
+
+        failed_keys = self._optimize_uncached_systems_batch(
+            to_opt, resolved_systems
+        )
 
         out: dict[
             str, tuple[dict[tuple[bool, int, str], Cluster], str, float]

@@ -1,47 +1,170 @@
 import numpy as np
 from ase import Atoms
+from ase.data import covalent_radii as COV_R
+from ase.geometry import find_mic
 from scipy.spatial import Voronoi
 
-from rxnetgen.utils.adsorption import _get_1order_nbr
 
-
-def get_voronoi_candidates(
-    atoms: Atoms,
-    index: int,
-    *,
-    select: tuple[bool, bool, bool] = (True, True, True),
-) -> list[tuple[str, Atoms, Atoms]]:
-    """Get the NEB candidates around the `index`-th atom.
-
-    Each candidate is a pair of (intermediate, final) structures, in which
-    only the `index`-th atom is displaced to the two Voronoi vertices
-    bounding one Voronoi edge of the cell of that atom.  The initial state is
-    the input structure itself (i.e. the graph which the candidate belongs
-    to), so the pair is the `intermediate -> final` part of a candidate
-    transition path crossing one face of the Voronoi cell.  It is used by the
-    bulk exploration (see `helper_neb`).
-
-    Returns:
-        list[tuple[str, Atoms, Atoms]]:
-            the unique key of the candidate, and its intermediate/final
-            structures.
-    """
-    candidates: list[tuple[str, Atoms, Atoms]] = []
-    for k, (intermediate, final) in enumerate(
-        get_voronoi_lst(atoms, index, select=select)
-    ):
-        key = f"{index}-{k}-{_key_of_positions(intermediate, index)}"
-        key += f">{_key_of_positions(final, index)}"
-        candidates.append((key, intermediate, final))
-    return candidates
+def _format_pos_key(pos_3d: np.ndarray) -> str:
+    """Return a restart-stable 2-decimal key for a 3D coordinate."""
+    x, y, z = (round(float(v), 2) + 0.0 for v in pos_3d)
+    return f"{x:.2f},{y:.2f},{z:.2f}"
 
 
 def _key_of_positions(atoms: Atoms, index: int) -> str:
     """Get a hashable & restart-stable key of the `index`-th position."""
-    # `+ 0.0` normalizes `-0.0` (from `round`) to `0.0` so that the key is
-    # stable between the current run and a restart.
-    x, y, z = (round(float(i), 2) + 0.0 for i in atoms.positions[index])
-    return f"{x:.2f},{y:.2f},{z:.2f}"
+    return _format_pos_key(atoms.positions[index])
+
+
+def _collect_3d_voronoi_edges(
+    vor: Voronoi,
+    first_set: set[int],
+    center_proj: np.ndarray,
+) -> list[tuple[int, int]]:
+    """Collect 3D ridge edges crossing out of ``first_set`` within 10 A."""
+    edges: list[tuple[int, int]] = []
+    for ridge in vor.ridge_vertices:
+        n_rv = len(ridge)
+        if n_rv < 2 or not any(v in first_set for v in ridge):
+            continue
+        for idx in range(n_rv):
+            first = int(ridge[idx])
+            second = int(ridge[(idx + 1) % n_rv])
+            if first < 0 or second < 0:
+                continue
+            in1 = first in first_set
+            in2 = second in first_set
+            if in1 == in2:
+                continue
+            d = max(
+                float(np.linalg.norm(vor.vertices[first] - center_proj)),
+                float(np.linalg.norm(vor.vertices[second] - center_proj)),
+            )
+            if d <= 10.0:
+                edges.append((first, second) if in1 else (second, first))
+    return edges
+
+
+def _collect_2d_voronoi_edges(
+    vor: Voronoi,
+    first_set: set[int],
+    center_proj: np.ndarray,
+) -> list[tuple[int, int]]:
+    """Collect 2D region edges crossing out of ``first_set`` within 10 A."""
+    edges: list[tuple[int, int]] = []
+    for region in vor.regions:
+        if not any(v in first_set for v in region):
+            continue
+        for idx, first in enumerate(region):
+            second = region[idx + 1] if idx < len(region) - 1 else region[0]
+            if first < 0 or second < 0:
+                continue
+            d = max(
+                float(np.linalg.norm(vor.vertices[first] - center_proj)),
+                float(np.linalg.norm(vor.vertices[second] - center_proj)),
+            )
+            if d > 10.0:
+                continue
+            if first in first_set and second not in first_set:
+                edges.append((first, second))
+            elif first not in first_set and second in first_set:
+                edges.append((second, first))
+    return edges
+
+
+def get_voronoi_edge_positions(
+    atoms: Atoms,
+    index: int,
+    *,
+    select: tuple[bool, bool, bool] = (True, True, True),
+    local_cutoff: float = 8.0,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Compute Voronoi-edge ``(key, inter_pos, final_pos)`` in O(local)."""
+    n_total = len(atoms)
+    if n_total < 4:
+        return []
+    pos_all = np.asarray(atoms.positions, dtype=float)
+    nums_all = np.asarray(atoms.numbers, dtype=int)
+    center_pos = pos_all[int(index)]
+    pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+    use_pbc = bool(np.any(pbc))
+
+    if use_pbc:
+        rel_all, dists_all = find_mic(
+            pos_all - center_pos,
+            atoms.get_cell(),
+            pbc=pbc,  # type: ignore[arg-type]
+        )
+        unwrapped_all = center_pos + rel_all
+    else:
+        unwrapped_all = pos_all
+        dists_all = np.linalg.norm(pos_all - center_pos, axis=1)
+
+    if use_pbc or n_total > 64:
+        keep_mask = dists_all <= float(local_cutoff)
+        keep_mask[int(index)] = True
+        local_sys_idxs = np.flatnonzero(keep_mask)
+        if len(local_sys_idxs) < 4:
+            return []
+        local_center = int(np.searchsorted(local_sys_idxs, int(index)))
+        pts_3d = unwrapped_all[local_sys_idxs]
+        local_nums = nums_all[local_sys_idxs]
+        local_dists = dists_all[local_sys_idxs]
+    else:
+        local_center = int(index)
+        pts_3d = unwrapped_all.copy()
+        local_nums = nums_all
+        local_dists = dists_all
+
+    sel_arr = np.asarray(select, dtype=bool)
+    pts_proj = pts_3d[:, sel_arr]
+    if len(pts_proj) <= int(np.count_nonzero(sel_arr)) + 1:
+        return []
+    try:
+        vor = Voronoi(pts_proj)
+    except Exception:
+        return []
+
+    bond_cut = COV_R[int(nums_all[int(index)])] + COV_R[local_nums] + 0.3
+    nbr_1hop = np.flatnonzero(
+        (local_dists < bond_cut) & (np.arange(len(local_nums)) != local_center)
+    )
+    if nbr_1hop.size == 0:
+        return []
+    nbr_1hop_points = vor.points[np.append(nbr_1hop, [local_center])]
+    nbr_1hop_min_point = np.min(nbr_1hop_points, axis=0)
+    nbr_1hop_max_point = np.max(nbr_1hop_points, axis=0)
+    first_lst = [
+        i
+        for i in vor.regions[vor.point_region[local_center]]
+        if (
+            i >= 0
+            and np.all(vor.vertices[i] >= nbr_1hop_min_point)
+            and np.all(vor.vertices[i] <= nbr_1hop_max_point)
+        )
+    ]
+    if not first_lst:
+        return []
+
+    first_set = set(first_lst)
+    center_proj = vor.points[local_center]
+    lst = (
+        _collect_3d_voronoi_edges(vor, first_set, center_proj)
+        if int(np.count_nonzero(sel_arr)) >= 3
+        else _collect_2d_voronoi_edges(vor, first_set, center_proj)
+    )
+    specs: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for k, (first, second) in enumerate(sorted(set(lst))):
+        inter_3d = center_pos.copy()
+        final_3d = center_pos.copy()
+        inter_3d[sel_arr] = vor.vertices[first]
+        final_3d[sel_arr] = vor.vertices[second]
+        key = (
+            f"{index}-{k}-{_format_pos_key(inter_3d)}>"
+            f"{_format_pos_key(final_3d)}"
+        )
+        specs.append((key, inter_3d, final_3d))
+    return specs
 
 
 def get_voronoi_lst(
@@ -52,49 +175,33 @@ def get_voronoi_lst(
     **kwargs,
 ) -> list[tuple[Atoms, Atoms]]:
     """Get the voronoi list of the i-th atom in the atoms object."""
-    vor = Voronoi(atoms.positions.copy()[:, select])
-    nbr_1hop = _get_1order_nbr(atoms, [index])
-    nbr_1hop_points = vor.points[np.append(nbr_1hop, [index])]
-    nbr_1hop_min_point = np.min(nbr_1hop_points, axis=0)
-    nbr_1hop_max_point = np.max(nbr_1hop_points, axis=0)
-    first_lst: list[int] = [
-        i
-        for i in vor.regions[vor.point_region[index]]
-        if (
-            i >= 0
-            and np.all(vor.vertices[i] >= nbr_1hop_min_point)
-            and np.all(vor.vertices[i] <= nbr_1hop_max_point)
-        )
-    ]
-    lst: list[tuple[int, int]] = []
-    for region in vor.regions:
-        if not np.any(np.isin(region, first_lst)):
-            continue
-        for idx, first in enumerate(region):
-            second = region[idx + 1] if idx < len(region) - 1 else region[0]
-            if first < 0 or second < 0:
-                continue
-            # Both vertices of the pair must be near the `index`-th atom.
-            # Note: the vertices of the unbounded regions (i.e. the regions
-            # of the atoms at the boundary of the finite object) are far
-            # from the atoms, and they are not valid candidates.
-            d = max(
-                np.linalg.norm(vor.vertices[first] - vor.points[index]),
-                np.linalg.norm(vor.vertices[second] - vor.points[index]),
-            )
-            if d > 10.0:
-                continue
-            elif first in first_lst and second not in first_lst:
-                lst.append((first, second))
-            elif first not in first_lst and second in first_lst:
-                lst.append((second, first))
+    specs = get_voronoi_edge_positions(atoms, index, select=select)
     result: list[tuple[Atoms, Atoms]] = []
-    for first, second in sorted(set(lst)):
-        item = [atoms.copy(), atoms.copy()]
-        for idx, j in enumerate([first, second]):
-            item[idx].positions[index, select] = vor.vertices[j]
-        result.append(tuple(item))  # type: ignore
+    for _, inter_3d, final_3d in specs:
+        inter_at = atoms.copy()
+        final_at = atoms.copy()
+        inter_at.positions[index] = inter_3d
+        final_at.positions[index] = final_3d
+        result.append((inter_at, final_at))
     return result
+
+
+def get_voronoi_candidates(
+    atoms: Atoms,
+    index: int,
+    *,
+    select: tuple[bool, bool, bool] = (True, True, True),
+) -> list[tuple[str, Atoms, Atoms]]:
+    """Get the NEB candidates around the `index`-th atom."""
+    specs = get_voronoi_edge_positions(atoms, index, select=select)
+    candidates: list[tuple[str, Atoms, Atoms]] = []
+    for key, inter_3d, final_3d in specs:
+        inter_at = atoms.copy()
+        final_at = atoms.copy()
+        inter_at.positions[index] = inter_3d
+        final_at.positions[index] = final_3d
+        candidates.append((key, inter_at, final_at))
+    return candidates
 
 
 if __name__ == "__main__":
@@ -123,11 +230,8 @@ if __name__ == "__main__":
     for item in _lst:
         item = [atoms.copy(), *item]
         assert len(item) == 3
-        for idx, image in enumerate(item):
+        for image in item:
             image.numbers[image.positions[:, 2] >= 0.1] = 2
-            # image.numbers[i] = 1
-            # if idx == 0:
-            #     lst.append(image)
             print(len(lst), image.positions[i])
             lst.append(image)
     view(lst)

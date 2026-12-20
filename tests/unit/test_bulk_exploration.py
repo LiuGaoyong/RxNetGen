@@ -6,31 +6,23 @@ from ase.cluster.octahedron import Octahedron
 from graphatoms.system import Cluster, System
 from hydra import compose, initialize
 
-import rxnetgen.runner.exploration as v2expl
+import rxnetgen.runner.exploration as expl_mod
 from rxnetgen.config import CONFIG_DIR, Config
+from rxnetgen.runner import OTFKMC
 from rxnetgen.runner.common._helper_tasks import HelperNebResult
-from rxnetgen.runner.otfkmc import OTFKMC
+from rxnetgen.runner.common._orchestrator import build_bulk_specs
 
 this_dir = Path(__file__).parent
 
 
-class EagerExecutor:
-    """Run the submitted function in-process (no worker pool)."""
-
-    def submit(self, fn, *args, **kwargs):
-        return fn(*args, **kwargs)
-
-    def wait(self, futures):
-        return futures.pop(0), futures
-
-
-def fake_helper_neb(config, cluster, intermediate_atoms, final_atoms, **kwargs):
-    """Stand-in for the NEB helper: always report a failed search."""
+def _fake_compute_neb(config, cluster, cluster_key, **kwargs):
+    """Stand-in for compute_neb: report a deterministic failed search."""
+    cand_key = str(kwargs.get("candidate_key", ""))
     return HelperNebResult(
         result=None,
-        message=f"fake NEB failure for {kwargs.get('candidate_key')}",
-        candidate_key=str(kwargs.get("candidate_key", "")),
-        for_cluster=cluster.get_key_for_metadata(False),
+        message=f"fake NEB failure for {cand_key}",
+        candidate_key=cand_key,
+        for_cluster=cluster_key,
         for_system=str(kwargs.get("for_system", "")),
         is_failed=True,
     )
@@ -53,6 +45,7 @@ def config(tmp_path_factory: pytest.TempPathFactory) -> Config:
     cfg.outputs = tmp.as_posix()
     cfg.restart = False
     cfg.parallel = "serial"
+    cfg.exploration.allow_explore_bulk = True
     return cfg
 
 
@@ -75,28 +68,52 @@ def test_bulk_exploration_flow(
     cluster: Cluster,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    runner = OTFKMC(config=config)
-    candidate_runner = runner._ExplorationBase__second_step_bulk  # type: ignore
-    monkeypatch.setattr(v2expl, "helper_neb", fake_helper_neb)
-    monkeypatch.setattr(runner, "executor", EagerExecutor())
+    """Active sliding-window bulk exploration records Voronoi candidates."""
+    with OTFKMC(config=config) as runner:
+        opt_cluster = cluster.model_copy(
+            update={"energy": -10.0, "fmax": 0.001}
+        )
+        cluster_key = opt_cluster.get_key_for_metadata(False)
+        runner.network.write_sysgraph(opt_cluster, "cluster")
 
-    cluster_key = cluster.get_key_for_metadata(False)
-    candidates = runner._2step_bulk_candidates(cluster)
-    assert len(candidates) > 0
+        specs = build_bulk_specs(
+            opt_cluster,
+            runner.network.recorder.bulk,
+            config=config,
+        )
+        assert len(specs) > 0
 
-    # 1. all the candidates are submitted in one go
-    futures = candidate_runner([cluster], system_key="")
-    assert len(futures) == len(candidates)
+        calls: list[str] = []
 
-    # 2. the results are collected and every candidate is recorded as done
-    runner.collect(futures)
-    for key, _, _ in candidates:
-        assert f"{cluster_key}@{key}" in runner.network.recorder.bulk
+        def tracked_neb(*args, **kwargs):
+            calls.append(str(kwargs.get("candidate_key", "")))
+            return _fake_compute_neb(*args, **kwargs)
 
-    # 3. the exploration of the cluster is finished when the list is empty
-    assert runner._2step_bulk_candidates(cluster) == []
-    assert candidate_runner([cluster], system_key="") == []
+        monkeypatch.setattr(expl_mod, "compute_neb", tracked_neb)
+        monkeypatch.setattr(
+            runner,
+            "analysis",
+            lambda system=None, **kw: (
+                {(False, 1, opt_cluster.hash): opt_cluster},
+                "sys-bulk",
+                -10.0,
+            ),
+        )
 
+        ok, _ = runner.explore(None)
+        assert ok is True
+        assert len(calls) == len(specs)
+        for cand_key, _, _, _ in specs:
+            assert f"{cluster_key}@{cand_key}" in runner.network.recorder.bulk
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])
+        # Second pass skips all already-explored bulk candidates
+        calls.clear()
+        ok2, _ = runner.explore(None)
+        assert ok2 is True
+        assert calls == []
+        assert (
+            build_bulk_specs(
+                opt_cluster, runner.network.recorder.bulk, config=config
+            )
+            == []
+        )

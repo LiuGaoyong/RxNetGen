@@ -142,13 +142,39 @@ def test_filter_steric_clashes_removes_blocked_sites() -> None:
         parse_bonds=cfg.bonds,  # type: ignore[arg-type]
         parse_atoms_is_outer_or_not=True,
     )
-    # Pad clean match rows with -1 for the added spectator atom: blocking the
-    # landing site drops the colliding match rows completely.
-    padded = np.hstack(
-        [kept_clean, np.full((len(kept_clean), 1), -1, dtype=int)]
+    # Compact match rows (M, n_r) map pat_idx -> sys_idx directly (no padding
+    # needed when a spectator atom is appended); blocking kept_clean[0]'s
+    # landing site drops kept_clean[0] (and blocking all landing sites drops
+    # every row).
+    assert (
+        filter_steric_clashes(blocked_sys, rxn, kept_clean[0], scale=0.6)
+        is None
     )
-    assert filter_steric_clashes(blocked_sys, rxn, padded, scale=0.6) is None
-    assert filter_steric_clashes(blocked_sys, rxn, padded[0], scale=0.6) is None
+    kept_partial = filter_steric_clashes(
+        blocked_sys, rxn, kept_clean, scale=0.6
+    )
+    assert kept_partial is None or len(kept_partial) < len(kept_clean)
+
+    all_blocked_at = base_at.copy()
+    all_blocked_at.info.clear()
+    seen_landings: list[np.ndarray] = []
+    for r_row in kept_clean:
+        cand_r, _ = rxn.apply_once(base_at.copy(), r_row)
+        d_r = np.linalg.norm(cand_r.positions - base_at.positions, axis=1)
+        lp = cand_r.positions[int(np.argmax(d_r))].copy()
+        if all(float(np.linalg.norm(lp - p0)) > 0.2 for p0 in seen_landings):
+            seen_landings.append(lp)
+            all_blocked_at.append("Pt")
+            all_blocked_at.positions[-1] = lp + np.array([0.05, 0.0, 0.0])
+    all_blocked_sys = System.from_ase(
+        atoms=all_blocked_at,
+        parse_bonds=cfg.bonds,  # type: ignore[arg-type]
+        parse_atoms_is_outer_or_not=True,
+    )
+    assert (
+        filter_steric_clashes(all_blocked_sys, rxn, kept_clean, scale=0.6)
+        is None
+    )
 
     # Moving the spectator far away (no steric overlap) keeps all clean rows.
     far_at = base_at.copy()
@@ -160,7 +186,7 @@ def test_filter_steric_clashes_removes_blocked_sites() -> None:
         parse_bonds=cfg.bonds,  # type: ignore[arg-type]
         parse_atoms_is_outer_or_not=True,
     )
-    kept_far = filter_steric_clashes(far_sys, rxn, padded, scale=0.6)
+    kept_far = filter_steric_clashes(far_sys, rxn, kept_clean, scale=0.6)
     assert kept_far is not None
     assert len(kept_far) == len(kept_clean)
 

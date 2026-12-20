@@ -31,6 +31,37 @@ if TYPE_CHECKING:
 # fail on any installation that does not happen to have ray installed.
 
 
+def ray_wait_ready(
+    refs: list[Any],
+    *,
+    max_returns: int = 16,
+    timeout: float | None = 0.0,
+    **kwargs: Any,
+) -> tuple[list[Any], list[Any]]:
+    """Block until >=1 Ray ref completes, then drain any extra ready refs."""
+    if not refs:
+        return [], []
+    n_req = min(max(1, int(max_returns)), len(refs))
+    if timeout is None:
+        done, remaining = ray.wait(  # type: ignore
+            refs, num_returns=n_req, **kwargs
+        )
+        return list(done), list(remaining)
+    done, remaining = ray.wait(  # type: ignore
+        refs, num_returns=1, **kwargs
+    )
+    if n_req > 1 and remaining:
+        extra, remaining = ray.wait(  # type: ignore
+            remaining,
+            num_returns=min(n_req - 1, len(remaining)),
+            timeout=0.0,
+            **kwargs,
+        )
+        if extra:
+            done = list(done) + list(extra)
+    return list(done), list(remaining)
+
+
 class RayExecutor(ParallelExecutorABC):
     """An executor backed by :mod:`ray`."""
 
@@ -51,15 +82,15 @@ class RayExecutor(ParallelExecutorABC):
             )
         if not ray.is_initialized():  # type: ignore
             init_kw = dict(kwargs)
-            if (
-                "RAY_ADDRESS" not in os.environ
-                and "RXNETGEN_RAY_DASHBOARD" not in os.environ
-                and "include_dashboard" not in init_kw
-            ):
-                init_kw["include_dashboard"] = False
+            if "RAY_ADDRESS" not in os.environ:
+                init_kw.setdefault("num_cpus", nworkers)
+                if (
+                    "RXNETGEN_RAY_DASHBOARD" not in os.environ
+                    and "include_dashboard" not in init_kw
+                ):
+                    init_kw["include_dashboard"] = False
             ray.init(  # type: ignore
                 ignore_reinit_error=True,
-                num_cpus=nworkers,
                 **init_kw,
             )
 
@@ -135,28 +166,15 @@ class RayExecutor(ParallelExecutorABC):
         **kwargs,
     ) -> tuple[list[Any], list[ray.ObjectRef]]:  # type: ignore
         """Wake immediately on first completion and drain ready refs."""
-        if not futures:
-            return [], []
-        n_req = min(max(1, int(max_returns)), len(futures))
-        if timeout is None:
-            done, remaining = ray.wait(  # type: ignore
-                futures, num_returns=n_req, **kwargs
-            )
-        else:
-            done, remaining = ray.wait(  # type: ignore
-                futures, num_returns=1, **kwargs
-            )
-            if n_req > 1 and remaining:
-                extra, remaining = ray.wait(  # type: ignore
-                    remaining,
-                    num_returns=min(n_req - 1, len(remaining)),
-                    timeout=0.0,
-                    **kwargs,
-                )
-                if extra:
-                    done = list(done) + list(extra)
-        return list(ray.get(done)), list(remaining)  # type: ignore
+        done, remaining = ray_wait_ready(
+            futures, max_returns=max_returns, timeout=timeout, **kwargs
+        )
+        if not done:
+            return [], remaining
+        return list(ray.get(done)), remaining  # type: ignore
 
     @override
     def map(self, fn, *iterables, timeout=None, chunksize=1) -> list[Any]:
-        return ray.get([self.submit(fn, *args) for args in zip(*iterables)])  # type: ignore
+        return ray.get(
+            [self.submit(fn, *args) for args in zip(*iterables, strict=False)]
+        )  # type: ignore

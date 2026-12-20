@@ -70,15 +70,12 @@ def test_opt(graph: SysGraph | Cluster | System, config: Config) -> None:
                 print("-----------------")
                 v0, v1 = getattr(ref, k), getattr(result, k)
                 print(k, type(v0), type(v1))
-                if v0 is None and v1 is None:
-                    continue
-                elif type(v0) is not type(v1):
+                if v0 is None and v1 is None or type(v0) is not type(v1):
                     continue
 
                 if isinstance(v0, np.ndarray):
-                    if "idx" in k:
-                        if v0.shape != v1.shape:
-                            continue
+                    if "idx" in k and v0.shape != v1.shape:
+                        continue
 
                     if not np.allclose(v0, v1):
                         print(k)

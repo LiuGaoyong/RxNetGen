@@ -58,7 +58,7 @@ def test_simplify(event: EventBase | Path) -> None:
             else:
                 dct[k] = Cluster.read_npz(fname)
 
-        if dct.get("G", None) is not None:
+        if dct.get("G") is not None:
             try:
                 event = Adsorption(**dct)  # type: ignore
             except Exception:

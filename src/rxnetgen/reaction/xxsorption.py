@@ -7,7 +7,14 @@ from ase.units import _amu as atomic_mass_unit
 from ase.units import _e as electron_charge
 from pydantic import PositiveFloat, model_validator
 
-from rxnetgen.reaction._event import EventBase, kB
+from graphatoms.geometry import adsorption_contact_area
+
+from rxnetgen.reaction._event import (
+    EventBase,
+    apply_adsorption_once,
+    apply_desorption_once,
+    kB,
+)
 
 
 class Adsorption(EventBase):
@@ -40,33 +47,9 @@ class Adsorption(EventBase):
         info: dict[str, Any] | None = None,
     ) -> tuple[Atoms, float]:
         """Apply the event once to the system."""
-        if info is None:
-            info = {}
-        _, rot, centroid_r, centroid_sys, _ = self._align_to_atoms(
-            atoms, matched_indxs
+        return apply_adsorption_once(
+            self.R, self.P, atoms, matched_indxs, info=info
         )
-        result, rmsd = super().apply_once(atoms, matched_indxs, info=info)
-        patoms: Atoms = self.P.to_ase(exclude_energetics=True)
-        mask = np.arange(len(self.P)) >= len(self.R)
-        ads_atoms = patoms[mask]
-        # Map the newly adsorbed atoms from the event frame into the system's
-        # coordinate frame using the same Kabsch alignment as the reactant.
-        ads_atoms.set_positions(
-            rot.inv().apply(ads_atoms.positions - centroid_r) + centroid_sys
-        )
-        if "is_fix" in result.info:
-            result.info["is_fix"] = np.append(
-                result.info["is_fix"],
-                np.zeros(np.sum(mask), dtype=bool),
-            )
-        result.info["is_adsorbate"] = np.append(
-            result.info.get("is_adsorbate", np.zeros(len(atoms), dtype=bool)),
-            np.ones(np.sum(mask), dtype=bool),
-        )
-        result.info.pop("is_outer", None)
-        result.info.pop("is_core", None)
-        result.extend(ads_atoms)
-        return result, rmsd
 
     @override
     def get_Ea(self, *args, **kwargs) -> float:  # type: ignore
@@ -139,7 +122,7 @@ class Adsorption(EventBase):
         kBT *= electron_charge  # Convert to J
         m = np.sum(MASS[self.G.numbers])
         m *= atomic_mass_unit  # Convert amu to kg
-        A = abs(self.G.area + self.R.area - self.P.area) / 2.0
+        A = abs(float(adsorption_contact_area(self.R, self.P, self.G)))
         A *= 1e-20  # Convert Å^2 to m^2
 
         sticking = self.G.sticking
@@ -179,23 +162,11 @@ class Desorption(EventBase):
         info: dict[str, Any] | None = None,
     ) -> tuple[Atoms, float]:
         """Apply the event once to the system."""
-        assert self.G is not None, "The gas must be not None."
-        if info is None:
-            info = {}
-        result, rmsd = super().apply_once(atoms, matched_indxs, info=info)
-        # R = P + G, so the gas is R[len(P):]. Delete the system atoms that
-        # are matched to those R positions, wherever they sit in `atoms`.
-        # (`matched_indxs[j]` is the R index of system atom j.)
-        matched = np.asarray(matched_indxs, dtype=int).flatten()
-        mask_4_delete = (matched >= len(self.P)) & (matched < len(self.R))
-        assert int(mask_4_delete.sum()) == len(self.G), (
-            "The matched gas atoms do not agree with the gas molecule."
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
+        return apply_desorption_once(
+            self.R, self.P, self.G, atoms, matched_indxs, info=info
         )
-        del result[mask_4_delete]
-        for k, v in result.info.items():
-            if k.startswith("is_") and isinstance(v, np.ndarray):
-                result.info[k] = v[~mask_4_delete]
-        return result, rmsd
 
     @override
     def get_Ea(self, *args, **kwargs) -> float:  # type: ignore

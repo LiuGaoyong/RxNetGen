@@ -35,7 +35,7 @@ from rxnetgen.runner.common._helper import (
     resolve_worker_config,
     set_worker_config,
 )
-from rxnetgen.runner.otfkmc import OTFKMC
+from rxnetgen.runner import OTFKMC
 from rxnetgen.utils import asetools
 
 DATA = Path(__file__).parent.parent / "data"
@@ -236,23 +236,23 @@ def test_network_event_fingerprint_o1_and_exclude_keys(
     tmp_path: Path,
 ) -> None:
     """O(1) get_event_fingerprint and incremental exclude_keys match full."""
-    net = ReactionNetwork(
+    with ReactionNetwork(
         path=tmp_path / "event",
         restart=False,
         config=EventConfig(),
-    )
-    rxn = _sample_reaction()
-    net.write_event(rxn, "c1", "s1", persist=False)
+    ) as net:
+        rxn = _sample_reaction()
+        net.write_event(rxn, "c1", "s1", persist=False)
 
-    fp = net.get_event_fingerprint(rxn.hash)
-    assert fp is not None
-    assert fp.event_hash == rxn.hash
-    assert net.get_event_fingerprint("non-existent-hash") is None
+        fp = net.get_event_fingerprint(rxn.hash)
+        assert fp is not None
+        assert fp.event_hash == rxn.hash
+        assert net.get_event_fingerprint("non-existent-hash") is None
 
-    full = net.get_known_event_fingerprints()
-    assert rxn.hash in full
-    delta = net.get_known_event_fingerprints(exclude_keys={rxn.hash})
-    assert delta == {}
+        full = net.get_known_event_fingerprints()
+        assert rxn.hash in full
+        delta = net.get_known_event_fingerprints(exclude_keys={rxn.hash})
+        assert delta == {}
 
 
 def test_update_gas_number_accepts_apply_payload() -> None:
@@ -311,8 +311,7 @@ def test_serial_vs_multiprocessing_exploration_exact_parity(
         cfg.event.gas_sticking = {}
         cfg.initial_gas_pressure = {}
 
-        runner = OTFKMC(config=cfg)
-        try:
+        with OTFKMC(config=cfg) as runner:
             sys_obj = runner.get_system_for(atoms)
             ok, _ = runner.explore(sys_obj)
             assert ok is True
@@ -321,8 +320,6 @@ def test_serial_vs_multiprocessing_exploration_exact_parity(
             assert len(res_batch) == 2
             assert res_batch["s0"][1] == res_batch["s1"][1]
             return tuple(sorted(runner.network.metadata.table.key_rxn))
-        finally:
-            runner.executor.shutdown()
 
     h_serial = _run_one("serial", tmp_path / "serial")
     h_mp = _run_one("multiprocessing", tmp_path / "mp")

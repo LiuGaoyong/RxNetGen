@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
-
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,16 +12,14 @@ import pytest
 
 pytest.importorskip("ray")
 
-from rxnetgen.config import GeometryConfig  # noqa: E402
+from rxnetgen.config import EventConfig, ExplConfig, GeometryConfig  # noqa: E402
 from rxnetgen.network._recorder import OldNewRecorder4Confidence  # noqa: E402
 from rxnetgen.runner.common._helper_tasks import (  # noqa: E402
     HelperNebResult,
     HelperOptimizationResult,
 )
 from rxnetgen.runner.ray import _actor, _expl, _runner, _tasks  # noqa: E402
-from rxnetgen.runner.ray._runner import (  # noqa: E402
-    RayRunnerBase,
-)
+from rxnetgen.runner.ray._runner import RayRunnerBase  # noqa: E402
 
 
 def _async_methods(cls) -> list[ast.AsyncFunctionDef]:
@@ -57,17 +55,19 @@ def test_ray_tasks_do_not_construct_the_network() -> None:
 
 def test_ray_tasks_are_remote_functions() -> None:
     for task in (
-        _tasks.task_optimization,
-        _tasks.task_dimer,
-        _tasks.task_neb,
-        _tasks.task_adsorption,
-        _tasks.task_match,
-        _tasks.task_apply,
+        _tasks.pure_task_optimization,
+        _tasks.pure_task_dimer,
+        _tasks.pure_task_neb,
+        _tasks.pure_task_adsorption,
+        _tasks.pure_task_match_chunk,
+        _tasks.pure_task_match_unique_chunk,
+        _tasks.pure_task_apply_chunk,
+        _tasks.pure_task_recycle_event,
     ):
         assert hasattr(task, "remote")
 
 
-def test_submit_task_injects_actor_and_num_cpus() -> None:
+def test_submit_task_injects_config_and_num_cpus() -> None:
     calls: list[tuple[tuple, dict]] = []
 
     class _FakeOptions:
@@ -120,47 +120,72 @@ def test_ray_optional_dependency_helper() -> None:
     require_ray()
 
 
-def test_task_neb_writes_results_and_marks_bulk_through_actor(
-    monkeypatch,
-) -> None:
-    calls: list[tuple[str, tuple, dict]] = []
+def _make_fake_bulk_actor_call(
+    recorded_bulk: set[str],
+    written_clusters: list[str],
+):
+    """Build fake ``actor_call`` recording writes and bulk additions."""
 
     def fake_actor_call(actor, method, *args, **kwargs):
-        calls.append((method, args, kwargs))
-        return "fail"
+        if method == "prepare_exploration_batch":
+            return {}, {
+                "finished_clusters": set(),
+                "cluster_next_dir_ids": {},
+                "cluster_ip_sps_disabled": {},
+                "cluster_pre_ts_vib_disabled": {},
+                "cluster_min_ea": {},
+                "finished_adsorptions": set(),
+                "explored_bulk": set(recorded_bulk),
+                "known_events": {},
+                "known_sps": {},
+                "soft_modes": {},
+                "gas_cache": {},
+            }
+        if method == "record_attempt_batch":
+            acks = []
+            for item in args[0]:
+                op = item["op"]
+                if op == "write_sysgraph":
+                    written_clusters.append(item["cluster_key"])
+                    acks.append(
+                        {
+                            "op": op,
+                            "is_new": True,
+                            "cluster_key": item["cluster_key"],
+                        }
+                    )
+                elif op == "found":
+                    acks.append(
+                        {
+                            "op": op,
+                            "cluster_key": item["for_cluster"],
+                            "label": "fail",
+                            "event_hash": "",
+                            "is_new": False,
+                            "is_late": False,
+                            "finished": False,
+                        }
+                    )
+                elif op == "add_bulk":
+                    recorded_bulk.add(item["label"])
+                    acks.append({"op": op, "label": item["label"]})
+                else:
+                    acks.append({"op": op})
+            return acks
+        if method == "finish_exploration_batch":
+            return {
+                ck: SimpleNamespace(summary_str=lambda: "done")
+                for ck in args[0]
+            }
+        raise AssertionError(method)
 
-    fake_result = HelperNebResult(
-        result=None,
-        message="fake neb fail",
-        candidate_key="0-0-1.00,0.00,0.00>2.00,0.00,0.00",
-        for_cluster="Cu10-abc",
-        for_system="sys-1",
-        is_failed=True,
-    )
-    monkeypatch.setattr(_tasks, "actor_call", fake_actor_call)
-    monkeypatch.setattr(_tasks, "compute_neb", lambda **kw: fake_result)
-
-    class _Cluster:
-        def get_key_for_metadata(self, use_pos=False):
-            return "Cu10-abc"
-
-    out = _tasks.task_neb._function(
-        config=SimpleNamespace(event=SimpleNamespace(simplified_threshold=7.0)),
-        cluster=_Cluster(),
-        intermediate_atoms=None,
-        final_atoms=None,
-        actor=None,
-        candidate_key="0-0-1.00,0.00,0.00>2.00,0.00,0.00",
-        for_system="sys-1",
-    )
-    assert out is fake_result
-    assert [c[0] for c in calls] == ["found", "add_bulk"]
-    assert calls[0][2]["for_system"] == "sys-1"
-    assert calls[1][1] == ("Cu10-abc@0-0-1.00,0.00,0.00>2.00,0.00,0.00",)
+    return fake_actor_call
 
 
-def test_ray_exploration_bulk_submit_and_collect(monkeypatch) -> None:
-    from ase import Atoms
+def test_ray_explore_systems_records_bulk_and_drops_failed_opt(
+    monkeypatch,
+) -> None:
+    """RayExplorationMixin commits bulk NEB and skips failed optimizations."""
     from ase.cluster.octahedron import Octahedron
     from graphatoms.system import Cluster, System
 
@@ -169,107 +194,100 @@ def test_ray_exploration_bulk_submit_and_collect(monkeypatch) -> None:
         parse_atoms_is_outer_or_not=True,
     )
     index = int(np.argmin(np.linalg.norm(system.positions, axis=1)))
-    cluster = Cluster.from_select(
+    bulk_cluster = Cluster.from_select(
         system, np.asarray([index]), method="distance"
+    ).model_copy(update={"energy": -10.0, "fmax": 0.001})
+    bulk_ck = bulk_cluster.get_key_for_metadata(False)
+    bad_cluster = Cluster.from_select(
+        system, np.asarray([0]), method="distance"
     )
-    cluster_key = cluster.get_key_for_metadata(False)
 
-    bulk_set: set[str] = set()
-    submitted: list[dict] = []
+    recorded_bulk: set[str] = set()
+    written_clusters: list[str] = []
+    fake_actor_call = _make_fake_bulk_actor_call(
+        recorded_bulk, written_clusters
+    )
 
-    def fake_actor_call(actor, method, *args, **kwargs):
-        if method == "filter_bulk_candidates":
-            ck, keys = args
-            return [k for k in keys if f"{ck}@{k}" not in bulk_set]
-        if method == "persistence":
-            return None
-        raise AssertionError(method)
+    class _FakePool:
+        size = 2
 
-    def fake_submit(task, *, actor, config, **kwargs):
-        submitted.append(kwargs)
-        key = kwargs["candidate_key"]
-        bulk_set.add(f"{cluster_key}@{key}")
-        return HelperNebResult(
-            result=None,
-            message=f"done {key}",
-            candidate_key=key,
-            for_cluster=cluster_key,
-            for_system=kwargs["for_system"],
-            is_failed=True,
-        )
+        def __init__(self) -> None:
+            self._q: list[tuple] = []
+
+        @property
+        def inflight_count(self) -> int:
+            return len(self._q)
+
+        def has_idle(self) -> bool:
+            return len(self._q) < self.size
+
+        def submit(self, method: str, *args, meta=None, **kwargs) -> None:
+            if method == "run_optimization":
+                ck = args[1]
+                res = (
+                    HelperOptimizationResult(
+                        result=bulk_cluster, message="opt ok", graph_label=ck
+                    )
+                    if ck == bulk_ck
+                    else HelperOptimizationResult(
+                        result=None, message="opt fail", graph_label=ck
+                    )
+                )
+            elif method == "run_neb":
+                res = HelperNebResult(
+                    result=None,
+                    message="neb fail",
+                    candidate_key=kwargs["candidate_key"],
+                    for_cluster=args[1],
+                    for_system=kwargs["for_system"],
+                    is_failed=True,
+                )
+            else:
+                raise AssertionError(method)
+            self._q.append((res, meta, None))
+
+        def wait_batch(self, *, max_returns: int = 16, timeout=0.0):
+            out = self._q[:max_returns]
+            self._q = self._q[max_returns:]
+            return out
 
     monkeypatch.setattr(_expl, "actor_call", fake_actor_call)
-    monkeypatch.setattr(_expl, "submit_task", fake_submit)
-    monkeypatch.setattr(_expl, "wait_one", lambda refs: (refs[0], refs[1:]))
     monkeypatch.setattr(_expl.ray, "put", lambda x: x)
 
     class _DummyRunner(_expl.RayExplorationMixin):
-        def __init__(self):
+        def __init__(self) -> None:
             self.actor = None
+            self.worker_pool = _FakePool()
+            self.gas_lst = []
             self.config = SimpleNamespace(
-                exploration=SimpleNamespace(maxconfidence=10)
+                event=EventConfig(check_frequency=False),
+                exploration=ExplConfig(
+                    allow_explore_bulk=True,
+                    maxtry=2,
+                    batch_size=2,
+                ),
             )
-            self.logger = SimpleNamespace(info=lambda *a, **kw: None)
+            self.logger = SimpleNamespace(
+                info=lambda *a, **kw: None,
+                warning=lambda *a, **kw: None,
+            )
+
+        def analysis(self, sys_obj, **kwargs):
+            return (
+                {
+                    (False, 1, bulk_cluster.hash): bulk_cluster,
+                    (True, 1, bad_cluster.hash): bad_cluster,
+                },
+                "sys-1",
+                -10.0,
+            )
 
     runner = _DummyRunner()
-    refs = runner._submit_bulk([cluster], system_key="sys-bulk")
-    assert len(refs) > 0
-    assert all(isinstance(s["intermediate_atoms"], Atoms) for s in submitted)
-    runner._collect(refs)
-    # Second pass finds everything already recorded in bulk_set.
-    assert runner._submit_bulk([cluster], system_key="sys-bulk") == []
-
-
-def test_ray_optimize_clusters_drops_failed_clusters(monkeypatch) -> None:
-    class _FakeCluster:
-        def __init__(self, key: str) -> None:
-            self.key = key
-
-        def get_key_for_metadata(self, use_pos=False) -> str:
-            return self.key
-
-    c_ok = _FakeCluster("ok")
-    c_bad = _FakeCluster("bad")
-    c_opt = _FakeCluster("ok-opt")
-    written: list = []
-
-    def fake_actor_call(actor, method, *args, **kwargs):
-        if method == "object_has_been_optimized":
-            return None
-        if method == "write_sysgraph":
-            written.append(args)
-            return True
-        if method == "persistence":
-            return None
-        raise AssertionError(method)
-
-    def fake_submit(task, *, actor, config, graph, **kwargs):
-        return f"ref-{graph.key}"
-
-    results = {
-        "ref-ok": HelperOptimizationResult(result=c_opt, message="ok"),
-        "ref-bad": HelperOptimizationResult(result=None, message="fail"),
-    }
-    monkeypatch.setattr(_expl, "actor_call", fake_actor_call)
-    monkeypatch.setattr(_expl, "submit_task", fake_submit)
-    monkeypatch.setattr(
-        _expl.ray, "wait", lambda refs, num_returns=1: ([refs[0]], refs[1:])
-    )
-    monkeypatch.setattr(_expl.ray, "get", lambda ref: results[ref])
-    monkeypatch.setattr(_expl, "Cluster", _FakeCluster)
-
-    class _DummyRunner(_expl.RayExplorationMixin):
-        def __init__(self):
-            self.actor = None
-            self.config = SimpleNamespace()
-            self.logger = SimpleNamespace(info=lambda *a, **kw: None)
-
-    out = _DummyRunner()._optimize_clusters(
-        {(True, 1, "ok"): c_ok, (True, 1, "bad"): c_bad}  # type: ignore
-    )
-    assert set(out.keys()) == {(True, 1, "ok")}
-    assert out[(True, 1, "ok")] is c_opt
-    assert len(written) == 1
+    outcomes = runner.explore_systems({"s": None})
+    assert outcomes["s"][0] is True
+    assert written_clusters == [bulk_ck]
+    assert len(recorded_bulk) > 0
+    assert all(lbl.startswith(f"{bulk_ck}@") for lbl in recorded_bulk)
 
 
 def test_ray_runner_analysis_returns_post_opt_system_key(monkeypatch) -> None:
@@ -322,8 +340,6 @@ def test_ray_runner_analysis_returns_post_opt_system_key(monkeypatch) -> None:
 
 
 def test_actor_record_skip_and_bulk_methods_on_plain_dict() -> None:
-    import asyncio
-
     actor_obj = object.__new__(_actor._RayNetworkActor)
     actor_obj._network = SimpleNamespace(
         recorder=SimpleNamespace(
@@ -343,7 +359,3 @@ def test_actor_record_skip_and_bulk_methods_on_plain_dict() -> None:
     assert (
         asyncio.run(actor_obj.filter_bulk_candidates("c1", ["k0", "k1"])) == []
     )
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])

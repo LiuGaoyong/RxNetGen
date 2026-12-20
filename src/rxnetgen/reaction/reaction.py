@@ -23,26 +23,14 @@ class Reaction(ReactionBase):
 
     @model_validator(mode="after")
     def __check_something(self) -> Self:
-        assert self.G is None, "The gas must be None."
-        assert len(self.R) == len(self.P), (
-            "The number of atoms must be equal. But got "
-            f"R={len(self.R)} and P={len(self.P)}."
-        )
+        if self.G is not None:
+            raise ValueError("The gas must be None for a surface reaction.")
+        if len(self.R) != len(self.P):
+            raise ValueError(
+                "The number of atoms must be equal. But got "
+                f"R={len(self.R)} and P={len(self.P)}."
+            )
         return self
 
 
 ReactionLH = Reaction
-
-
-class ReactionER(ReactionBase):
-    """The reaction by Eley-Rideal mechanism."""
-
-    @model_validator(mode="after")
-    def __check_something(self) -> Self:
-        raise NotImplementedError()
-        assert self.G is not None, "The gas must be not None."
-        assert (
-            len(self.P) == len(self.R) + len(self.G)  #
-            or len(self.R) == len(self.P) + len(self.G)
-        )
-        return self

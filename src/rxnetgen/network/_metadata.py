@@ -1,3 +1,4 @@
+from collections import defaultdict
 from collections.abc import Mapping
 import dataclasses as dc
 import types
@@ -12,7 +13,7 @@ from graphatoms.base import OurBaseModel
 from rxnetgen.config import Config, EventConfig
 from rxnetgen.network._superbasin import ChannelRate
 from rxnetgen.reaction import EventBase, EventInfo
-from graphatoms.system.bonds import matchmode2nmatch
+from graphatoms.system.bonds import count_distinct_sites
 from graphatoms.utils.bytestool import atomic_write
 
 __all__ = ["MetaData"]
@@ -73,7 +74,7 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
                 assert same, msg.format(k, v1, v2)
             else:
                 for kk, vv1 in v1.items():
-                    assert kk in v2.keys(), msg.format(k + "." + kk, vv1, None)
+                    assert kk in v2, msg.format(k + "." + kk, vv1, None)
                     assert vv1 == v2[kk] or np.isclose(vv1, v2[kk]), msg.format(
                         k + "." + kk, vv1, v2[kk]
                     )
@@ -98,6 +99,9 @@ class _MetaDataTable(BaseModel):
     count: list[int] = []
     dE: list[float] = []
     _key_index: dict[str, int] | None = PrivateAttr(default=None)
+    _cluster_rows: dict[str, list[int]] | None = PrivateAttr(default=None)
+    _system_rows: dict[str, list[int]] | None = PrivateAttr(default=None)
+    _indexed_len: int = PrivateAttr(default=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -133,21 +137,45 @@ class _MetaDataTable(BaseModel):
         return key in self.__key_index()
 
     def __key_index(self) -> dict[str, int]:
-        cache = self._key_index
+        self._ensure_indexes()
+        assert self._key_index is not None
+        return self._key_index
+
+    def _ensure_indexes(self) -> None:
         keys = self.key_rxn
+        n = len(keys)
+        cache = self._key_index
+        c_rows = self._cluster_rows
+        s_rows = self._system_rows
         if (
             cache is None
-            or len(cache) != len(keys)
-            or (len(keys) > 0 and cache.get(keys[-1]) != len(keys) - 1)
+            or c_rows is None
+            or s_rows is None
+            or self._indexed_len > n
+            or (
+                self._indexed_len > 0
+                and cache.get(keys[self._indexed_len - 1])
+                != self._indexed_len - 1
+            )
         ):
-            # First occurrence wins, matching `list.index`.
             cache = {}
-            for i, k in enumerate(self.key_rxn):
+            c_rows = defaultdict(list)
+            s_rows = defaultdict(list)
+            for i, k in enumerate(keys):
                 cache.setdefault(k, i)
-            # Duplicate keys would make the size check unreliable; then
-            # keep rebuilding instead of caching a stale view.
-            self._key_index = cache if len(cache) == len(self.key_rxn) else None
-        return cache
+                c_rows[self.for_cluster[i]].append(i)
+                s_rows[self.for_system[i]].append(i)
+            self._key_index = cache
+            self._cluster_rows = c_rows
+            self._system_rows = s_rows
+            self._indexed_len = n if len(cache) == n else 0
+            return
+        if self._indexed_len < n:
+            for i in range(self._indexed_len, n):
+                cache.setdefault(keys[i], i)
+                c_rows[self.for_cluster[i]].append(i)
+                s_rows[self.for_system[i]].append(i)
+            self._indexed_len = n if len(cache) == n else 0
 
     def _check_length_same(self) -> None:
         msg = "The length of each field must be the same."
@@ -236,17 +264,16 @@ class _MetaDataTable(BaseModel):
                 return stored_gas == gas_key
             return True if include_gas else stored_gas is None
 
-        if cluster_key is not None:
+        self._ensure_indexes()
+        if cluster_key is not None and self._cluster_rows is not None:
+            row_idxs = self._cluster_rows.get(cluster_key, ())
             counts = [
-                self.count[i]
-                for i, ck in enumerate(self.for_cluster)
-                if ck == cluster_key and _gas_matches(self.key_g[i])
+                self.count[i] for i in row_idxs if _gas_matches(self.key_g[i])
             ]
-        elif system_key is not None:
+        elif system_key is not None and self._system_rows is not None:
+            row_idxs = self._system_rows.get(system_key, ())
             counts = [
-                self.count[i]
-                for i, sk in enumerate(self.for_system)
-                if sk == system_key and _gas_matches(self.key_g[i])
+                self.count[i] for i in row_idxs if _gas_matches(self.key_g[i])
             ]
         else:
             counts = [
@@ -260,13 +287,35 @@ class _MetaDataTable(BaseModel):
 class MetaData(BaseModel):
     basic: _MetaDataBasic = _MetaDataBasic()
     table: _MetaDataTable = _MetaDataTable()
+    _table_dirty: bool = PrivateAttr(default=True)
+    _last_basic_json: str | None = PrivateAttr(default=None)
 
-    def persistence(self, path: Path | str) -> None:
-        self.basic.write_json(Path(path) / "metadata-basic.json")
-        atomic_write(
-            Path(path) / "metadata-table.feather",
-            writer=lambda p: self.table.dataframe.to_feather(p),
-        )
+    def mark_dirty(self) -> None:
+        self._table_dirty = True
+
+    def persistence(
+        self,
+        path: Path | str,
+        *,
+        only_if_dirty: bool = False,
+    ) -> None:
+        p_dir = Path(path)
+        basic_file = p_dir / "metadata-basic.json"
+        table_file = p_dir / "metadata-table.feather"
+        basic_json = self.basic.model_dump_json(indent=4)
+        if (
+            not only_if_dirty
+            or not basic_file.exists()
+            or basic_json != self._last_basic_json
+        ):
+            self.basic.write_json(basic_file)
+            self._last_basic_json = basic_json
+        if not only_if_dirty or self._table_dirty or not table_file.exists():
+            atomic_write(
+                table_file,
+                writer=lambda p: self.table.dataframe.to_feather(p),
+            )
+            self._table_dirty = False
 
     @classmethod
     def from_storage(cls, path: Path | str) -> Self:
@@ -274,17 +323,21 @@ class MetaData(BaseModel):
         basic = _MetaDataBasic.read_json(Path(path) / "metadata-basic.json")
         df = pd.read_feather(Path(path) / "metadata-table.feather")
         table = _MetaDataTable.from_dataframe(df)
-        return cls(basic=basic, table=table)
+        inst = cls(basic=basic, table=table)
+        inst._table_dirty = False
+        inst._last_basic_json = basic.model_dump_json(indent=4)
+        return inst
 
     def __len__(self) -> int:
         return self.table.__len__()
 
     def bkl_solver(
         self,
-        matching_dct: dict[tuple[str, bool], np.ndarray],
+        matching_dct: Mapping[tuple[str, bool], np.ndarray | int],
         *args,
         env_pressure: dict[str, float] | None = None,
         nmatched_override: Mapping[tuple[str, bool], int] | None = None,
+        nmatched_dct: Mapping[tuple[str, bool], int] | None = None,
         rate_overrides: Mapping[tuple[str, bool], float] | None = None,
         **kwargs,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
@@ -310,18 +363,20 @@ class MetaData(BaseModel):
         """
         if env_pressure is None:
             env_pressure = {}
+        eff_counts = (
+            nmatched_dct if nmatched_dct is not None else nmatched_override
+        )
         lst: list[tuple[str, bool, int, float]] = []
         names = ["rxn_key", "is_forward", "nmatched", "rate"]
         for (rxn_key, is_forward), single_match_res in matching_dct.items():
             i: int = self.table.index_of(rxn_key)
             # Eliminate the overestimation caused by permutation symmetry.
-            if (
-                nmatched_override is not None
-                and (rxn_key, is_forward) in nmatched_override
-            ):
-                nmatched = int(nmatched_override[(rxn_key, is_forward)])
+            if eff_counts is not None and (rxn_key, is_forward) in eff_counts:
+                nmatched = int(eff_counts[(rxn_key, is_forward)])
+            elif isinstance(single_match_res, int | np.integer):
+                nmatched = int(single_match_res)
             else:
-                nmatched = matchmode2nmatch(single_match_res)
+                nmatched = count_distinct_sites(single_match_res)
             if (
                 rate_overrides is not None
                 and (rxn_key, is_forward) in rate_overrides
@@ -362,21 +417,24 @@ class MetaData(BaseModel):
 
     def build_channels(
         self,
-        matching_dct: Mapping[tuple[str, bool], np.ndarray],
+        matching_dct: Mapping[tuple[str, bool], np.ndarray | int],
         *,
         nmatched_override: Mapping[tuple[str, bool], int] | None = None,
+        nmatched_dct: Mapping[tuple[str, bool], int] | None = None,
     ) -> list[ChannelRate]:
         """Build :class:`ChannelRate` entries matching :meth:`bkl_solver`."""
+        eff_counts = (
+            nmatched_dct if nmatched_dct is not None else nmatched_override
+        )
         channels: list[ChannelRate] = []
         for (rxn_key, is_forward), single_match_res in matching_dct.items():
             i = self.table.index_of(rxn_key)
-            if (
-                nmatched_override is not None
-                and (rxn_key, is_forward) in nmatched_override
-            ):
-                nmatched = int(nmatched_override[(rxn_key, is_forward)])
+            if eff_counts is not None and (rxn_key, is_forward) in eff_counts:
+                nmatched = int(eff_counts[(rxn_key, is_forward)])
+            elif isinstance(single_match_res, int | np.integer):
+                nmatched = int(single_match_res)
             else:
-                nmatched = matchmode2nmatch(single_match_res)
+                nmatched = count_distinct_sites(single_match_res)
             key_g = self.table.key_g[i]
             base_rate = float(
                 self.table.rate_forword[i]
@@ -406,6 +464,7 @@ class MetaData(BaseModel):
             value = value.hash
         index = self.table.index_of(value)
         self.table.count[index] += 1
+        self._table_dirty = True
 
     def read(self, value: str | int) -> EventInfo:
         """Read the event metadata from the Table.
@@ -467,11 +526,13 @@ class MetaData(BaseModel):
                     + " Please contact the developer."
                 )
             temperature = float(self.basic.temperature)
+            fqmin = float(getattr(self.basic, "min_frequency", 30.0))
             info = EventInfo.from_event(
                 event=event,
                 for_system=for_system,
                 for_cluster=for_cluster,
                 temperature=temperature,
+                fqmin=fqmin,
                 prefactor_mode=str(
                     getattr(self.basic, "prefactor_mode", "harmonic_tst")
                 ),
@@ -483,10 +544,12 @@ class MetaData(BaseModel):
             for k, v in info.to_dict().items():
                 lst: list = getattr(self.table, k)
                 lst.append(v)
+            self._table_dirty = True
+            self.table._ensure_indexes()
             try:
                 self.table._check_length_same()
             except AssertionError as e:
-                raise ValueError(f"{e} Please contact the developer.")
+                raise ValueError(f"{e} Please contact the developer.") from e
 
 
 if __name__ == "__main__":

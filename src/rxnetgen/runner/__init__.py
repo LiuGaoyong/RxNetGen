@@ -9,10 +9,13 @@ import hydra
 
 from rxnetgen.config import CONFIG_DIR, Config
 
-from .otfkmc import OTFKMC as OnTheFlyKMC
-from .rxngen import ReactionNetworkGenerator
+from .base.otfkmc import OTFKMC as OnTheFlyKMC
+from .base.rxngen import ReactionNetworkGenerator
+
+OTFKMC = OnTheFlyKMC
 
 __all__ = [
+    "OTFKMC",
     "OnTheFlyKMC",
     "ReactionNetworkGenerator",
     "run",
@@ -74,8 +77,10 @@ def run(cfg: Config) -> None:
         # dependency is missing.
         run_ray(cfg)
     elif run_type == "otfkmc":
-        OnTheFlyKMC(config=cfg).run()
+        with OnTheFlyKMC(config=cfg) as runner:
+            runner.run()
     elif run_type == "rxngen":
-        ReactionNetworkGenerator(config=cfg).run()
+        with ReactionNetworkGenerator(config=cfg) as runner:
+            runner.run()
     else:
         raise ValueError(f" run_type `{cfg.run_type}` is not supported.")

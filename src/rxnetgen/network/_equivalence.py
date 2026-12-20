@@ -14,10 +14,11 @@ from pathlib import Path
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     NonNegativeInt,
     PositiveFloat,
+    PrivateAttr,
 )
-from pydantic import Field
 
 from graphatoms.utils.bytestool import atomic_write_text
 
@@ -41,6 +42,7 @@ class EquivalenceRegistry(BaseModel):
 
     clusters: dict[str, EquivalenceEntry] = Field(default_factory=dict)
     events: dict[str, EquivalenceEntry] = Field(default_factory=dict)
+    _dirty: bool = PrivateAttr(default=False)
 
     @classmethod
     def read_json(cls, path: Path | str) -> EquivalenceRegistry:
@@ -49,11 +51,22 @@ class EquivalenceRegistry(BaseModel):
         if not p.exists():
             return cls()
         data = json.loads(p.read_text())
-        return cls.model_validate(data)
+        inst = cls.model_validate(data)
+        inst._dirty = False
+        return inst
 
-    def write_json(self, path: Path | str) -> None:
+    def write_json(
+        self,
+        path: Path | str,
+        *,
+        only_if_dirty: bool = False,
+    ) -> None:
         """Persist the registry atomically."""
-        atomic_write_text(Path(path), self.model_dump_json(indent=2) + "\n")
+        p = Path(path)
+        if only_if_dirty and not self._dirty and p.exists():
+            return
+        atomic_write_text(p, self.model_dump_json(indent=2) + "\n")
+        self._dirty = False
 
     def _get(self, key: str) -> EquivalenceEntry | None:
         return self.clusters.get(key) or self.events.get(key)
@@ -76,6 +89,7 @@ class EquivalenceRegistry(BaseModel):
                 failures=entry.failures,
             )
             self.clusters[key] = entry
+        self._dirty = True
         return entry
 
     def halve(self, key: str, *, default: float = 0.1) -> float:
@@ -97,6 +111,7 @@ class EquivalenceRegistry(BaseModel):
             failures=entry.failures,
         )
         self.clusters[key] = entry
+        self._dirty = True
 
     def record_failure(self, key: str, *, default: float = 0.1) -> None:
         """Record one failed reuse attempt."""
@@ -109,6 +124,7 @@ class EquivalenceRegistry(BaseModel):
             failures=entry.failures + 1,
         )
         self.clusters[key] = entry
+        self._dirty = True
 
     def false_reuse_rate(self, key: str) -> float:
         """Return ``failures / attempts`` for ``key`` (0 when unknown)."""

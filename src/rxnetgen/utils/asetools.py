@@ -50,64 +50,83 @@ def _resolve_vib_indices(
     return idx
 
 
-def call_vib(
+def _fill_vib_hessian_batched(
     atoms: Atoms,
-    calc: Calculator | None,
+    eff_calc: Calculator,
+    idx: np.ndarray,
+    pos0: np.ndarray,
+    hessian: np.ndarray,
     *,
-    ignore_fqmin: float = 10.0,
-    indices: Sequence[int] | np.ndarray | None = None,
-    delta: float = 0.01,
-    nfree: int = 2,
-    **kwargs,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute harmonic frequencies (cm^-1) & modes via in-memory central FD.
+    step: float,
+    nfree: int,
+    batch_fn: Any,
+    map_fn: Any,
+) -> None:
+    """Populate raw FD rows of ``hessian`` via ``batch_fn`` or ``map_fn``."""
+    disp_specs: list[tuple[int, int, float]] = []
+    for row_i in range(len(idx)):
+        for coord in range(3):
+            r_idx = 3 * row_i + coord
+            if nfree == 2:
+                disp_specs.extend(((r_idx, -1, -step), (r_idx, 1, step)))
+            else:
+                disp_specs.extend(
+                    (
+                        (r_idx, -2, -2.0 * step),
+                        (r_idx, -1, -step),
+                        (r_idx, 1, step),
+                        (r_idx, 2, 2.0 * step),
+                    )
+                )
 
-    Reproduces ``ase.vibrations.Vibrations(atoms, delta=delta, nfree=nfree)``
-    bit-for-bit without creating ``1 + 6 * N_free`` temporary JSON cache files
-    on disk, and without destroying any cached ``SinglePointCalculator`` results
-    attached to ``atoms``.
-
-    Parameters
-    ----------
-    atoms : Atoms
-        The atoms to analyze.
-    calc : Calculator | None
-        The calculator to use (defaults to ``atoms.calc`` if ``None``).
-    ignore_fqmin : float, optional
-        The minimum frequency to ignore. Defaults to 10.0.
-        Effect: the element frequency will be set to 1e-5 if the
-          absolute value of element frequency is smaller than this value.
-    indices : Sequence[int] | np.ndarray | None, optional
-        Subset of atom indices to displace. ``None`` uses all non-fixed atoms.
-    delta : float, optional
-        Finite-difference step in Angstrom. Defaults to 0.01.
-    nfree : int, optional
-        Number of displacements per coordinate (2 or 4). Defaults to 2.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        The frequencies in cm^-1 and the harmonic modes.
-    """
-    assert nfree in (2, 4), f"nfree must be 2 or 4, got {nfree}"
-    eff_calc = calc if calc is not None else atoms.calc
-    assert eff_calc is not None, "Please set calculator."
-    eff_calc.reset()
-
-    idx = _resolve_vib_indices(atoms, indices=indices)
-    masses = atoms.get_masses()
-    if np.any(masses[idx] == 0):
-        raise RuntimeError(
-            "Zero mass encountered in one or more of the vibrated atoms."
+    per_row_forces: dict[int, dict[int, np.ndarray]] = {}
+    chunk_sz = 32
+    for start_k in range(0, len(disp_specs), chunk_sz):
+        sub_specs = disp_specs[start_k : start_k + chunk_sz]
+        frames: list[Atoms] = []
+        for r_idx, _, d_val in sub_specs:
+            frame = atoms.copy()
+            a = int(idx[r_idx // 3])
+            coord = r_idx % 3
+            frame.positions[a, coord] = pos0[a, coord] + d_val
+            frames.append(frame)
+        forces_list = (
+            batch_fn(frames)
+            if callable(batch_fn)
+            else map_fn(eff_calc.get_forces, frames)
         )
+        for (r_idx, sign_tag, _), f_arr in zip(
+            sub_specs, forces_list, strict=True
+        ):
+            per_row_forces.setdefault(r_idx, {})[sign_tag] = np.asarray(
+                f_arr, dtype=float
+            )
 
+    for r_idx in range(3 * len(idx)):
+        row_f = per_row_forces[r_idx]
+        if nfree == 2:
+            hessian[r_idx] = (
+                0.5 * (row_f[-1] - row_f[1])[idx].ravel() / (2.0 * step)
+            )
+        else:
+            hessian[r_idx] = (
+                -row_f[-2] + 8.0 * row_f[-1] - 8.0 * row_f[1] + row_f[2]
+            )[idx].ravel() / (12.0 * 2.0 * step)
+
+
+def _fill_vib_hessian_serial(
+    atoms: Atoms,
+    eff_calc: Calculator,
+    idx: np.ndarray,
+    pos0: np.ndarray,
+    hessian: np.ndarray,
+    *,
+    step: float,
+    nfree: int,
+) -> None:
+    """Populate raw FD rows of ``hessian`` sequentially on one working copy."""
     work = atoms.copy()
     work.calc = eff_calc
-    pos0 = atoms.get_positions().copy()
-    n_dof = 3 * len(idx)
-    hessian = np.empty((n_dof, n_dof), dtype=float)
-    step = float(delta)
-
     row = 0
     for atom_i in idx:
         a = int(atom_i)
@@ -131,11 +150,66 @@ def call_vib(
             work.positions[a, coord] = pos0[a, coord]
             row += 1
 
-    hessian += hessian.copy().T
+
+def call_vib(
+    atoms: Atoms,
+    calc: Calculator | None,
+    *,
+    ignore_fqmin: float = 10.0,
+    indices: Sequence[int] | np.ndarray | None = None,
+    delta: float = 0.01,
+    nfree: int = 2,
+    **kwargs,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute harmonic frequencies (cm^-1) & modes via in-memory central FD."""
+    if nfree not in (2, 4):
+        raise ValueError(f"nfree must be 2 or 4, got {nfree}")
+    eff_calc = calc if calc is not None else atoms.calc
+    if eff_calc is None:
+        raise ValueError("Please set calculator.")
+    eff_calc.reset()
+
+    idx = _resolve_vib_indices(atoms, indices=indices)
+    masses = atoms.get_masses()
+    if np.any(masses[idx] == 0):
+        raise RuntimeError(
+            "Zero mass encountered in one or more of the vibrated atoms."
+        )
+
+    pos0 = atoms.get_positions().copy()
+    n_dof = 3 * len(idx)
+    hessian = np.empty((n_dof, n_dof), dtype=float)
+    step = float(delta)
+    map_fn = kwargs.get("map_fn")
+    batch_fn = getattr(eff_calc, "get_forces_batch", None)
+
+    if (callable(batch_fn) or callable(map_fn)) and len(idx) > 0:
+        _fill_vib_hessian_batched(
+            atoms,
+            eff_calc,
+            idx,
+            pos0,
+            hessian,
+            step=step,
+            nfree=nfree,
+            batch_fn=batch_fn,
+            map_fn=map_fn,
+        )
+    else:
+        _fill_vib_hessian_serial(
+            atoms, eff_calc, idx, pos0, hessian, step=step, nfree=nfree
+        )
+
+    for i in range(n_dof):
+        hessian[i, i] *= 2.0
+        for j in range(i + 1, n_dof):
+            s_ij = hessian[i, j] + hessian[j, i]
+            hessian[i, j] = s_ij
+            hessian[j, i] = s_ij
     vibdata = VibrationsData.from_2d(atoms, hessian, indices=idx)
     eng, modes = vibdata.get_energies_and_modes(all_atoms=True)
     freq = np.asarray(eng / invcm, dtype=complex)
-    freq = np.real(freq) - np.imag(freq)  # complex to real
+    freq = np.real(freq) - np.imag(freq)
     freq[np.abs(freq) < abs(ignore_fqmin)] = 1e-5
     return freq, modes
 
@@ -249,7 +323,7 @@ def _count_calculator_calls(calc: Calculator | None) -> Iterator[list[int]]:
 
     wrapped = False
     try:
-        setattr(calc, "calculate", _wrapped)
+        calc.calculate = _wrapped
         wrapped = True
     except Exception:
         wrapped = False
@@ -258,12 +332,12 @@ def _count_calculator_calls(calc: Calculator | None) -> Iterator[list[int]]:
     finally:
         if wrapped:
             if had_instance_attr:
-                setattr(calc, "calculate", orig)
+                calc.calculate = orig
             else:
                 try:
                     delattr(calc, "calculate")
                 except Exception:
-                    setattr(calc, "calculate", orig)
+                    calc.calculate = orig
 
 
 def _resolve_dimer_mask(
@@ -327,6 +401,180 @@ def call_dimer_displace(
     return disp
 
 
+def _init_dimer_trajectory_frame(
+    atoms: Atoms,
+    *,
+    record_trajectory: bool,
+    trajectory: str | Path | None,
+    append_trajectory: bool,
+) -> tuple[list[Atoms], Any]:
+    """Initialize trajectory list and optional ``TrajectoryWriter``."""
+    atoms.calc.reset()  # type: ignore[union-attr]
+    if record_trajectory or trajectory is not None:
+        atoms.get_potential_energy()
+        target = atoms.copy()
+        target.calc = SPC(target, **atoms.calc.results)  # type: ignore[union-attr]
+        target.info["dimer_curvature"] = np.inf
+        data: list[Atoms] = [target]
+        if trajectory is not None:
+            mode = "a" if append_trajectory else "w"
+            traj = TrajectoryWriter(trajectory, mode)
+            traj.write(atoms=data[-1])
+        else:
+            traj = None
+        return data, traj
+    target = atoms.copy()
+    target.info["dimer_curvature"] = np.inf
+    return [target], None
+
+
+def _check_ase_dimer_ip_sps(
+    cur_pos: np.ndarray,
+    init_pos: np.ndarray,
+    mask_arr: np.ndarray,
+    d_atoms: MinModeAtoms,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None],
+    *,
+    cos_thresh: float,
+    ip_sps_min_disp: float,
+    ip_sps_mode_cos_min: float,
+) -> tuple[str | None, float | None]:
+    """Return ``(matched_hash, angle_deg)`` if ``cur_pos`` aligns with an SP."""
+    dR_free = (cur_pos - init_pos)[mask_arr].reshape(-1)
+    norm_dR = float(np.linalg.norm(dR_free))
+    if norm_dR < ip_sps_min_disp:
+        return None, None
+    sp_hashes, sp_dR_unit, sp_modes_unit = known_sps
+    if (
+        sp_dR_unit.ndim != 2
+        or sp_dR_unit.shape[0] == 0
+        or sp_dR_unit.shape[1] != dR_free.size
+    ):
+        return None, None
+    cos_vals = sp_dR_unit @ (dR_free / norm_dR)
+    best_idx = int(np.argmax(cos_vals))
+    best_cos = float(np.clip(cos_vals[best_idx], -1.0, 1.0))
+    if best_cos < cos_thresh:
+        return None, None
+
+    if sp_modes_unit is not None and sp_modes_unit.shape == sp_dR_unit.shape:
+        ref_m = sp_modes_unit[best_idx]
+        if float(np.linalg.norm(ref_m)) > 0.5:
+            cur_m = d_atoms.get_eigenmode()
+            if cur_m is not None:
+                cm = np.asarray(cur_m, dtype=float)[mask_arr].reshape(-1)
+                cm_n = float(np.linalg.norm(cm))
+                if (
+                    cm_n <= 1e-12
+                    or abs(float(np.dot(ref_m, cm / cm_n)))
+                    < ip_sps_mode_cos_min
+                ):
+                    return None, None
+    return sp_hashes[best_idx], float(np.rad2deg(np.arccos(best_cos)))
+
+
+def _record_dimer_frame(
+    data: list[Atoms],
+    dim_rlx: Any,
+    traj: Any,
+) -> Atoms:
+    """Append a dimer frame to ``data`` and optional ``traj`` writer."""
+    _trajectory_record(container=data, object=dim_rlx)
+    if traj is not None:
+        traj.write(atoms=data[-1])
+    return data[-1]
+
+
+def _run_ase_dimer_loop(
+    dim_rlx: Any,
+    d_atoms: MinModeAtoms,
+    data: list[Atoms],
+    traj: Any,
+    *,
+    init_pos: np.ndarray,
+    mask_arr: np.ndarray,
+    fmax: float,
+    max_steps: int,
+    record_trajectory: bool,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
+    ip_sps_enabled: bool,
+    ip_sps_interval: int,
+    cos_thresh: float,
+    ip_sps_min_disp: float,
+    ip_sps_min_neg_steps: int,
+    ip_sps_mode_cos_min: float,
+    audit_no_ip_sps: bool,
+) -> tuple[bool, int, Atoms, str | None, float | None, str | None]:
+    """Iterate ``dim_rlx.irun`` with trajectory capture and IP-SPS checks."""
+    converged = False
+    n_steps = 0
+    neg_curv_streak = 0
+    final_atoms = data[0]
+    early_matched_hash: str | None = None
+    early_angle_deg: float | None = None
+    audit_candidate_hash: str | None = None
+    want_frames = bool(record_trajectory or traj is not None)
+
+    for step_idx, converged in enumerate(
+        dim_rlx.irun(fmax=fmax, steps=max_steps)
+    ):
+        if step_idx == 0:
+            if want_frames:
+                final_atoms = _record_dimer_frame(data, dim_rlx, traj)
+            if not converged:
+                continue
+            n_steps = 1
+        else:
+            n_steps = step_idx
+        cur_pos = d_atoms.get_atoms().get_positions()
+        if not np.all(np.isfinite(cur_pos)):
+            raise RuntimeError(_ERR_MSG)
+        neg_curv_streak = (
+            neg_curv_streak + 1 if float(d_atoms.get_curvature()) < 0.0 else 0
+        )
+        if converged or want_frames:
+            final_atoms = _record_dimer_frame(data, dim_rlx, traj)
+        if converged:
+            break
+        if (
+            ip_sps_enabled
+            and (n_steps % ip_sps_interval == 0)
+            and neg_curv_streak >= ip_sps_min_neg_steps
+        ):
+            assert known_sps is not None
+            m_hash, m_deg = _check_ase_dimer_ip_sps(
+                cur_pos,
+                init_pos,
+                mask_arr,
+                d_atoms,
+                known_sps,
+                cos_thresh=cos_thresh,
+                ip_sps_min_disp=ip_sps_min_disp,
+                ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+            )
+            if m_hash is not None:
+                if audit_no_ip_sps:
+                    if audit_candidate_hash is None:
+                        audit_candidate_hash = m_hash
+                        early_angle_deg = m_deg
+                else:
+                    early_matched_hash = m_hash
+                    early_angle_deg = m_deg
+                    break
+
+    if not converged and not record_trajectory:
+        _trajectory_record(container=data, object=dim_rlx)
+        final_atoms = data[-1]
+    return (
+        converged,
+        n_steps,
+        final_atoms,
+        early_matched_hash,
+        early_angle_deg,
+        audit_candidate_hash,
+    )
+
+
 def call_dimer_extended(
     atoms: Atoms,
     calc: Calculator,
@@ -350,15 +598,7 @@ def call_dimer_extended(
     audit_no_ip_sps: bool = False,
     **kwargs,
 ) -> DimerRunResult:
-    """Run a dimer search with optional batch-frozen Known-SP IP-SPS pruning.
-
-    When ``thetacutoff > 0`` and ``known_sps`` is provided, every
-    ``ip_sps_interval`` dimer steps (after at least ``ip_sps_min_neg_steps``
-    consecutive negative-curvature steps and ``||dR|| >= ip_sps_min_disp``),
-    the signed angle between the evolving free-atom displacement
-    ``R(t) - R(0)`` and known saddle-point vectors is checked following
-    Hayakawa et al. (Comput. Mater. Sci. 194, 2021, 110390, Sec. 3.1).
-    """
+    """Run a dimer search with optional batch-frozen Known-SP IP-SPS pruning."""
     mask_list = _resolve_dimer_mask(
         atoms,
         parse_mask_from_atoms=parse_mask_from_atoms,
@@ -367,7 +607,8 @@ def call_dimer_extended(
     mask_arr = np.asarray(mask_list, dtype=bool)
     if calc is not None:
         atoms.calc = calc
-    assert atoms.calc is not None, "Please set calculator."
+    if atoms.calc is None:
+        raise ValueError("Please set calculator.")
 
     param: dict[str, Any] = kwargs.copy()
     param.update({"logfile": logfile, "mask": mask_list})
@@ -377,177 +618,69 @@ def call_dimer_extended(
         displacement = np.asarray(displacement, dtype=float, copy=True)
 
     init_pos = atoms.get_positions().copy()
+    cos_thresh = (
+        float(np.cos(np.deg2rad(thetacutoff)))
+        if thetacutoff > 0 and known_sps is not None
+        else 2.0
+    )
 
-    # Record initial frame (skip redundant initial energy call when not
-    # recording a trajectory, since displace() moves atoms immediately).
     with _count_calculator_calls(atoms.calc) as force_calls:
-        atoms.calc.reset()
-        if record_trajectory or trajectory is not None:
-            atoms.get_potential_energy()
-            target = atoms.copy()
-            target.calc = SPC(target, **atoms.calc.results)
-            target.info["dimer_curvature"] = np.inf
-            data: list[Atoms] = [target]
-            if trajectory is not None:
-                mode = "a" if append_trajectory else "w"
-                traj = TrajectoryWriter(trajectory, mode)
-                traj.write(atoms=data[-1])
-            else:
-                traj = None
-        else:
-            target = atoms.copy()
-            target.info["dimer_curvature"] = np.inf
-            data = [target]
-            traj = None
-
+        data, traj = _init_dimer_trajectory_frame(
+            atoms,
+            record_trajectory=record_trajectory,
+            trajectory=trajectory,
+            append_trajectory=append_trajectory,
+        )
         converged = False
         n_steps = 0
-        neg_curv_streak = 0
         early_matched_hash: str | None = None
         early_angle_deg: float | None = None
         audit_candidate_hash: str | None = None
         final_eigenmode: np.ndarray | None = None
         final_curvature: float = float("inf")
-        final_atoms: Atoms = target
-
-        cos_thresh = (
-            float(np.cos(np.deg2rad(thetacutoff)))
-            if thetacutoff > 0 and known_sps is not None
-            else 2.0
-        )
+        final_atoms: Atoms = data[0]
 
         try:
-            with DimerControl(**(param | kwargs)) as d_control:
+            with DimerControl(**(kwargs | param)) as d_control:
                 d_atoms = MinModeAtoms(
-                    atoms,
-                    d_control,
-                    random_seed=random_seed,
+                    atoms, d_control, random_seed=random_seed
                 )
-                # DimerControl opens /dev/null when logfile=None, so
-                # MinModeAtoms.mlogfile would otherwise format & flush full
-                # eigenmode tables on every rotation step.
                 if logfile is None:
                     d_atoms.mlogfile = None
                 d_atoms.displace(displacement_vector=displacement)
                 with MinModeTranslate(
                     d_atoms, logfile=param["logfile"]
                 ) as dim_rlx:
-                    for step_idx, converged in enumerate(
-                        dim_rlx.irun(fmax=fmax, steps=max_steps)
-                    ):
-                        if step_idx == 0:
-                            if record_trajectory or traj is not None:
-                                _trajectory_record(
-                                    container=data, object=dim_rlx
-                                )
-                                final_atoms = data[-1]
-                                if traj is not None:
-                                    traj.write(atoms=data[-1])
-                            if not converged:
-                                continue
-                            n_steps = 1
-                        else:
-                            n_steps = step_idx
-                        cur_atoms = d_atoms.get_atoms()
-                        cur_pos = cur_atoms.get_positions()
-                        if np.any(np.isinf(cur_pos)) or np.any(
-                            np.isnan(cur_pos)
-                        ):
-                            raise RuntimeError(_ERR_MSG)
-                        curv = float(d_atoms.get_curvature())
-                        final_curvature = curv
-                        if curv < 0.0:
-                            neg_curv_streak += 1
-                        else:
-                            neg_curv_streak = 0
-
-                        if converged:
-                            _trajectory_record(container=data, object=dim_rlx)
-                            final_atoms = data[-1]
-                            if traj is not None:
-                                traj.write(atoms=data[-1])
-                            break
-
-                        if record_trajectory or traj is not None:
-                            _trajectory_record(container=data, object=dim_rlx)
-                            final_atoms = data[-1]
-                            if traj is not None:
-                                traj.write(atoms=data[-1])
-
-                        # Batch-frozen Known-SP in-flight IP-SPS angle check
-                        if (
+                    (
+                        converged,
+                        n_steps,
+                        final_atoms,
+                        early_matched_hash,
+                        early_angle_deg,
+                        audit_candidate_hash,
+                    ) = _run_ase_dimer_loop(
+                        dim_rlx,
+                        d_atoms,
+                        data,
+                        traj,
+                        init_pos=init_pos,
+                        mask_arr=mask_arr,
+                        fmax=fmax,
+                        max_steps=max_steps,
+                        record_trajectory=record_trajectory,
+                        known_sps=known_sps,
+                        ip_sps_enabled=bool(
                             thetacutoff > 0
                             and known_sps is not None
                             and ip_sps_interval > 0
-                            and (n_steps % ip_sps_interval == 0)
-                            and neg_curv_streak >= ip_sps_min_neg_steps
-                        ):
-                            dR_free = (cur_pos - init_pos)[mask_arr].reshape(-1)
-                            norm_dR = float(np.linalg.norm(dR_free))
-                            if norm_dR >= ip_sps_min_disp:
-                                sp_hashes, sp_dR_unit, sp_modes_unit = known_sps
-                                if (
-                                    sp_dR_unit.ndim == 2
-                                    and sp_dR_unit.shape[0] > 0
-                                    and sp_dR_unit.shape[1] == dR_free.size
-                                ):
-                                    cos_vals = sp_dR_unit @ (dR_free / norm_dR)
-                                    best_idx = int(np.argmax(cos_vals))
-                                    best_cos = float(
-                                        np.clip(cos_vals[best_idx], -1.0, 1.0)
-                                    )
-                                    if best_cos >= cos_thresh:
-                                        mode_ok = True
-                                        if (
-                                            sp_modes_unit is not None
-                                            and sp_modes_unit.shape
-                                            == sp_dR_unit.shape
-                                        ):
-                                            ref_m = sp_modes_unit[best_idx]
-                                            if (
-                                                float(np.linalg.norm(ref_m))
-                                                > 0.5
-                                            ):
-                                                cur_m = d_atoms.get_eigenmode()
-                                                if cur_m is not None:
-                                                    cm = np.asarray(
-                                                        cur_m, dtype=float
-                                                    )[mask_arr].reshape(-1)
-                                                    cm_n = float(
-                                                        np.linalg.norm(cm)
-                                                    )
-                                                    mode_ok = (
-                                                        cm_n > 1e-12
-                                                        and abs(
-                                                            float(
-                                                                np.dot(
-                                                                    ref_m,
-                                                                    cm / cm_n,
-                                                                )
-                                                            )
-                                                        )
-                                                        >= ip_sps_mode_cos_min
-                                                    )
-                                        if mode_ok:
-                                            angle_deg = float(
-                                                np.rad2deg(np.arccos(best_cos))
-                                            )
-                                            if audit_no_ip_sps:
-                                                if audit_candidate_hash is None:
-                                                    audit_candidate_hash = (
-                                                        sp_hashes[best_idx]
-                                                    )
-                                                    early_angle_deg = angle_deg
-                                            else:
-                                                early_matched_hash = sp_hashes[
-                                                    best_idx
-                                                ]
-                                                early_angle_deg = angle_deg
-                                                break
-
-                    if not converged and not record_trajectory:
-                        _trajectory_record(container=data, object=dim_rlx)
-                        final_atoms = data[-1]
+                        ),
+                        ip_sps_interval=ip_sps_interval,
+                        cos_thresh=cos_thresh,
+                        ip_sps_min_disp=ip_sps_min_disp,
+                        ip_sps_min_neg_steps=ip_sps_min_neg_steps,
+                        ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+                        audit_no_ip_sps=audit_no_ip_sps,
+                    )
                     em = d_atoms.get_eigenmode()
                     if em is not None:
                         final_eigenmode = np.asarray(em, dtype=float).copy()
@@ -713,6 +846,62 @@ def build_neb_images(
     return result
 
 
+class _SharedCalculatorProxy(Calculator):
+    """Lightweight per-image Calculator proxy sharing one underlying Calculator.
+
+    Preserves independent per-image ``self.atoms`` and ``self.results`` caches
+    for ``DyNEB(dynamic_relaxation=True)`` and trajectory recording without
+    deep-copying model weights across every NEB image.
+    """
+
+    def __init__(self, shared_calc: Calculator) -> None:
+        super().__init__()
+        self._shared_calc = shared_calc
+        impl = getattr(shared_calc, "implemented_properties", None)
+        if impl:
+            self.implemented_properties = list(impl)
+        else:
+            self.implemented_properties = ["energy", "forces", "stress"]
+
+    def calculate(
+        self,
+        atoms: Atoms | None = None,
+        properties: list[str] = ["energy"],  # noqa: B006
+        system_changes: list[str] | None = None,
+    ) -> None:
+        from ase.calculators.calculator import all_changes
+
+        eff_changes = all_changes if system_changes is None else system_changes
+        super().calculate(atoms, properties, eff_changes)
+        if self.atoms is None:
+            raise RuntimeError("No atoms attached to _SharedCalculatorProxy.")
+        self._shared_calc.reset()
+        results: dict[str, Any] = {}
+        if "forces" in properties:
+            results["forces"] = np.array(
+                self._shared_calc.get_forces(self.atoms), copy=True
+            )
+            results["energy"] = float(
+                self._shared_calc.get_potential_energy(self.atoms)
+            )
+        elif "energy" in properties:
+            results["energy"] = float(
+                self._shared_calc.get_potential_energy(self.atoms)
+            )
+            if "forces" in getattr(self._shared_calc, "results", {}):
+                results["forces"] = np.array(
+                    self._shared_calc.results["forces"], copy=True
+                )
+        if "stress" in properties:
+            results["stress"] = np.array(
+                self._shared_calc.get_stress(self.atoms), copy=True
+            )
+        for k, v in getattr(self._shared_calc, "results", {}).items():
+            if k not in results:
+                results[k] = v.copy() if isinstance(v, np.ndarray) else v
+        self.results = results
+
+
 def _clone_calculator(
     calc: Calculator,
     calc_factory: Callable[[], Calculator] | None = None,
@@ -785,11 +974,12 @@ def run_neb(
     assert len(images) >= 3, "The NEB band must have at least 3 images."
     use_pool = calculators is not None and len(calculators) == len(images)
     for idx_img, at in enumerate(images):
-        at.calc = (
-            calculators[idx_img]
-            if use_pool and calculators is not None
-            else _clone_calculator(calc, calc_factory=calc_factory)
-        )
+        if use_pool and calculators is not None:
+            at.calc = calculators[idx_img]
+        elif calc_factory is not None:
+            at.calc = _clone_calculator(calc, calc_factory=calc_factory)
+        else:
+            at.calc = _SharedCalculatorProxy(calc)
         at.calc.reset()
         at.get_potential_energy()
     neb = DyNEB(

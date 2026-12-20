@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # reused by publish.yml
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Ruff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run ruff check src tests examples --output-format github
+      - run: uv run ruff format --check src tests examples
+
+  test:
+    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync
+      - name: Verify optional Ray lazy import
+        shell: bash
+        run: |
+          uv run python -c "import sys; sys.modules['ray'] = None; import rxnetgen.runner; import rxnetgen.parallel"
+          uv run python -c "import sys, rxnetgen.parallel; assert 'ray' not in sys.modules"
+      - name: Pytest (non-Ray suite)
+        shell: bash
+        run: |
+          uv run pytest -o addopts="-rf" \
+            --ignore=tests/unit/test_parallel.py \
+            --ignore=tests/unit/test_parallel_ray.py \
+            --ignore=tests/unit/test_ray_worker_pool.py \
+            --ignore=tests/unit/test_runner_ray_actor.py \
+            --ignore=tests/unit/test_runner_ray_integration.py \
+            --ignore=tests/unit/test_runner_ray_tolerance.py \
+            -k "not test_system_mode_ray_otfkmc_integration"
+      - name: Pytest (process-isolated Ray suite)
+        shell: bash
+        env:
+          RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
+        run: |
+          for t in \
+            tests/unit/test_ray_worker_pool.py \
+            tests/unit/test_runner_ray_actor.py \
+            tests/unit/test_parallel_ray.py \
+            tests/unit/test_runner_ray_tolerance.py \
+            tests/unit/test_system_mode_and_graph_iso.py::test_system_mode_ray_otfkmc_integration \
+            tests/unit/test_parallel.py \
+            tests/unit/test_runner_ray_integration.py::test_actor_owns_network_and_gas_metadata \
+            tests/unit/test_runner_ray_integration.py::test_actor_can_be_reopened_from_persistence \
+            tests/unit/test_runner_ray_integration.py::test_actor_persists_bulk_candidates; do
+            uv run ray stop --force >/dev/null 2>&1 || true
+            uv run pytest -o addopts="-rf" "$t"
+          done
+          uv run ray stop --force >/dev/null 2>&1 || true

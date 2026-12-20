@@ -1,8 +1,10 @@
 import concurrent.futures as cf
+import multiprocessing as mp
 import os
 import sys
 from abc import ABC, abstractmethod
 from typing import Any, override
+import contextlib
 
 
 def pin_worker_threads(ncpus: int) -> None:
@@ -17,12 +19,16 @@ def pin_worker_threads(ncpus: int) -> None:
         "VECLIB_MAXIMUM_THREADS",
     ):
         os.environ[var] = n_str
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+
+        threadpoolctl.threadpool_limits(limits=n)
+    except Exception:
+        pass
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
-        try:
+        with contextlib.suppress(Exception):
             torch_mod.set_num_threads(n)
-        except Exception:
-            pass
 
 
 def _mp_init_worker(
@@ -140,7 +146,8 @@ class ParallelExecutorABC(ABC):
         return [res], remaining
 
     def shutdown(self, wait: bool = True) -> None:
-        """Release resources held by the executor."""
+        """Release resources held by the executor (no-op by default)."""
+        del wait
 
     def __enter__(self):
         return self
@@ -178,6 +185,9 @@ class MultiprocessingExecutor(ParallelExecutorABC):
                 worker_config,
             )
             self._has_worker_config = worker_config is not None
+        if "mp_context" not in kwargs and sys.platform.startswith("linux"):
+            with contextlib.suppress(ValueError):
+                kwargs["mp_context"] = mp.get_context("forkserver")
         self.__executor = cf.ProcessPoolExecutor(
             max_workers=eff_workers,
             **kwargs,
@@ -408,7 +418,7 @@ class SerialExecutor(ParallelExecutorABC):
     @override
     def map(self, fn, *iterables, timeout=None, chunksize=1) -> list[Any]:
         del timeout, chunksize
-        return [fn(*args) for args in zip(*iterables)]
+        return [fn(*args) for args in zip(*iterables, strict=False)]
 
     @override
     def shutdown(self, wait: bool = True) -> None:

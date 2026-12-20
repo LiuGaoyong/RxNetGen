@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Self, override
 
 import numpy as np
-from pydantic import BaseModel, FilePath, NewPath, validate_call
+from pydantic import BaseModel, FilePath, NewPath, PrivateAttr, validate_call
 
 from graphatoms.base import NDArray
 from graphatoms.system import SysGraph  # type: ignore
@@ -33,6 +33,12 @@ class Scheduler(BaseModel):
     sp_modes: dict[str, NDArray] = {}
     # Cached L0 Hessian soft modes per cluster (shape: (K, 3 * n_free))
     soft_modes: dict[str, NDArray] = {}
+    _sp_dr_buf: dict[str, np.ndarray] = PrivateAttr(default_factory=dict)
+    _sp_modes_buf: dict[str, np.ndarray] = PrivateAttr(default_factory=dict)
+    _dr_buf: dict[str, tuple[np.ndarray, int, bool]] = PrivateAttr(
+        default_factory=dict
+    )
+    _dirty: bool = PrivateAttr(default=True)
 
     @override
     def __str__(self) -> str:
@@ -48,6 +54,10 @@ class Scheduler(BaseModel):
         self.sp_dR.clear()
         self.sp_modes.clear()
         self.soft_modes.clear()
+        self._sp_dr_buf.clear()
+        self._sp_modes_buf.clear()
+        self._dr_buf.clear()
+        self._dirty = True
 
     def set_soft_modes(
         self,
@@ -61,6 +71,7 @@ class Scheduler(BaseModel):
         if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
             return False
         self.soft_modes[cluster_key] = arr.copy()
+        self._dirty = True
         return True
 
     def get_soft_modes(self, cluster_key: str) -> np.ndarray | None:
@@ -100,19 +111,40 @@ class Scheduler(BaseModel):
         hashes = self.sp_hashes.setdefault(cluster_key, [])
         if event_hash in hashes:
             return False
-        if cluster_key in self.sp_dR:
-            if self.sp_dR[cluster_key].shape[1] != disp_unit.shape[1]:
+        n_cur = len(hashes)
+        dim = disp_unit.shape[1]
+        if cluster_key in self.sp_dR and n_cur > 0:
+            if self.sp_dR[cluster_key].shape[1] != dim:
                 return False
-            self.sp_dR[cluster_key] = np.vstack(
-                (self.sp_dR[cluster_key], disp_unit)
-            )
-            self.sp_modes[cluster_key] = np.vstack(
-                (self.sp_modes[cluster_key], mode_unit)
-            )
+            dr_buf = self._sp_dr_buf.get(cluster_key)
+            md_buf = self._sp_modes_buf.get(cluster_key)
+            if dr_buf is None or md_buf is None or n_cur >= len(dr_buf):
+                new_cap = max(8, 2 * max(n_cur, 1))
+                new_dr = np.empty((new_cap, dim), dtype=float)
+                new_md = np.empty((new_cap, dim), dtype=float)
+                new_dr[:n_cur] = self.sp_dR[cluster_key][:n_cur]
+                if cluster_key in self.sp_modes:
+                    new_md[:n_cur] = self.sp_modes[cluster_key][:n_cur]
+                else:
+                    new_md[:n_cur] = 0.0
+                dr_buf, md_buf = new_dr, new_md
+                self._sp_dr_buf[cluster_key] = dr_buf
+                self._sp_modes_buf[cluster_key] = md_buf
+            dr_buf[n_cur] = disp_unit[0]
+            md_buf[n_cur] = mode_unit[0]
+            self.sp_dR[cluster_key] = dr_buf[: n_cur + 1]
+            self.sp_modes[cluster_key] = md_buf[: n_cur + 1]
         else:
-            self.sp_dR[cluster_key] = disp_unit
-            self.sp_modes[cluster_key] = mode_unit
+            dr_buf = np.empty((8, dim), dtype=float)
+            md_buf = np.empty((8, dim), dtype=float)
+            dr_buf[0] = disp_unit[0]
+            md_buf[0] = mode_unit[0]
+            self._sp_dr_buf[cluster_key] = dr_buf
+            self._sp_modes_buf[cluster_key] = md_buf
+            self.sp_dR[cluster_key] = dr_buf[:1]
+            self.sp_modes[cluster_key] = md_buf[:1]
         hashes.append(event_hash)
+        self._dirty = True
         return True
 
     def get_known_sps(
@@ -167,6 +199,7 @@ class Scheduler(BaseModel):
             target=filename,
             writer=lambda p: save(p, allow_pickle=False, **dct),
         )
+        self._dirty = False
         return filename
 
     @classmethod
@@ -195,7 +228,9 @@ class Scheduler(BaseModel):
                         break
                 else:
                     raise KeyError(f"Unknown scheduler entry: {k}")
-        return cls(**data)
+        inst = cls(**data)
+        inst._dirty = False
+        return inst
 
     def can_be_skip(
         self,
@@ -238,24 +273,67 @@ class Scheduler(BaseModel):
                 + f"but we got type={type(graph)}"
             )
         dR_new = diffpositions.flatten()[~is_fixed].reshape(1, -1)
+        new_norm = float(np.linalg.norm(dR_new))
+        dR_unit = (
+            dR_new / new_norm if new_norm > 1e-12 else np.zeros_like(dR_new)
+        )
 
         if key not in self.dR:
-            self.dR[key] = dR_new
+            dim = dR_unit.shape[1]
+            buf = np.empty((8, dim), dtype=float)
+            buf[0] = dR_unit[0]
+            self._dr_buf[key] = (buf, 1, True)
+            self.dR[key] = buf[:1]
             self.is_fixed[key] = is_fixed
-            # cosine similarity is -1.0 if
-            # the angle is 180 degrees
+            self._dirty = True
             return (False, -1.0)
         else:
             assert np.all(is_fixed == self.is_fixed[key]), (
                 f"is_fixed must be the same for the same graph({key})."
             )
             dR: NDArray = self.dR[key]
-            assert dR.ndim == 2 and dR.shape[1] == dR_new.shape[1]
-            cos: np.ndarray = _cosine_similarity(dR, dR_new)
-            if np.max(cos) <= np.cos(np.deg2rad(thetacutoff)):
-                self.dR[key] = np.vstack((dR, dR_new))  # row_stack
-                return False, np.max(cos)
-            return True, np.max(cos)
+            assert dR.ndim == 2 and dR.shape[1] == dR_unit.shape[1]
+            buf_entry = self._dr_buf.get(key)
+            if (
+                buf_entry is not None
+                and buf_entry[2]
+                and buf_entry[1] == len(dR)
+            ):
+                max_cos = (
+                    float(np.max(dR @ dR_unit[0])) if new_norm > 1e-12 else 0.0
+                )
+            else:
+                # Loaded from npz or mutated externally: normalize once into buf
+                norms = np.linalg.norm(dR, axis=1, keepdims=True)
+                unit_mat = np.divide(
+                    dR,
+                    norms,
+                    out=np.zeros_like(dR, dtype=float),
+                    where=norms > 0,
+                )
+                cap = max(8, 2 * len(dR))
+                buf = np.empty((cap, dR.shape[1]), dtype=float)
+                buf[: len(dR)] = unit_mat
+                self._dr_buf[key] = (buf, len(dR), True)
+                self.dR[key] = buf[: len(dR)]
+                dR = self.dR[key]
+                max_cos = (
+                    float(np.max(dR @ dR_unit[0])) if new_norm > 1e-12 else 0.0
+                )
+            if max_cos <= float(np.cos(np.deg2rad(thetacutoff))):
+                buf, n_cur, _ = self._dr_buf[key]
+                if n_cur >= len(buf):
+                    new_buf = np.empty(
+                        (max(8, 2 * n_cur), dR_unit.shape[1]), dtype=float
+                    )
+                    new_buf[:n_cur] = buf[:n_cur]
+                    buf = new_buf
+                buf[n_cur] = dR_unit[0]
+                self._dr_buf[key] = (buf, n_cur + 1, True)
+                self.dR[key] = buf[: n_cur + 1]
+                self._dirty = True
+                return False, max_cos
+            return True, max_cos
 
 
 if __name__ == "__main__":
@@ -272,7 +350,7 @@ if __name__ == "__main__":
     obj = Scheduler()
 
     plt.figure(figsize=(5, 5))
-    for i in range(20):
+    for _i in range(20):
         print("-----------------")
         point = np.random.rand(2) - np.array([0.5, 0.5])
         skip, cos = obj.can_be_skip(

@@ -1,8 +1,11 @@
+from __future__ import annotations
+
 import json
 import pickle
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal, Self, override
 
@@ -86,9 +89,15 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__path_journal = path / "journal.jsonl"
         self.__path_fingerprints = path / "fingerprints.json"
         self.__event_fingerprints: dict[str, KnownEventFingerprint] = {}
-        self.__sysgraph_cache: dict[tuple[str, str, bool], SysGraph] = {}
+        self.__fingerprints_dirty: bool = not restart
+        self.__sysgraph_cache: OrderedDict[tuple[str, str, bool], SysGraph] = (
+            OrderedDict()
+        )
+        self.__sysgraph_cache_bytes: int = 0
+        self.__sysgraph_cache_max_bytes: int = 256 * 1024 * 1024
         self.__sysgraph_cache_max: int = 8192
         self.__batch_io_depth: int = 0
+        self.__session_stack: ExitStack | None = None
         self.__buf_journal: list[str] = []
         self.__buf_attempts: list[str] = []
         self.__buf_exploration_csv: list[str] = []
@@ -135,9 +144,13 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             else:
                 self.__metadata = MetaData()
         self.__format = format
+        if not restart:
+            self.__metadata.basic.db_format = str(format)
         self.__equivalence = EquivalenceRegistry.read_json(
             path / "equivalence.json"
         )
+        if not restart:
+            self.__equivalence._dirty = True
 
         # initialize the databases
         (
@@ -209,6 +222,104 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             )
 
     @classmethod
+    def _merge_single_network_into(cls, result: Self, network: Self) -> None:
+        """Merge one source ``network`` into ``result`` in place."""
+        try:
+            network.metadata.basic.check_consistency(
+                result.metadata.basic,
+                exclude_keys={"db_format", "gas_sticking"},
+            )
+            for k, v in network.metadata.basic.gas_sticking.items():
+                if k in result.metadata.basic.gas_sticking:
+                    v0 = result.metadata.basic.gas_sticking[k]
+                    if v0 != v:
+                        raise ValueError(
+                            f"Failed to merge the networks because the "
+                            f"gas sticking of {k} is not the same as "
+                            f"input. self={v0}, input={v}"
+                        )
+                result.metadata.basic.gas_sticking[k] = v
+        except Exception as exc:
+            raise ValueError(
+                "Failed to merge the networks because "
+                f"of check consistency failed: {exc}"
+            ) from exc
+
+        for k in cls.DB_USE_POSITION_UUID_DICT:
+            db_res: DatabaseABC = getattr(result, f"db_{k}")
+            db: DatabaseABC = getattr(network, f"db_{k}")
+            for graph_key in db:
+                if graph_key not in db_res:
+                    graph = db.get_graph(graph_key, cls=SysGraph)
+                    db_res._save(graph_key, graph)
+
+        cls._merge_network_table_and_equiv(result, network)
+
+    @classmethod
+    def _merge_network_table_and_equiv(
+        cls, result: Self, network: Self
+    ) -> None:
+        """Merge valid event rows and equivalence entries into ``result``."""
+        table = network.metadata.table
+        for i, rxn in enumerate(table.key_rxn):
+            if rxn not in result.metadata.table.key_rxn:
+                missing_msg = cls._check_missing_merged_graphs(
+                    result,
+                    rxn=rxn,
+                    key_r=table.key_r[i],
+                    key_p=table.key_p[i],
+                    key_g=table.key_g[i],
+                    key_ts=table.key_t[i],
+                )
+                if missing_msg is not None:
+                    print(missing_msg, flush=True)
+                    continue
+            result.metadata.table.merge(table, idxs=[i])
+
+        for dst_map, src_map in (
+            (result.equivalence.clusters, network.equivalence.clusters),
+            (result.equivalence.events, network.equivalence.events),
+        ):
+            for k, entry in src_map.items():
+                existing = dst_map.get(k)
+                if existing is None:
+                    dst_map[k] = entry.model_copy()
+                else:
+                    dst_map[k] = EquivalenceEntry(
+                        delta=min(existing.delta, entry.delta),
+                        attempts=existing.attempts + entry.attempts,
+                        failures=existing.failures + entry.failures,
+                    )
+
+    @staticmethod
+    def _check_missing_merged_graphs(
+        result: ReactionNetwork,
+        *,
+        rxn: str,
+        key_r: str,
+        key_p: str | None,
+        key_g: str | None,
+        key_ts: str | None,
+    ) -> str | None:
+        """Return diagnostic text if any graph for ``rxn`` is absent."""
+        if key_r not in result.db_minima:
+            return (
+                f"Find invalid key: {rxn}\n  Missing key of reactant: {key_r}\n"
+            )
+        if key_g is not None and key_g not in result.db_gas:
+            return f"Find invalid key: {rxn}\n  Missing key of gas: {key_g}\n"
+        if key_ts is not None and key_ts not in result.db_ts:
+            return (
+                f"Find invalid key: {rxn}\n"
+                f"  Missing key of transition state: {key_ts}\n"
+            )
+        if key_p is not None and key_p not in result.db_minima:
+            return (
+                f"Find invalid key: {rxn}\n  Missing key of product: {key_p}\n"
+            )
+        return None
+
+    @classmethod
     def merge(
         cls,
         *networks: Self,
@@ -229,96 +340,8 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             format=new_format,
         )
         result.metadata.basic.db_format = new_format
-        # `result` only copies the basic metadata of networks[0]; its
-        # databases and event table still have to be merged like the rest.
         for network in networks:
-            try:
-                network.metadata.basic.check_consistency(
-                    result.metadata.basic,
-                    exclude_keys={"db_format", "gas_sticking"},
-                )
-                for k, v in network.metadata.basic.gas_sticking.items():
-                    if k not in result.metadata.basic.gas_sticking:
-                        result.metadata.basic.gas_sticking[k] = v
-                    else:
-                        v0 = result.metadata.basic.gas_sticking[k]
-                        assert v0 == v, (
-                            f"Failed to merge the networks because the "
-                            f"gas sticking of {k} is not the same as "
-                            f"input. self={v0}, input={v}"
-                        )
-                    result.metadata.basic.gas_sticking[k] = v
-            except Exception as e:
-                raise ValueError(
-                    f"Failed to merge the networks because "
-                    f"of check consistency failed: {e}"
-                )
-            for k in cls.DB_USE_POSITION_UUID_DICT:
-                db_res: DatabaseABC = getattr(result, f"db_{k}")
-                db: DatabaseABC = getattr(network, f"db_{k}")
-                # Keep the stored key: the event table refers to it, and a
-                # key recomputed after an Atoms round trip can differ.
-                for graph_key in db:
-                    if graph_key not in db_res:
-                        graph = SysGraph.from_ase(db[graph_key])
-                        db_res._save(graph_key, graph)
-            for i, rxn in enumerate(network.metadata.table.key_rxn):
-                if rxn not in result.metadata.table.key_rxn:
-                    key_r = network.metadata.table.key_r[i]
-                    key_p = network.metadata.table.key_p[i]
-                    key_g = network.metadata.table.key_g[i]
-                    key_ts = network.metadata.table.key_t[i]
-                    if key_r not in result.db_minima:
-                        print(
-                            f"Find invalid key: {rxn}\n"
-                            f"  Missing key of reactant: {key_r}\n",
-                            flush=True,
-                        )
-                        continue
-                    elif key_g is not None and key_g not in result.db_gas:
-                        print(
-                            f"Find invalid key: {rxn}\n"
-                            f"  Missing key of gas: {key_g}\n",
-                            flush=True,
-                        )
-                        continue
-                    elif key_ts is not None and key_ts not in result.db_ts:
-                        print(
-                            f"Find invalid key: {rxn}\n"
-                            f"  Missing key of transition state: {key_ts}\n",
-                            flush=True,
-                        )
-                        continue
-                    elif key_p is not None and key_p not in result.db_minima:
-                        print(
-                            f"Find invalid key: {rxn}\n"
-                            f"  Missing key of product: {key_p}\n",
-                            flush=True,
-                        )
-                        continue
-                result.metadata.table.merge(  # Output duplicate info
-                    network.metadata.table, idxs=[i]
-                )
-            for k, entry in network.equivalence.clusters.items():
-                existing = result.equivalence.clusters.get(k)
-                if existing is None:
-                    result.equivalence.clusters[k] = entry.model_copy()
-                else:
-                    result.equivalence.clusters[k] = EquivalenceEntry(
-                        delta=min(existing.delta, entry.delta),
-                        attempts=existing.attempts + entry.attempts,
-                        failures=existing.failures + entry.failures,
-                    )
-            for k, entry in network.equivalence.events.items():
-                existing = result.equivalence.events.get(k)
-                if existing is None:
-                    result.equivalence.events[k] = entry.model_copy()
-                else:
-                    result.equivalence.events[k] = EquivalenceEntry(
-                        delta=min(existing.delta, entry.delta),
-                        attempts=existing.attempts + entry.attempts,
-                        failures=existing.failures + entry.failures,
-                    )
+            cls._merge_single_network_into(result, network)
         n = len(result.metadata.table.key_rxn)
         print(f"Merge networks({n} events) done.", flush=True)
         result.scheduler.clear()
@@ -331,12 +354,13 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         return msg
 
     @override
+    def __contains__(self, key: object) -> bool:
+        if isinstance(key, str | EventBase):
+            return self.__metadata.has(key)
+        return False
+
     def __len__(self) -> int:
         return len(self.metadata.table.key_rxn)
-
-    @override
-    def __contains__(self, key: str) -> bool:  # type: ignore
-        return key in self.metadata.table.key_rxn
 
     @override
     def __getitem__(self, key: str) -> tuple[EventInfo, EventBase]:
@@ -467,19 +491,65 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
 
     @contextmanager
     def batch_io(self) -> Iterator[None]:
-        """Buffer append-only journal, audit & CSV writes and flush once.
-
-        Re-entrant context manager used inside batched actor commits to turn
-        dozens of per-item open/write/close syscalls into at most one write
-        per append-only file per batch.
-        """
+        """Buffer journal, audit & CSV writes and hold DB sessions."""
         self.__batch_io_depth += 1
+        if self.__batch_io_depth == 1 and not self.__remote_mode:
+            stack = ExitStack()
+            for db in (
+                self.__db_ts,
+                self.__db_minima,
+                self.__db_cluster,
+                self.__db_system,
+                self.__db_gas,
+            ):
+                if hasattr(db, "session"):
+                    with suppress(Exception):
+                        stack.enter_context(db.session())  # type: ignore[attr-defined]
+            self.__session_stack = stack
         try:
             yield
         finally:
-            self.__batch_io_depth -= 1
+            self.__batch_io_depth = max(0, self.__batch_io_depth - 1)
             if self.__batch_io_depth == 0:
-                self._flush_io_buffers()
+                try:
+                    self._flush_io_buffers()
+                finally:
+                    if self.__session_stack is not None:
+                        try:
+                            self.__session_stack.close()
+                        finally:
+                            self.__session_stack = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.close()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
+
+    def close(self) -> None:
+        """Flush buffered I/O and close any open database handles."""
+        if not self.__remote_mode:
+            self._flush_io_buffers()
+        if self.__session_stack is not None:
+            try:
+                self.__session_stack.close()
+            finally:
+                self.__session_stack = None
+        for db in (
+            self.__db_ts,
+            self.__db_minima,
+            self.__db_cluster,
+            self.__db_system,
+            self.__db_gas,
+        ):
+            if hasattr(db, "close"):
+                with suppress(Exception):
+                    db.close()  # type: ignore[attr-defined]
 
     def _flush_io_buffers(self, *, discard_journal: bool = False) -> None:
         """Flush buffered append-only lines to disk in one open per file."""
@@ -515,134 +585,133 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         with self.__path_journal.open("a", encoding="utf-8") as f:
             f.write(line)
 
+    def _replay_journal_write_event(self, entry: dict[str, Any]) -> bool:
+        """Replay a ``write_event_info`` journal record."""
+        info_dct = entry.get("info")
+        if not isinstance(info_dct, dict):
+            return False
+        rxn_key = info_dct.get("key_rxn")
+        if not rxn_key or self.__metadata.has(str(rxn_key)):
+            return False
+        info = EventInfo(**info_dct)
+        self.__metadata.table.count.append(int(entry.get("count", 1)))
+        for k, v in info.to_dict().items():
+            getattr(self.__metadata.table, k).append(v)
+        fp = entry.get("fingerprint")
+        if isinstance(fp, dict):
+            self.__event_fingerprints[str(rxn_key)] = KnownEventFingerprint(
+                event_hash=str(rxn_key),
+                dE_elec=fp.get("dE_elec"),
+                Ea_elec=fp.get("Ea_elec"),
+            )
+        return True
+
+    def _replay_journal_recorder_op(
+        self, op: str, entry: dict[str, Any]
+    ) -> bool:
+        """Replay a recorder/counter journal entry; return True if applied."""
+        kind: AttemptKind = entry.get("kind", "dimer")
+        key = str(entry.get("key", ""))
+        ck = str(entry.get("cluster_key", ""))
+        if op == "rxn_count_add_one":
+            h = entry.get("event_hash")
+            if h and self.__metadata.has(str(h)):
+                self.__metadata.rxn_count_add_one(str(h))
+                return True
+            return False
+        if op == "record_hit":
+            h_str = str(entry.get("event_hash", ""))
+            if not (key and h_str):
+                return False
+            self._get_recorder_bucket(kind, key).record_hit(
+                h_str,
+                early=bool(entry.get("early", False)),
+                pre_vib=bool(entry.get("pre_vib", False)),
+                pre_ts_vib=bool(entry.get("pre_ts_vib", False)),
+                ea_ev=entry.get("ea_ev"),
+                taw_ev=entry.get("taw_ev"),
+                buffer_ev=float(entry.get("buffer_ev", 0.0)),
+            )
+            return True
+        if op == "record_high_barrier" and key:
+            self._get_recorder_bucket(kind, key).record_high_barrier(
+                buffered=bool(entry.get("buffered", False))
+            )
+            return True
+        if op == "record_fail" and key:
+            self._get_recorder_bucket(kind, key).found_fail()
+            return True
+        if op == "record_skip" and ck:
+            self._get_recorder_bucket("dimer", ck).found_skip()
+            return True
+        return self._replay_journal_batch_or_label_op(op, entry, ck)
+
+    def _replay_journal_batch_or_label_op(
+        self, op: str, entry: dict[str, Any], ck: str
+    ) -> bool:
+        """Replay batch/audit/label journal entries."""
+        if op == "advance_dir_id" and ck:
+            rec = self._get_recorder_bucket("dimer", ck)
+            rec.next_dir_id = max(
+                rec.next_dir_id, int(entry.get("next_dir_id", 0))
+            )
+            return True
+        if op == "batch_summary" and ck:
+            rec = self._get_recorder_bucket("dimer", ck)
+            if "new_in_batch" in entry:
+                rec.record_batch_summary(int(entry["new_in_batch"]))
+                rec.last_batch_new_total = int(rec.new)
+            else:
+                rec.close_batch()
+            return True
+        if op == "ip_sps_audit" and ck:
+            self._get_recorder_bucket("dimer", ck).record_ip_sps_audit(
+                is_false_positive=bool(entry.get("is_false_positive", False))
+            )
+            return True
+        if op == "pre_ts_vib_audit" and ck:
+            self._get_recorder_bucket("dimer", ck).record_pre_ts_vib_audit(
+                is_false_positive=bool(entry.get("is_false_positive", False))
+            )
+            return True
+        if op == "add_adsorption":
+            lbl = str(entry.get("label", ""))
+            if lbl:
+                self.__recorder.adsorption.add(lbl)
+                return True
+        elif op == "add_bulk":
+            lbl = str(entry.get("label", ""))
+            if lbl:
+                self.__recorder.bulk.add(lbl)
+                return True
+        return False
+
     def _replay_journal(self) -> None:
         """Replay uncompacted journal entries after an unclean shutdown."""
         if not self.__path_journal.exists():
             return
         replayed = 0
         with self.__path_journal.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
+            for raw_line in f:
+                line = raw_line.strip()
                 if not line:
                     continue
                 try:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
-                    # Truncated trailing line from a crash mid-write.
                     break
                 if not isinstance(entry, dict):
                     continue
                 op = entry.get("op")
-                if op == "write_event_info":
-                    info_dct = entry.get("info")
-                    if isinstance(info_dct, dict):
-                        rxn_key = info_dct.get("key_rxn")
-                        if rxn_key and not self.__metadata.has(str(rxn_key)):
-                            info = EventInfo(**info_dct)
-                            self.__metadata.table.count.append(
-                                int(entry.get("count", 1))
-                            )
-                            for k, v in info.to_dict().items():
-                                getattr(self.__metadata.table, k).append(v)
-                            fp = entry.get("fingerprint")
-                            if isinstance(fp, dict):
-                                self.__event_fingerprints[str(rxn_key)] = (
-                                    KnownEventFingerprint(
-                                        event_hash=str(rxn_key),
-                                        dE_elec=fp.get("dE_elec"),
-                                        Ea_elec=fp.get("Ea_elec"),
-                                    )
-                                )
-                            replayed += 1
-                elif op == "rxn_count_add_one":
-                    h = entry.get("event_hash")
-                    if h and self.__metadata.has(str(h)):
-                        self.__metadata.rxn_count_add_one(str(h))
-                        replayed += 1
-                elif op == "record_hit":
-                    kind: AttemptKind = entry.get("kind", "dimer")
-                    key = str(entry.get("key", ""))
-                    h = str(entry.get("event_hash", ""))
-                    if key and h:
-                        rec = self._get_recorder_bucket(kind, key)
-                        rec.record_hit(
-                            h,
-                            early=bool(entry.get("early", False)),
-                            pre_vib=bool(entry.get("pre_vib", False)),
-                            pre_ts_vib=bool(entry.get("pre_ts_vib", False)),
-                            ea_ev=entry.get("ea_ev"),
-                            taw_ev=entry.get("taw_ev"),
-                            buffer_ev=float(entry.get("buffer_ev", 0.0)),
-                        )
-                        replayed += 1
-                elif op == "record_high_barrier":
-                    kind = entry.get("kind", "dimer")
-                    key = str(entry.get("key", ""))
-                    if key:
-                        self._get_recorder_bucket(
-                            kind, key
-                        ).record_high_barrier(
-                            buffered=bool(entry.get("buffered", False))
-                        )
-                        replayed += 1
-                elif op == "record_fail":
-                    kind = entry.get("kind", "dimer")
-                    key = str(entry.get("key", ""))
-                    if key:
-                        self._get_recorder_bucket(kind, key).found_fail()
-                        replayed += 1
-                elif op == "record_skip":
-                    ck = str(entry.get("cluster_key", ""))
-                    if ck:
-                        self._get_recorder_bucket("dimer", ck).found_skip()
-                        replayed += 1
-                elif op == "advance_dir_id":
-                    ck = str(entry.get("cluster_key", ""))
-                    nxt = int(entry.get("next_dir_id", 0))
-                    if ck:
-                        rec = self._get_recorder_bucket("dimer", ck)
-                        rec.next_dir_id = max(rec.next_dir_id, nxt)
-                        replayed += 1
-                elif op == "batch_summary":
-                    ck = str(entry.get("cluster_key", ""))
-                    if ck:
-                        rec = self._get_recorder_bucket("dimer", ck)
-                        if "new_in_batch" in entry:
-                            rec.record_batch_summary(int(entry["new_in_batch"]))
-                            rec.last_batch_new_total = int(rec.new)
-                        else:
-                            rec.close_batch()
-                        replayed += 1
-                elif op == "ip_sps_audit":
-                    ck = str(entry.get("cluster_key", ""))
-                    if ck:
-                        rec = self._get_recorder_bucket("dimer", ck)
-                        rec.record_ip_sps_audit(
-                            is_false_positive=bool(
-                                entry.get("is_false_positive", False)
-                            )
-                        )
-                        replayed += 1
-                elif op == "pre_ts_vib_audit":
-                    ck = str(entry.get("cluster_key", ""))
-                    if ck:
-                        rec = self._get_recorder_bucket("dimer", ck)
-                        rec.record_pre_ts_vib_audit(
-                            is_false_positive=bool(
-                                entry.get("is_false_positive", False)
-                            )
-                        )
-                        replayed += 1
-                elif op == "add_adsorption":
-                    lbl = str(entry.get("label", ""))
-                    if lbl:
-                        self.__recorder.adsorption.add(lbl)
-                        replayed += 1
-                elif op == "add_bulk":
-                    lbl = str(entry.get("label", ""))
-                    if lbl:
-                        self.__recorder.bulk.add(lbl)
-                        replayed += 1
+                if not isinstance(op, str):
+                    continue
+                applied = (
+                    self._replay_journal_write_event(entry)
+                    if op == "write_event_info"
+                    else self._replay_journal_recorder_op(op, entry)
+                )
+                if applied:
+                    replayed += 1
         if replayed > 0:
             self.persistence()
         elif self.__path_journal.exists():
@@ -949,10 +1018,16 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         # lines because full persistence supersedes the journal.
         self._flush_io_buffers(discard_journal=True)
         self.__recorder.write_json(self.__path / "recorder.json")
-        self.__scheduler.write_npz(self.__path / "scheduler.npz")
-        self.__metadata.persistence(self.__path)
-        self.persistence_equivalence()
-        self._save_fingerprints()
+        sched_path = self.__path / "scheduler.npz"
+        if getattr(self.__scheduler, "_dirty", True) or not sched_path.exists():
+            self.__scheduler.write_npz(sched_path)
+        self.__metadata.persistence(self.__path, only_if_dirty=True)
+        self.__equivalence.write_json(
+            self.__path / "equivalence.json", only_if_dirty=True
+        )
+        if self.__fingerprints_dirty or not self.__path_fingerprints.exists():
+            self._save_fingerprints()
+            self.__fingerprints_dirty = False
         if self.__path_journal.exists():
             self.__path_journal.unlink()
 
@@ -1049,6 +1124,246 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             g = g_obj
         return info, ApplyPayload(R=r, P=p, G=g)
 
+    def _resolve_found_ea(
+        self, event: EventBase, eff_kind: AttemptKind, ea_ev: float | None
+    ) -> float | None:
+        """Compute fallback outward activation energy for a dimer event."""
+        if ea_ev is not None or eff_kind != "dimer":
+            return ea_ev
+        try:
+            pmode = str(
+                getattr(self.__metadata.basic, "prefactor_mode", "harmonic_tst")
+            )
+            ea_val = float(
+                event.get_Ea(
+                    float(self.__metadata.basic.temperature),
+                    fqmin=float(
+                        getattr(self.__metadata.basic, "min_frequency", 30.0)
+                    ),
+                    prefactor_mode=pmode,
+                )
+            )
+            return ea_val if np.isfinite(ea_val) else None
+        except Exception:
+            return None
+
+    def _simplify_found_event(
+        self,
+        event: EventBase,
+        *,
+        already_simplified: bool,
+        env_hop: int,
+    ) -> EventBase:
+        """Simplify ``event`` if configured, dumping debug files on failure."""
+        simplified_threshold = effective_simplified_threshold(
+            self.__metadata.basic
+        )
+        if already_simplified or simplified_threshold <= 0:
+            return event
+        try:
+            return event.simplify(
+                env_radius=simplified_threshold,
+                env_hop=env_hop,
+            )
+        except Exception as exc:
+            msg = (
+                f"Event {event._string()} failed to simplify. because of {exc}"
+            )
+            fname = self.__path / "event-simplify-fail.pkl"
+            atomic_write_text(fname.with_suffix(".err"), msg)
+            atomic_write(
+                fname,
+                writer=lambda p: p.write_bytes(pickle.dumps(event)),
+            )
+            event.R.write_npz(fname.with_suffix(".R.npz"))
+            event.P.write_npz(fname.with_suffix(".P.npz"))
+            if event.G is not None:
+                event.G.write_npz(fname.with_suffix(".G.npz"))
+            if event.T is not None:
+                event.T.write_npz(fname.with_suffix(".T.npz"))
+            raise ValueError(msg) from exc
+
+    def _commit_found_event_object(
+        self,
+        event: EventBase,
+        old_new: OldNewRecorder4Confidence,
+        *,
+        eff_kind: AttemptKind,
+        rec_key: str,
+        for_cluster: str,
+        for_system: str,
+        persist: bool,
+        env_hop: int,
+        already_simplified: bool,
+        ea_ev: float | None,
+        taw_ev: float | None,
+        buffer_ev: float,
+        ts_disp_flat: np.ndarray | None,
+        ts_mode_flat: np.ndarray | None,
+        extra_kwargs: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Validate TAW, simplify, persist ``event``; return ``(res, h)``."""
+        eff_ea = self._resolve_found_ea(event, eff_kind, ea_ev)
+        eff_taw = taw_ev if eff_kind == "dimer" else None
+        if (
+            eff_taw is not None
+            and old_new.min_ea is not None
+            and eff_ea is not None
+            and eff_ea
+            > float(old_new.min_ea)
+            + float(eff_taw)
+            + max(0.0, buffer_ev)
+            + 1e-12
+        ):
+            old_new.record_high_barrier(buffered=False)
+            if persist:
+                self.persistence()
+            else:
+                self._append_journal(
+                    {
+                        "op": "record_high_barrier",
+                        "kind": eff_kind,
+                        "key": rec_key,
+                        "buffered": False,
+                    }
+                )
+            return "high_barrier", ""
+
+        event = self._simplify_found_event(
+            event, already_simplified=already_simplified, env_hop=env_hop
+        )
+        event_hash = event.hash
+        written_global = self.write_event(
+            event,
+            for_cluster,
+            for_system,
+            persist=False,
+            **extra_kwargs,
+        )
+        if (
+            eff_kind == "dimer"
+            and ts_disp_flat is not None
+            and isinstance(event, Reaction)
+        ):
+            self.__scheduler.add_known_sp(
+                for_cluster, event_hash, ts_disp_flat, ts_mode_flat
+            )
+        cluster_status = old_new.record_hit(
+            event_hash,
+            ea_ev=eff_ea,
+            taw_ev=eff_taw,
+            buffer_ev=buffer_ev,
+        )
+        if persist:
+            if written_global:
+                self.persistence()
+        else:
+            self._journal_written_event_hit(
+                event_hash=event_hash,
+                written_global=written_global,
+                eff_kind=eff_kind,
+                rec_key=rec_key,
+                eff_ea=eff_ea,
+                eff_taw=eff_taw,
+                buffer_ev=buffer_ev,
+            )
+        return f"{cluster_status} {event}", event_hash
+
+    def _journal_written_event_hit(
+        self,
+        *,
+        event_hash: str,
+        written_global: bool,
+        eff_kind: AttemptKind,
+        rec_key: str,
+        eff_ea: float | None,
+        eff_taw: float | None,
+        buffer_ev: float,
+    ) -> None:
+        """Append journal records for an uncompacted event write + hit."""
+        if written_global:
+            fp = self.__event_fingerprints.get(event_hash)
+            self._append_journal(
+                {
+                    "op": "write_event_info",
+                    "info": self.__metadata.read(event_hash).to_dict(),
+                    "count": 1,
+                    "fingerprint": (
+                        {"dE_elec": fp.dE_elec, "Ea_elec": fp.Ea_elec}
+                        if fp is not None
+                        else None
+                    ),
+                }
+            )
+        else:
+            self._append_journal(
+                {"op": "rxn_count_add_one", "event_hash": event_hash}
+            )
+        self._append_journal(
+            {
+                "op": "record_hit",
+                "kind": eff_kind,
+                "key": rec_key,
+                "event_hash": event_hash,
+                "early": False,
+                "pre_vib": False,
+                "ea_ev": eff_ea,
+                "taw_ev": eff_taw,
+                "buffer_ev": float(buffer_ev),
+            }
+        )
+
+    def _record_pre_matched_hit(
+        self,
+        old_new: OldNewRecorder4Confidence,
+        *,
+        event_hash: str,
+        eff_kind: AttemptKind,
+        rec_key: str,
+        persist: bool,
+        is_early: bool,
+        is_pre_vib: bool,
+        is_pre_ts_vib: bool,
+        ea_ev: float | None,
+        taw_ev: float | None,
+        buffer_ev: float,
+    ) -> str:
+        """Record a pre-matched (IP-SPS or pre-vib) known event hit."""
+        if self.__metadata.has(event_hash):
+            self.__metadata.rxn_count_add_one(event_hash)
+            if not persist:
+                self._append_journal(
+                    {"op": "rxn_count_add_one", "event_hash": event_hash}
+                )
+        eff_taw = taw_ev if eff_kind == "dimer" else None
+        cluster_status = old_new.record_hit(
+            event_hash,
+            early=is_early,
+            pre_vib=is_pre_vib,
+            pre_ts_vib=is_pre_ts_vib,
+            ea_ev=ea_ev,
+            taw_ev=eff_taw,
+            buffer_ev=buffer_ev,
+        )
+        if persist:
+            self.persistence()
+        else:
+            self._append_journal(
+                {
+                    "op": "record_hit",
+                    "kind": eff_kind,
+                    "key": rec_key,
+                    "event_hash": event_hash,
+                    "early": is_early,
+                    "pre_vib": is_pre_vib,
+                    "pre_ts_vib": is_pre_ts_vib,
+                    "ea_ev": ea_ev,
+                    "taw_ev": eff_taw,
+                    "buffer_ev": float(buffer_ev),
+                }
+            )
+        return f"{cluster_status} {event_hash}"
+
     def found(
         self,
         event: EventBase | str | None,
@@ -1057,7 +1372,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         *,
         for_system: str | None = None,
         persist: bool = True,
-        env_hop: int = 1,  # TODO: make this into whole configuration
+        env_hop: int = 1,
         kind: AttemptKind | None = None,
         already_simplified: bool = False,
         matched_event_hash: str | None = None,
@@ -1073,27 +1388,14 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         audit: AttemptAuditRecord | None = None,
         **kwargs,
     ) -> Literal["new", "old", "fail"] | str:
-        """Record an exploration outcome into the network and isolated recorder.
-
-        Surface dimer, adsorption, and bulk NEB outcomes are tracked in
-        separate recorder buckets so concurrent tasks never cross-contaminate
-        early-stopping statistics.
-        """
+        """Record an exploration outcome into network and recorder."""
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
-        if for_system is None:
-            for_system = ""
-        if for_gas is None:
-            for_gas = ""
-
-        eff_kind: AttemptKind
-        if kind is not None:
-            eff_kind = kind
-        elif for_gas:
-            eff_kind = "adsorption"
-        else:
-            eff_kind = "dimer"
-
+        for_system = "" if for_system is None else for_system
+        for_gas = "" if for_gas is None else for_gas
+        eff_kind: AttemptKind = (
+            kind if kind is not None else ("adsorption" if for_gas else "dimer")
+        )
         rec_key = (
             f"{for_cluster}_{for_gas}"
             if eff_kind == "adsorption"
@@ -1104,7 +1406,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
 
         if is_high_barrier:
             old_new.record_high_barrier(buffered=False)
-            if not persist:
+            if persist:
+                self.persistence()
+            else:
                 self._append_journal(
                     {
                         "op": "record_high_barrier",
@@ -1113,45 +1417,22 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                         "buffered": False,
                     }
                 )
-            else:
-                self.persistence()
             result = "high_barrier"
         elif matched_event_hash is not None:
             event_hash = str(matched_event_hash)
-            if self.__metadata.has(event_hash):
-                self.__metadata.rxn_count_add_one(event_hash)
-                if not persist:
-                    self._append_journal(
-                        {"op": "rxn_count_add_one", "event_hash": event_hash}
-                    )
-            eff_taw = taw_ev if eff_kind == "dimer" else None
-            cluster_status = old_new.record_hit(
-                event_hash,
-                early=is_early,
-                pre_vib=is_pre_vib,
-                pre_ts_vib=is_pre_ts_vib,
+            result = self._record_pre_matched_hit(
+                old_new,
+                event_hash=event_hash,
+                eff_kind=eff_kind,
+                rec_key=rec_key,
+                persist=persist,
+                is_early=is_early,
+                is_pre_vib=is_pre_vib,
+                is_pre_ts_vib=is_pre_ts_vib,
                 ea_ev=ea_ev,
-                taw_ev=eff_taw,
+                taw_ev=taw_ev,
                 buffer_ev=buffer_ev,
             )
-            if not persist:
-                self._append_journal(
-                    {
-                        "op": "record_hit",
-                        "kind": eff_kind,
-                        "key": rec_key,
-                        "event_hash": event_hash,
-                        "early": is_early,
-                        "pre_vib": is_pre_vib,
-                        "pre_ts_vib": is_pre_ts_vib,
-                        "ea_ev": ea_ev,
-                        "taw_ev": eff_taw,
-                        "buffer_ev": float(buffer_ev),
-                    }
-                )
-            else:
-                self.persistence()
-            result = f"{cluster_status} {event_hash}"
         elif event is None or isinstance(event, str):
             old_new.found_fail()
             if not persist:
@@ -1160,150 +1441,51 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 )
             result = "fail"
         elif isinstance(event, EventBase):
-            eff_ea = ea_ev
-            if eff_ea is None and eff_kind == "dimer":
-                try:
-                    pmode = str(
-                        getattr(
-                            self.__metadata.basic,
-                            "prefactor_mode",
-                            "harmonic_tst",
-                        )
-                    )
-                    ea_val = float(
-                        event.get_Ea(
-                            float(self.__metadata.basic.temperature),
-                            prefactor_mode=pmode,
-                        )
-                    )
-                    if np.isfinite(ea_val):
-                        eff_ea = ea_val
-                except Exception:
-                    eff_ea = None
-
-            eff_taw = taw_ev if eff_kind == "dimer" else None
-            if (
-                eff_taw is not None
-                and old_new.min_ea is not None
-                and eff_ea is not None
-                and eff_ea
-                > float(old_new.min_ea)
-                + float(eff_taw)
-                + max(0.0, buffer_ev)
-                + 1e-12
-            ):
-                # Zone 3: beyond thermally accessible window + buffer -> drop.
-                old_new.record_high_barrier(buffered=False)
-                if not persist:
-                    self._append_journal(
-                        {
-                            "op": "record_high_barrier",
-                            "kind": eff_kind,
-                            "key": rec_key,
-                            "buffered": False,
-                        }
-                    )
-                else:
-                    self.persistence()
-                result = "high_barrier"
-            else:
-                simplified_threshold = effective_simplified_threshold(
-                    self.__metadata.basic
-                )
-                if not already_simplified and simplified_threshold > 0:
-                    try:
-                        event = event.simplify(
-                            env_radius=simplified_threshold,
-                            env_hop=env_hop,
-                        )
-                    except Exception as e:
-                        msg = f"Event {event._string()} failed "
-                        msg += f"to simplify. because of {e}"
-                        fname = self.__path / "event-simplify-fail.pkl"
-                        atomic_write_text(fname.with_suffix(".err"), msg)
-                        atomic_write(
-                            fname,
-                            writer=lambda p: p.write_bytes(pickle.dumps(event)),
-                        )
-                        event.R.write_npz(fname.with_suffix(".R.npz"))
-                        event.P.write_npz(fname.with_suffix(".P.npz"))
-                        if event.G is not None:
-                            event.G.write_npz(fname.with_suffix(".G.npz"))
-                        if event.T is not None:
-                            event.T.write_npz(fname.with_suffix(".T.npz"))
-                        raise ValueError(msg)
-                event_hash = event.hash
-                written_global = self.write_event(
-                    event,
-                    for_cluster,
-                    for_system,
-                    persist=False,
-                    **kwargs,
-                )
-                if (
-                    eff_kind == "dimer"
-                    and ts_disp_flat is not None
-                    and isinstance(event, Reaction)
-                ):
-                    self.__scheduler.add_known_sp(
-                        for_cluster,
-                        event_hash,
-                        ts_disp_flat,
-                        ts_mode_flat,
-                    )
-                cluster_status = old_new.record_hit(
-                    event_hash,
-                    ea_ev=eff_ea,
-                    taw_ev=eff_taw,
-                    buffer_ev=buffer_ev,
-                )
-                if persist:
-                    if written_global:
-                        self.persistence()
-                else:
-                    if written_global:
-                        fp = self.__event_fingerprints.get(event_hash)
-                        self._append_journal(
-                            {
-                                "op": "write_event_info",
-                                "info": self.__metadata.read(
-                                    event_hash
-                                ).to_dict(),
-                                "count": 1,
-                                "fingerprint": (
-                                    {
-                                        "dE_elec": fp.dE_elec,
-                                        "Ea_elec": fp.Ea_elec,
-                                    }
-                                    if fp is not None
-                                    else None
-                                ),
-                            }
-                        )
-                    else:
-                        self._append_journal(
-                            {
-                                "op": "rxn_count_add_one",
-                                "event_hash": event_hash,
-                            }
-                        )
-                    self._append_journal(
-                        {
-                            "op": "record_hit",
-                            "kind": eff_kind,
-                            "key": rec_key,
-                            "event_hash": event_hash,
-                            "early": False,
-                            "pre_vib": False,
-                            "ea_ev": eff_ea,
-                            "taw_ev": eff_taw,
-                            "buffer_ev": float(buffer_ev),
-                        }
-                    )
-                result = f"{cluster_status} {event}"
+            result, event_hash = self._commit_found_event_object(
+                event,
+                old_new,
+                eff_kind=eff_kind,
+                rec_key=rec_key,
+                for_cluster=for_cluster,
+                for_system=for_system,
+                persist=persist,
+                env_hop=env_hop,
+                already_simplified=already_simplified,
+                ea_ev=ea_ev,
+                taw_ev=taw_ev,
+                buffer_ev=buffer_ev,
+                ts_disp_flat=ts_disp_flat,
+                ts_mode_flat=ts_mode_flat,
+                extra_kwargs=kwargs,
+            )
         else:
             raise ValueError(f"Unknown event type: {type(event)}")
 
+        self._append_found_csv_and_audit(
+            old_new=old_new,
+            for_cluster=for_cluster,
+            for_system=for_system,
+            for_gas=for_gas,
+            result=result,
+            event_hash=event_hash,
+            matched_event_hash=matched_event_hash,
+            audit=audit,
+        )
+        return result
+
+    def _append_found_csv_and_audit(
+        self,
+        *,
+        old_new: OldNewRecorder4Confidence,
+        for_cluster: str,
+        for_system: str,
+        for_gas: str,
+        result: str,
+        event_hash: str,
+        matched_event_hash: str | None,
+        audit: AttemptAuditRecord | None,
+    ) -> None:
+        """Append ``exploration.csv`` row and optional audit line."""
         min_found = (
             old_new.min_hit_count()
             if old_new.hits
@@ -1313,7 +1495,6 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 gas_key=for_gas or None,
             )
         )
-
         info = RecorderInfo.from_oldnew(
             oldnew=old_new,
             min_found=min_found,
@@ -1328,10 +1509,17 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             with self.__path_exploration_recorder.open("a") as f:
                 f.write(csv_line)
         if audit is not None:
-            if not audit.event_hash and event_hash:
+            if event_hash:
                 audit.event_hash = event_hash
+            if result == "high_barrier":
+                audit.outcome = "high_barrier"
+            elif result == "fail":
+                audit.outcome = "fail"
+            elif matched_event_hash is None:
+                audit.outcome = (
+                    "new" if str(result).startswith("new") else "old"
+                )
             self.record_audit(audit)
-        return result
 
     def write_event(
         self,
@@ -1378,6 +1566,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                         g=event.G,
                     )
                 )
+                self.__fingerprints_dirty = True
                 if persist:
                     self.persistence()
                 return True
@@ -1466,32 +1655,43 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         cache_key = (t_low, key, bool(return_sysgraph_for_minima_or_ts))
         cached = self.__sysgraph_cache.get(cache_key)
         if cached is not None:
+            self.__sysgraph_cache.move_to_end(cache_key)
             return cached
         graph: SysGraph
         if t_low == "minima":
-            if return_sysgraph_for_minima_or_ts:
-                graph = SysGraph.from_ase(self.__db_minima[key])
-            else:
-                graph = Cluster.from_ase(self.__db_minima[key])
+            target_cls = (
+                SysGraph if return_sysgraph_for_minima_or_ts else Cluster
+            )
+            graph = self.__db_minima.get_graph(key, cls=target_cls)
         elif t_low == "ts":
-            if return_sysgraph_for_minima_or_ts:
-                graph = SysGraph.from_ase(self.__db_ts[key])
-            else:
-                graph = Cluster.from_ase(self.__db_ts[key])
+            target_cls = (
+                SysGraph if return_sysgraph_for_minima_or_ts else Cluster
+            )
+            graph = self.__db_ts.get_graph(key, cls=target_cls)
         elif t_low == "gas":
-            graph = Gas.from_ase(self.__db_gas[key])
+            graph = self.__db_gas.get_graph(key, cls=Gas)
         elif t_low == "system":
-            graph = System.from_ase(self.__db_system[key])
+            graph = self.__db_system.get_graph(key, cls=System)
         elif t_low == "cluster":
-            graph = Cluster.from_ase(self.__db_cluster[key])
+            graph = self.__db_cluster.get_graph(key, cls=Cluster)
         else:
             raise ValueError(f"Unknown type: {type}")
-        if len(self.__sysgraph_cache) >= self.__sysgraph_cache_max:
-            # Drop the oldest ~12.5% entries to keep memory bounded.
-            n_evict = max(1, self.__sysgraph_cache_max // 8)
-            for old_k in list(self.__sysgraph_cache)[:n_evict]:
-                self.__sysgraph_cache.pop(old_k, None)
+        est_bytes = max(256, graph.natoms * 96 + graph.nbonds * 24)
+        while self.__sysgraph_cache and (
+            len(self.__sysgraph_cache) >= self.__sysgraph_cache_max
+            or (
+                self.__sysgraph_cache_bytes + est_bytes
+                > self.__sysgraph_cache_max_bytes
+            )
+        ):
+            _, evicted = self.__sysgraph_cache.popitem(last=False)
+            self.__sysgraph_cache_bytes = max(
+                0,
+                self.__sysgraph_cache_bytes
+                - max(256, evicted.natoms * 96 + evicted.nbonds * 24),
+            )
         self.__sysgraph_cache[cache_key] = graph
+        self.__sysgraph_cache_bytes += est_bytes
         return graph
 
     def write_sysgraph(
@@ -1529,8 +1729,14 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         else:
             raise ValueError(f"Unknown type: {type}")
         if added:
-            self.__sysgraph_cache.pop((t_low, key, True), None)
-            self.__sysgraph_cache.pop((t_low, key, False), None)
+            for ck_ev in ((t_low, key, True), (t_low, key, False)):
+                ev = self.__sysgraph_cache.pop(ck_ev, None)
+                if ev is not None:
+                    self.__sysgraph_cache_bytes = max(
+                        0,
+                        self.__sysgraph_cache_bytes
+                        - max(256, ev.natoms * 96 + ev.nbonds * 24),
+                    )
         return added
 
 

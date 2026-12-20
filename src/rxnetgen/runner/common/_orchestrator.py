@@ -10,10 +10,11 @@ from __future__ import annotations
 from collections import deque
 import dataclasses as dc
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
+from graphatoms.geometry import generate_adsorption_poses
 from graphatoms.system import Cluster, Gas, System
 
 from rxnetgen.config import Config
@@ -29,7 +30,9 @@ from rxnetgen.runner.common._helper_tasks import (
     HelperNebResult,
 )
 from rxnetgen.utils.adsorption import Helper as AdsorptionHelper
-from rxnetgen.utils.aseqhull import get_voronoi_candidates
+from rxnetgen.utils.aseqhull import (
+    get_voronoi_edge_positions,
+)
 
 __all__ = [
     "AdsWorkItem",
@@ -61,14 +64,17 @@ class OptWorkItem:
 
 @dc.dataclass
 class BulkWorkItem:
-    """One bulk Voronoi-edge NEB job."""
+    """One bulk Voronoi-edge NEB job (stores compact 6-float edge coords)."""
 
     cluster_key: str
     cluster: Cluster | System
     candidate_key: str
-    intermediate_atoms: Atoms
-    final_atoms: Atoms
     for_system: str
+    intermediate_atoms: Atoms | None = None
+    final_atoms: Atoms | None = None
+    atom_index: int | None = None
+    inter_pos: tuple[float, float, float] | None = None
+    final_pos: tuple[float, float, float] | None = None
     kind: Literal["bulk"] = "bulk"
 
 
@@ -117,6 +123,18 @@ class DimerWorkItem:
 WorkItem = OptWorkItem | BulkWorkItem | AdsWorkItem | DimerWorkItem
 
 
+@dc.dataclass(slots=True)
+class _FrozenBatchContext:
+    """Immutable per-batch snapshot for deterministic epoch-lagged IP-SPS."""
+
+    known_sps: Any = None
+    known_sps_ref: Any = None
+    thetacutoff: float = -1.0
+    min_ea_ev: float | None = None
+    ip_sps_disabled: bool = False
+    pre_ts_vib_disabled: bool = False
+
+
 class ClusterPrefixState:
     """Tracks deterministic ``dir_id`` issuing and contiguous prefix commit.
 
@@ -139,6 +157,8 @@ class ClusterPrefixState:
         ip_sps_disabled: bool = False,
         ip_sps_audit_stride: int = 16,
         ip_sps_auto_halve: bool = False,
+        ip_sps_epoch_lag: bool = True,
+        max_speculation_window: int = 32,
         skip_ts_vib_on_known_sp: bool = False,
         pre_ts_vib_disabled: bool = False,
         start_dir_id: int = 0,
@@ -155,12 +175,17 @@ class ClusterPrefixState:
         self.ip_sps_disabled = bool(ip_sps_disabled)
         self.ip_sps_audit_stride = int(ip_sps_audit_stride)
         self.ip_sps_auto_halve = bool(ip_sps_auto_halve)
+        self.ip_sps_epoch_lag = bool(ip_sps_epoch_lag)
+        self.max_speculation_window = int(max_speculation_window)
         self.skip_ts_vib_on_known_sp = bool(skip_ts_vib_on_known_sp)
         self.pre_ts_vib_disabled = bool(pre_ts_vib_disabled)
         self.min_ea_ev: float | None = min_ea_ev
 
         self.next_issue_dir_id: int = max(0, int(start_dir_id))
         self.next_commit_dir_id: int = max(0, int(start_dir_id))
+        self.start_batch: int = self.next_commit_dir_id // self.batch_size
+        self.latest_closed_batch_id: int = self.start_batch - 1
+        self._batch_contexts: dict[int, _FrozenBatchContext] = {}
         self.completed_buffer: dict[int, HelperDimerResult] = {}
         self.inflight: int = 0
         self.stopped: bool = self.next_issue_dir_id >= self.maxtry
@@ -168,9 +193,72 @@ class ClusterPrefixState:
             self.maxtry - 1 if self.stopped and self.maxtry > 0 else None
         )
         self.batch_new_counter: int = 0
-        self.batch_committed_counter: int = 0
+        self.batch_committed_counter: int = (
+            self.next_commit_dir_id % self.batch_size
+        )
         self.awaiting_batch_close: bool = False
         self.weight: tuple[int, int] = cluster_work_weight(cluster)
+        self.seed_initial_batch_context()
+
+    def seed_initial_batch_context(
+        self,
+        *,
+        known_sps: Any = None,
+        known_sps_ref: Any = None,
+    ) -> None:
+        """Seed initial frozen SP snapshot ``S_init`` (``start_batch - 1``)."""
+        self._batch_contexts[self.start_batch - 1] = _FrozenBatchContext(
+            known_sps=known_sps,
+            known_sps_ref=known_sps_ref,
+            thetacutoff=self.effective_thetacutoff,
+            min_ea_ev=self.min_ea_ev,
+            ip_sps_disabled=self.ip_sps_disabled,
+            pre_ts_vib_disabled=self.pre_ts_vib_disabled,
+        )
+
+    def record_batch_closed(
+        self,
+        closed_batch_id: int,
+        *,
+        known_sps: Any = None,
+        known_sps_ref: Any = None,
+    ) -> None:
+        """Publish frozen snapshot ``S_{closed_batch_id}`` and evict old."""
+        bid = int(closed_batch_id)
+        self._batch_contexts[bid] = _FrozenBatchContext(
+            known_sps=known_sps,
+            known_sps_ref=known_sps_ref,
+            thetacutoff=self.effective_thetacutoff,
+            min_ea_ev=self.min_ea_ev,
+            ip_sps_disabled=self.ip_sps_disabled,
+            pre_ts_vib_disabled=self.pre_ts_vib_disabled,
+        )
+        if bid > self.latest_closed_batch_id:
+            self.latest_closed_batch_id = bid
+        min_keep = min(self.start_batch - 1, bid - 3)
+        for old_k in [
+            k
+            for k in self._batch_contexts
+            if k < bid - 2 and k != (self.start_batch - 1) and k >= min_keep
+        ]:
+            self._batch_contexts.pop(old_k, None)
+        if bid >= self.start_batch + 2:
+            self._batch_contexts.pop(self.start_batch - 1, None)
+
+    def _context_for_batch(self, batch_id: int) -> _FrozenBatchContext | None:
+        lag = 2 if (self.uses_frozen_sps and self.ip_sps_epoch_lag) else 1
+        key = max(self.start_batch - 1, int(batch_id) - lag)
+        return self._batch_contexts.get(key)
+
+    def known_sps_for_batch(self, batch_id: int) -> Any:
+        """Return deterministic Known-SP snapshot assigned to ``batch_id``."""
+        ctx = self._context_for_batch(batch_id)
+        return None if ctx is None else ctx.known_sps
+
+    def known_sps_ref_for_batch(self, batch_id: int) -> Any:
+        """Return deterministic Plasma ObjectRef for ``batch_id`` Known-SPs."""
+        ctx = self._context_for_batch(batch_id)
+        return None if ctx is None else ctx.known_sps_ref
 
     @property
     def uses_frozen_sps(self) -> bool:
@@ -192,13 +280,20 @@ class ClusterPrefixState:
             and self.inflight >= max_inflight_per_cluster
         ):
             return False
-        # When IP-SPS or pre-TS-vib dedup is enabled, freeze Known-SPs per
-        # batch: wait for the current batch to finish committing (and its
-        # actor close_batch snapshot to arrive) before issuing the next batch.
+        if (
+            self.max_speculation_window > 0
+            and (self.next_issue_dir_id - self.next_commit_dir_id)
+            >= self.max_speculation_window
+        ):
+            return False
         if self.uses_frozen_sps:
             if self.awaiting_batch_close:
                 return False
-            if self.next_issue_dir_id >= self._current_commit_batch_end():
+            if self.ip_sps_epoch_lag:
+                issue_batch = self.next_issue_dir_id // self.batch_size
+                if (issue_batch - 2) > self.latest_closed_batch_id:
+                    return False
+            elif self.next_issue_dir_id >= self._current_commit_batch_end():
                 return False
         return True
 
@@ -217,7 +312,24 @@ class ClusterPrefixState:
             self.ip_sps_audit_stride > 0
             and (dir_id % self.ip_sps_audit_stride) == 0
         )
-        eff_theta = -1.0 if self.ip_sps_disabled else self.effective_thetacutoff
+        ctx = (
+            self._context_for_batch(batch_id) if self.uses_frozen_sps else None
+        )
+        ip_disabled = (
+            self.ip_sps_disabled
+            if ctx is None
+            else (self.ip_sps_disabled or ctx.ip_sps_disabled)
+        )
+        pre_ts_disabled = (
+            self.pre_ts_vib_disabled
+            if ctx is None
+            else (self.pre_ts_vib_disabled or ctx.pre_ts_vib_disabled)
+        )
+        theta_val = (
+            self.effective_thetacutoff if ctx is None else ctx.thetacutoff
+        )
+        min_ea_val = self.min_ea_ev if ctx is None else ctx.min_ea_ev
+        eff_theta = -1.0 if ip_disabled else theta_val
         return AttemptSpec(
             cluster_key=self.cluster_key,
             dir_id=dir_id,
@@ -226,8 +338,8 @@ class ClusterPrefixState:
             strategy=self.seed_strategy,
             audit_no_ip_sps=audit_no_ip_sps,
             effective_thetacutoff=eff_theta,
-            pre_ts_vib_disabled=self.pre_ts_vib_disabled,
-            min_ea_ev=self.min_ea_ev,
+            pre_ts_vib_disabled=pre_ts_disabled,
+            min_ea_ev=min_ea_val,
             for_system=self.for_system,
         )
 
@@ -333,19 +445,24 @@ def _unique_system_cores(
     return unique_cores
 
 
-def build_bulk_candidates(
+def build_bulk_specs(
     cluster: Cluster | System,
     explored_bulk: set[str],
     *,
     config: Config | None = None,
-) -> list[tuple[str, Atoms, Atoms]]:
-    """Return unexplored Voronoi NEB candidates for a bulk cluster or system."""
+    core_overrides: list[np.ndarray] | None = None,
+) -> list[
+    tuple[str, int, tuple[float, float, float], tuple[float, float, float]]
+]:
+    """Return compact Voronoi NEB specs ``(key, idx, inter_pos, final_pos)``."""
     cluster_key = cluster.get_key_for_metadata(False)
     atoms = cluster.to_ase(
         exclude_bond_attibutes=True,
         exclude_energetics=True,
-    ).copy()
-    candidates: list[tuple[str, Atoms, Atoms]] = []
+    )
+    specs: list[
+        tuple[str, int, tuple[float, float, float], tuple[float, float, float]]
+    ] = []
     if isinstance(cluster, System):
         if cluster.is_outer is None:
             return []
@@ -355,25 +472,99 @@ def build_bulk_candidates(
             is_moved = np.logical_not(cluster.is_fix)
         mask = np.logical_and(np.logical_not(cluster.is_outer), is_moved)
         bulk_indices = [
-            np.array([int(idx)], dtype=int)
-            for idx in np.unique(np.where(mask)).astype(int)
+            np.array([int(idx)], dtype=int) for idx in np.flatnonzero(mask)
         ]
         if config is not None and len(bulk_indices) > 1:
             bulk_indices = _unique_system_cores(config, cluster, bulk_indices)
         for core_arr in bulk_indices:
             index = int(core_arr[0])
-            for key, inter, final in get_voronoi_candidates(atoms, index):
+            for key, inter_3d, final_3d in get_voronoi_edge_positions(
+                atoms, index
+            ):
                 cand_key = f"{index}_{key}"
                 if f"{cluster_key}@{cand_key}" in explored_bulk:
                     continue
-                candidates.append((cand_key, inter, final))
-        return candidates
+                specs.append(
+                    (
+                        cand_key,
+                        index,
+                        (
+                            float(inter_3d[0]),
+                            float(inter_3d[1]),
+                            float(inter_3d[2]),
+                        ),
+                        (
+                            float(final_3d[0]),
+                            float(final_3d[1]),
+                            float(final_3d[2]),
+                        ),
+                    )
+                )
+        return specs
 
-    for index in np.unique(cluster.idx_core):
-        for key, inter, final in get_voronoi_candidates(atoms, int(index)):
-            if f"{cluster_key}@{key}" in explored_bulk:
+    if core_overrides:
+        raw_indices: list[int] = []
+        seen_idx: set[int] = set()
+        for core_arr in core_overrides:
+            for i in np.asarray(core_arr, dtype=int).ravel():
+                ii = int(i)
+                if ii not in seen_idx:
+                    seen_idx.add(ii)
+                    raw_indices.append(ii)
+    else:
+        raw_indices = [int(i) for i in np.unique(cluster.idx_core)]
+    multi_core = len(raw_indices) > 1
+    for index in raw_indices:
+        for key, inter_3d, final_3d in get_voronoi_edge_positions(atoms, index):
+            cand_key = f"{index}_{key}" if multi_core else key
+            if f"{cluster_key}@{cand_key}" in explored_bulk:
                 continue
-            candidates.append((key, inter, final))
+            specs.append(
+                (
+                    cand_key,
+                    index,
+                    (
+                        float(inter_3d[0]),
+                        float(inter_3d[1]),
+                        float(inter_3d[2]),
+                    ),
+                    (
+                        float(final_3d[0]),
+                        float(final_3d[1]),
+                        float(final_3d[2]),
+                    ),
+                )
+            )
+    return specs
+
+
+def build_bulk_candidates(
+    cluster: Cluster | System,
+    explored_bulk: set[str],
+    *,
+    config: Config | None = None,
+    core_overrides: list[np.ndarray] | None = None,
+) -> list[tuple[str, Atoms, Atoms]]:
+    """Return unexplored Voronoi NEB candidates for a bulk cluster or system."""
+    specs = build_bulk_specs(
+        cluster,
+        explored_bulk,
+        config=config,
+        core_overrides=core_overrides,
+    )
+    if not specs:
+        return []
+    base_atoms = cluster.to_ase(
+        exclude_bond_attibutes=True,
+        exclude_energetics=True,
+    )
+    candidates: list[tuple[str, Atoms, Atoms]] = []
+    for cand_key, atom_idx, inter_pos, final_pos in specs:
+        inter_at = base_atoms.copy()
+        final_at = base_atoms.copy()
+        inter_at.positions[atom_idx] = inter_pos
+        final_at.positions[atom_idx] = final_pos
+        candidates.append((cand_key, inter_at, final_at))
     return candidates
 
 
@@ -383,43 +574,97 @@ def build_adsorption_items(
     gas: Gas,
     *,
     for_system: str,
+    core_overrides: list[np.ndarray] | None = None,
 ) -> list[AdsWorkItem]:
-    """Generate the adsorption candidates for one ``(cluster|system, gas)``."""
+    """Generate the adsorption candidates for one ``(cluster|system, gas)``.
+
+    Uses ``graphatoms.geometry.generate_adsorption_poses`` with a shared
+    :class:`SpatialNeighborIndex`, generating at most ``maxtry`` compact
+    adsorbate poses without cloning the host ``Cluster`` / ``System``.
+    """
     cluster_key = cluster.get_key_for_metadata(False)
     gas_key = gas.get_key_for_metadata(False)
     graph_label = f"{cluster_key}_{gas_key}"
-    base_atoms = cluster.to_ase(
-        exclude_bond_attibutes=True,
-        exclude_energetics=True,
-    ).copy()
-    distance_lst = np.arange(
-        config.exploration.min_distance,
-        config.exploration.max_distance,
-        config.exploration.step_distance,
-    )
-    nfib = int(config.exploration.nfibonacci)
-    maxtry = int(config.exploration.maxtry)
+    maxtry = max(1, int(config.exploration.maxtry))
+    nfib = max(1, int(config.exploration.nfibonacci))
     rng_seed = config.exploration.rng_seed
     rng = (
         np.random.default_rng(derive_attempt_seed(rng_seed, graph_label, 0))
         if rng_seed is not None
         else np.random.default_rng()
     )
-    n_base = cluster.natoms
 
     if isinstance(cluster, System):
         max_ncore = int(config.exploration.max_ncore_for_surface)
+        cores_by_k = cluster.get_site_cores(
+            max_ncore=max_ncore, surface_only=True
+        )
         raw_cores = [
-            np.unique(np.where(core)).astype(int)  # type: ignore
-            for core in cluster.get_site_core(max_ncore=max_ncore)  # type: ignore
+            np.asarray(row, dtype=int)
+            for k in range(1, max_ncore + 1)
+            for row in cores_by_k.get(k, np.empty((0, k), dtype=int))
         ]
         if not raw_cores:
             return []
         unique_cores = _unique_system_cores(config, cluster, raw_cores)
-        all_ads: list[Atoms] = []
+    elif core_overrides:
+        unique_cores = [np.asarray(c, dtype=int) for c in core_overrides]
+    else:
+        assert cluster.ncore > 0, "graph must have core"
+        unique_cores = [np.unique(cluster.idx_core)]
+
+    if not unique_cores:
+        return []
+
+    spatial_index = cluster.get_spatial_index(cutoff=6.0)
+    per_core = max(2, math.ceil((maxtry * 1.5) / len(unique_cores)))
+    n_azim = max(4, min(12, nfib))
+    gas_nums = np.asarray(gas.numbers, dtype=int)
+
+    pose_list: list[np.ndarray] = []
+    for idx_core in unique_cores:
+        try:
+            poses = generate_adsorption_poses(
+                cluster,
+                idx_core,
+                gas,
+                max_poses=per_core,
+                spatial_index=spatial_index,
+                clash_scale=0.70,
+                n_azimuth=n_azim,
+                rng=rng,
+            )
+            if len(poses) == 0:
+                poses = generate_adsorption_poses(
+                    cluster,
+                    idx_core,
+                    gas,
+                    max_poses=min(per_core, 4),
+                    spatial_index=spatial_index,
+                    clash_scale=0.45,
+                    n_azimuth=n_azim,
+                    rng=rng,
+                )
+        except Exception:
+            poses = np.empty((0, len(gas), 3), dtype=float)
+        for pose in poses:
+            pose_list.append(np.array(pose, dtype=float, copy=True))
+
+    if not pose_list:
+        # Fallback to AdsorptionHelper if tight pocket had 0 poses
+        base_atoms = cluster.to_ase(
+            exclude_bond_attibutes=True,
+            exclude_energetics=True,
+        )
+        distance_lst = np.arange(
+            config.exploration.min_distance,
+            config.exploration.max_distance,
+            config.exploration.step_distance,
+        )
+        n_base = cluster.natoms
         for idx_core in unique_cores:
             helper = AdsorptionHelper(
-                atoms=base_atoms.copy(),
+                atoms=base_atoms,
                 adsorbate=gas,
                 core=idx_core,
                 nfibonacci=nfib,
@@ -427,70 +672,42 @@ def build_adsorption_items(
                 use_direct=True,
                 use_raw=True,
             )
-            for local_irun in range(helper.nrun):
+            take = min(helper.nrun, per_core)
+            for local_irun in range(take):
                 cand = helper(irun=int(local_irun))
-                all_ads.append(
-                    Atoms(
-                        numbers=cand.numbers[n_base:].copy(),
-                        positions=cand.positions[n_base:].copy(),
-                    )
-                )
-        if not all_ads:
-            return []
-        lst = np.arange(1, len(all_ads)).astype(int)
-        if len(all_ads) > maxtry:
-            lst = rng.choice(lst, size=max(0, maxtry - 1), replace=False)
-        rng.shuffle(lst)
-        lst = np.append([0], lst)
-        return [
-            AdsWorkItem(
-                cluster_key=cluster_key,
-                gas_key=gas_key,
-                graph_label=graph_label,
-                cluster=cluster,
-                gas=gas,
-                adsorbate_atoms=all_ads[int(irun)],
-                for_system=for_system,
-                irun=int(irun),
-            )
-            for irun in lst
-        ]
+                pose_list.append(cand.positions[n_base:].copy())
 
-    assert cluster.ncore > 0, "graph must have core"
-    adsorption_helper = AdsorptionHelper(
-        atoms=base_atoms,
-        adsorbate=gas,
-        core=np.unique(cluster.idx_core),
-        nfibonacci=nfib,
-        distance_lst=distance_lst,
-        use_direct=True,
-        use_raw=True,
-    )
-    lst = np.arange(1, adsorption_helper.nrun).astype(int)
-    if adsorption_helper.nrun > maxtry:
-        lst = rng.choice(lst, size=maxtry - 1, replace=False)
-    rng.shuffle(lst)
-    lst = np.append([0], lst)
-    items: list[AdsWorkItem] = []
-    for irun in lst:
-        cand = adsorption_helper(irun=int(irun))
-        ads_only = Atoms(
-            numbers=cand.numbers[n_base:].copy(),
-            positions=cand.positions[n_base:].copy(),
+    if not pose_list:
+        return []
+    if len(pose_list) > maxtry:
+        tail = rng.choice(
+            np.arange(1, len(pose_list), dtype=int),
+            size=max(0, maxtry - 1),
+            replace=False,
         )
-        items.append(
-            AdsWorkItem(
-                cluster_key=cluster_key,
-                gas_key=gas_key,
-                graph_label=graph_label,
-                cluster=cluster,
-                gas=gas,
-                adsorbate_atoms=ads_only,
-                for_system=for_system,
-                irun=int(irun),
-            )
+        rng.shuffle(tail)
+        selected_idxs = np.append([0], tail)
+    else:
+        tail = np.arange(1, len(pose_list), dtype=int)
+        rng.shuffle(tail)
+        selected_idxs = np.append([0], tail)
+
+    return [
+        AdsWorkItem(
+            cluster_key=cluster_key,
+            gas_key=gas_key,
+            graph_label=graph_label,
+            cluster=cluster,
+            gas=gas,
+            adsorbate_atoms=Atoms(
+                numbers=gas_nums.copy(),
+                positions=pose_list[int(irun)],
+            ),
+            for_system=for_system,
+            irun=int(irun),
         )
-    return items
+        for irun in selected_idxs
+    ]
 
 
 def build_audit_record_for_dimer(
@@ -614,33 +831,65 @@ class GlobalExplorationScheduler:
             )
             self.opt_queue = deque(ordered)
 
+    def sort_work_queues_lpt(self) -> None:
+        """Order pending bulk & adsorption queues heaviest-cluster-first (LPT).
+
+        Uses Python's stable Timsort so deterministic intra-cluster candidate
+        order (e.g. ``irun`` sequence) is preserved verbatim.
+        """
+        if len(self.bulk_queue) > 1:
+            self.bulk_queue = deque(
+                sorted(
+                    self.bulk_queue,
+                    key=lambda it: (
+                        -cluster_work_weight(it.cluster)[0],
+                        -cluster_work_weight(it.cluster)[1],
+                    ),
+                )
+            )
+        if len(self.ads_queue) > 1:
+            self.ads_queue = deque(
+                sorted(
+                    self.ads_queue,
+                    key=lambda it: (
+                        -cluster_work_weight(it.cluster)[0],
+                        -cluster_work_weight(it.cluster)[1],
+                    ),
+                )
+            )
+
     def enqueue_bulk(
         self,
         cluster: Cluster | System,
         *,
         explored_bulk: set[str],
         for_system: str,
+        core_overrides: list[np.ndarray] | None = None,
     ) -> int:
         """Enqueue unexplored Voronoi NEB candidates for a bulk target."""
         ck = cluster.get_key_for_metadata(False)
         if ck in self._seen_bulk_clusters:
             return 0
         self._seen_bulk_clusters.add(ck)
-        cands = build_bulk_candidates(
-            cluster, explored_bulk, config=self.config
+        specs = build_bulk_specs(
+            cluster,
+            explored_bulk,
+            config=self.config,
+            core_overrides=core_overrides,
         )
-        for key, inter, final in cands:
+        for key, atom_idx, inter_pos, final_pos in specs:
             self.bulk_queue.append(
                 BulkWorkItem(
                     cluster_key=ck,
                     cluster=cluster,
                     candidate_key=key,
-                    intermediate_atoms=inter,
-                    final_atoms=final,
                     for_system=for_system,
+                    atom_index=atom_idx,
+                    inter_pos=inter_pos,
+                    final_pos=final_pos,
                 )
             )
-        return len(cands)
+        return len(specs)
 
     def enqueue_adsorption(
         self,
@@ -649,6 +898,7 @@ class GlobalExplorationScheduler:
         *,
         finished_adsorptions: set[str],
         for_system: str,
+        core_overrides: list[np.ndarray] | None = None,
     ) -> int:
         """Enqueue adsorption candidates for one ``(cluster, gas)`` pair."""
         ck = cluster.get_key_for_metadata(False)
@@ -662,6 +912,7 @@ class GlobalExplorationScheduler:
             cluster,
             gas,
             for_system=for_system,
+            core_overrides=core_overrides,
         )
         if not items:
             return 0
@@ -696,6 +947,10 @@ class GlobalExplorationScheduler:
             ip_sps_disabled=ip_sps_disabled,
             ip_sps_audit_stride=int(expl.ip_sps_audit_stride),
             ip_sps_auto_halve=bool(expl.ip_sps_auto_halve),
+            ip_sps_epoch_lag=bool(getattr(expl, "ip_sps_epoch_lag", True)),
+            max_speculation_window=int(
+                getattr(expl, "max_speculation_window", 32)
+            ),
             skip_ts_vib_on_known_sp=bool(
                 getattr(expl, "skip_ts_vib_on_known_sp", False)
             ),
@@ -748,14 +1003,27 @@ class GlobalExplorationScheduler:
         n_active: int,
     ) -> int | None:
         base_cap = self.max_inflight_per_cluster
-        if base_cap is None or self.pool_size is None or state.uses_frozen_sps:
+        if base_cap is None or self.pool_size is None:
+            return base_cap
+        if state.uses_frozen_sps and not state.ip_sps_epoch_lag:
             return base_cap
         fair_share = math.ceil(self.pool_size / max(1, n_active))
+        spec_cap = (
+            state.max_speculation_window
+            if state.max_speculation_window > 0
+            else 2 * state.batch_size
+        )
+        if state.uses_frozen_sps and state.ip_sps_epoch_lag:
+            return min(
+                self.pool_size,
+                spec_cap,
+                max(base_cap, min(fair_share, 2 * state.batch_size)),
+            )
         if str(self.config.exploration.stopping_rule).lower() == "fixed_budget":
-            return min(self.pool_size, max(base_cap, fair_share))
+            return min(self.pool_size, spec_cap, max(base_cap, fair_share))
         # Allow work-stealing across remaining active clusters while bounding
         # tail speculation to at most two batches per cluster.
-        max_spec = max(base_cap, 2 * state.batch_size)
+        max_spec = min(spec_cap, max(base_cap, 2 * state.batch_size))
         return min(self.pool_size, max(base_cap, min(fair_share, max_spec)))
 
     def _pop_dimer_work(

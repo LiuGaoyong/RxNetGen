@@ -1,6 +1,7 @@
 """The steps for the on-the-fly KMC simulation."""
 
 from collections import defaultdict
+import contextlib
 import json
 import math
 from time import perf_counter
@@ -29,19 +30,28 @@ from rxnetgen.runner.common._helper import (
     record_reconstruction,
     system_match_signature,
 )
+from rxnetgen.runner.common._incremental import (
+    IncrementalKMCState,
+    IncrementalTransition,
+    advance_system_incrementally,
+    fast_state_key,
+)
 from rxnetgen.runner.common._recycling import (
     RecycleCache,
     RecycleResult,
     compute_recycle_event,
-    filter_steric_clashes,
     recycle_event_on_system,
     select_recycle_candidates,
     verify_applied_product,
 )
-from rxnetgen.reaction import Adsorption, ApplyPayload, Desorption
-from graphatoms.utils.bytestool import atomic_write
+from rxnetgen.reaction import (
+    Adsorption,
+    ApplyPayload,
+    Desorption,
+    select_match_row_for_apply,
+)
 
-from ._expl import ExplorationBase
+from rxnetgen.runner.exploration import ExplorationBase
 
 __all__ = ["OTFKMC"]
 
@@ -97,6 +107,7 @@ class OTFKMC(ExplorationBase):
         super().__init__(config=config)
         self._pattern_cache: dict[str, Any] = {}
         self._payload_cache: dict[str, ApplyPayload] = {}
+        self._inc_state = IncrementalKMCState()
         rec_cfg = getattr(self.config, "recycling", None) or RecyclingConfig()
         self._recycle_cache = RecycleCache(
             max_entries=int(getattr(rec_cfg, "cache_max_entries", 2048))
@@ -114,18 +125,37 @@ class OTFKMC(ExplorationBase):
                 OTFKMCInfo(**row.to_dict())  # type: ignore
                 for _, row in pd.read_csv(self.__info_path).iterrows()
             ]
+            self.__persisted_info_rows = len(self.__df_data)
             self.__traj = TrajectoryWriter(self.__traj_path, mode="a")
-            if len(self.__df_data) > 0:
+            if len(self.__df_data) > 0 and self.__traj_path.exists():
                 self.__atoms = read(self.__traj_path, index=-1)  # type:ignore
                 assert isinstance(self.__atoms, Atoms)
+                self.__skip_restart_traj_dup = True
             else:
                 self.__atoms = None
+                self.__skip_restart_traj_dup = False
             if self._superbasin.enabled and self._superbasin_path.exists():
                 self._superbasin.load(self._superbasin_path)
         else:
             self.__traj = TrajectoryWriter(self.__traj_path, mode="w")
             self.__df_data: list[OTFKMCInfo] = [OTFKMCInfo()]
+            self.__persisted_info_rows = 0
             self.__atoms: Atoms | None = None
+            self.__skip_restart_traj_dup = False
+
+    @override
+    def close(self) -> None:
+        if (
+            getattr(self, "_superbasin", None) is not None
+            and self._superbasin.enabled
+        ):
+            with contextlib.suppress(Exception):
+                self._superbasin.save(self._superbasin_path)
+        traj = getattr(self, "_OTFKMC__traj", None)
+        if traj is not None:
+            with contextlib.suppress(Exception):
+                traj.close()
+        super().close()
 
     def _get_apply_payload(self, rxn_key: str) -> ApplyPayload:
         payload = self._payload_cache.get(rxn_key)
@@ -133,6 +163,67 @@ class OTFKMC(ExplorationBase):
             _, payload = self.network.read_event_for_apply(rxn_key)
             self._payload_cache[rxn_key] = payload
         return payload
+
+    def _execute_recycle_misses(
+        self,
+        system: System,
+        misses: list[tuple[str, bool, np.ndarray]],
+        *,
+        eff_workers: int,
+        is_serial: bool,
+    ) -> list[RecycleResult]:
+        """Run uncached local saddle recycling tasks serially or in parallel."""
+        if is_serial or eff_workers <= 1 or len(misses) == 1:
+            out: list[RecycleResult] = []
+            for rxn_key, is_forward, best_row in misses:
+                info, ev = self.network.read_event(rxn_key)
+                out.append(
+                    recycle_event_on_system(
+                        self.config,
+                        system,
+                        ev,
+                        best_row,
+                        info,
+                        is_forward=is_forward,
+                    )
+                )
+            return out
+
+        from rxnetgen.parallel._shm import SharedSystemHandle
+
+        worker_cfg = (
+            None
+            if getattr(self.executor, "has_worker_config", False)
+            else self.config
+        )
+        max_inflight = max(2, eff_workers * 2)
+        next_idx = 0
+        futures: list[Any] = []
+        results: list[RecycleResult] = []
+        with SharedSystemHandle.for_executor(system, self.executor) as sys_arg:
+            while next_idx < len(misses) or futures:
+                while next_idx < len(misses) and len(futures) < max_inflight:
+                    rxn_key, is_forward, best_row = misses[next_idx]
+                    next_idx += 1
+                    info, ev = self.network.read_event(rxn_key)
+                    futures.append(
+                        self.executor.submit(
+                            compute_recycle_event,
+                            worker_cfg,
+                            sys_arg,
+                            ev,
+                            best_row,
+                            info,
+                            is_forward=is_forward,
+                        )
+                    )
+                if not futures:
+                    break
+                batch_res, futures = self.executor.wait_batch(
+                    futures, max_returns=max(16, eff_workers // 2)
+                )
+                results.extend(batch_res)
+        return results
 
     def _run_recycling(
         self,
@@ -147,7 +238,6 @@ class OTFKMC(ExplorationBase):
         rec_cfg = getattr(self.config, "recycling", None) or RecyclingConfig()
         if str(getattr(rec_cfg, "mode", "off")).lower() == "off":
             return None, set()
-
         candidates = select_recycle_candidates(
             rec_cfg,
             system,
@@ -164,56 +254,17 @@ class OTFKMC(ExplorationBase):
         misses: list[tuple[str, bool, np.ndarray]] = []
         for rxn_key, is_forward, best_row in candidates:
             cached = self._recycle_cache.get(sys_key, rxn_key, is_forward)
-            if cached is not None:
-                if cached.rate_corrected is not None:
-                    overrides[(rxn_key, is_forward)] = float(
-                        cached.rate_corrected
-                    )
-                    if cached.success:
-                        recycled_keys.add((rxn_key, is_forward))
-            else:
+            if cached is None:
                 misses.append((rxn_key, is_forward, best_row))
+            elif cached.rate_corrected is not None:
+                overrides[(rxn_key, is_forward)] = float(cached.rate_corrected)
+                if cached.success:
+                    recycled_keys.add((rxn_key, is_forward))
 
         if misses:
-            results: list[RecycleResult] = []
-            if is_serial or eff_workers <= 1 or len(misses) == 1:
-                for rxn_key, is_forward, best_row in misses:
-                    info, ev = self.network.read_event(rxn_key)
-                    results.append(
-                        recycle_event_on_system(
-                            self.config,
-                            system,
-                            ev,
-                            best_row,
-                            info,
-                            is_forward=is_forward,
-                        )
-                    )
-            else:
-                worker_cfg = (
-                    None
-                    if getattr(self.executor, "has_worker_config", False)
-                    else self.config
-                )
-                futures = []
-                for rxn_key, is_forward, best_row in misses:
-                    info, ev = self.network.read_event(rxn_key)
-                    futures.append(
-                        self.executor.submit(
-                            compute_recycle_event,
-                            worker_cfg,
-                            system,
-                            ev,
-                            best_row,
-                            info,
-                            is_forward=is_forward,
-                        )
-                    )
-                while futures:
-                    batch_res, futures = self.executor.wait_batch(futures)
-                    results.extend(batch_res)
-
-            for res in results:
+            for res in self._execute_recycle_misses(
+                system, misses, eff_workers=eff_workers, is_serial=is_serial
+            ):
                 self._recycle_cache.put(
                     sys_key, res.rxn_key, res.is_forward, res
                 )
@@ -241,27 +292,563 @@ class OTFKMC(ExplorationBase):
         return overrides, recycled_keys
 
     @property
-    def istep(self) -> int:  #  the current step number
+    def istep(self) -> int:
         return len(self.__df_data) - 1
+
+    def _prepare_step_and_check_stop(
+        self, atoms: Atoms | None
+    ) -> System | None:
+        """Resolve ``System``, persist CSV/trajectory, check termination."""
+        from rxnetgen.runner.common._engine import persist_kmc_info_rows
+
+        df_data = self.__df_data
+        system = (
+            self._inc_state.current_system
+            if self._inc_state.current_system is not None
+            else self.get_system_for(atoms)
+        )
+        self._inc_state.current_system = system
+        self.__persisted_info_rows = persist_kmc_info_rows(
+            self.__info_path, df_data, self.__persisted_info_rows
+        )
+        if self.__skip_restart_traj_dup:
+            self.__skip_restart_traj_dup = False
+        else:
+            self.__traj.write(system.to_ase())
+
+        if df_data[-1].time > float(self.config.max_times):
+            self.logger.info(
+                self._reformat_message(
+                    f"Max time {self.config.max_times:.2f}"
+                    f"(now={df_data[-1].time:.2f}) is "
+                    "reached, stop the KMC simulation."
+                )
+            )
+            return None
+        if self.istep >= int(self.config.max_steps):
+            self.logger.info(
+                self._reformat_message(
+                    f"Max steps {self.config.max_steps} is "
+                    "reached, stop the KMC simulation."
+                )
+            )
+            return None
+        return system
+
+    def _run_step_exploration(
+        self, system: System, otfkmc_info: OTFKMCInfo
+    ) -> tuple[bool, float]:
+        """Run incremental or full exploration for ``system``."""
+        start = perf_counter()
+        local_mask = self._inc_state.local_active_mask_for_exploration(
+            self.config, system
+        )
+        if local_mask is not None:
+            try:
+                expl_success, energy_real = self.explore(
+                    system, active_mask=local_mask
+                )
+            except TypeError:
+                expl_success, energy_real = self.explore(system)
+        else:
+            expl_success, energy_real = self.explore(system)
+        otfkmc_info.energy_real = energy_real
+        elapsed = perf_counter() - start
+        otfkmc_info.cost_exploration = elapsed
+        sys_log_key = fast_state_key(system)
+        if expl_success:
+            self._inc_state.has_completed_full_exploration = True
+            self.logger.info(
+                self._reformat_message(
+                    f"Exploration finished by {elapsed:.2f} s "
+                    f"for system={sys_log_key}"
+                )
+            )
+            self.logger.info(self._reformat_message("-" * self._log_length))
+        else:
+            self.logger.warning(
+                self._reformat_message(
+                    f"Exploration failed by {elapsed:.2f} s "
+                    f"for system={sys_log_key}"
+                )
+            )
+        return expl_success, energy_real
+
+    def _run_global_match_chunks(
+        self,
+        system: System,
+        specs_to_run: list[tuple[str, float]],
+        *,
+        is_serial: bool,
+        eff_workers: int,
+        min_chunk: int,
+    ) -> list[tuple[str, float, np.ndarray | None]]:
+        """Execute global pattern matching serially or across shared memory."""
+        if not specs_to_run:
+            return []
+        pattern_store = self._pattern_cache
+        if is_serial or eff_workers <= 1 or len(specs_to_run) <= min_chunk:
+            return compute_match_unique_chunk(
+                self.config, system, specs_to_run, pattern_store
+            )
+        from rxnetgen.parallel._shm import SharedSystemHandle
+
+        chunk_size = max(
+            1, int(getattr(self.config, "ray_match_chunk_size", 64))
+        )
+        eff_c = max(
+            min_chunk,
+            min(
+                chunk_size,
+                math.ceil(len(specs_to_run) / max(1, eff_workers * 2)),
+            ),
+        )
+        w_cfg = (
+            None
+            if getattr(self.executor, "has_worker_config", False)
+            else self.config
+        )
+        slices = [
+            specs_to_run[i : i + eff_c]
+            for i in range(0, len(specs_to_run), eff_c)
+        ]
+        max_inf = max(2, eff_workers * 2)
+        n_i = 0
+        futs: list[Any] = []
+        out_flat: list[tuple[str, float, np.ndarray | None]] = []
+        with SharedSystemHandle.for_executor(system, self.executor) as sys_arg:
+            while n_i < len(slices) or futs:
+                while n_i < len(slices) and len(futs) < max_inf:
+                    sub_sp = slices[n_i]
+                    n_i += 1
+                    sub_st = {pk: pattern_store[pk] for pk, _ in sub_sp}
+                    futs.append(
+                        self.executor.submit(
+                            compute_match_unique_chunk,
+                            w_cfg,
+                            sys_arg,
+                            sub_sp,
+                            sub_st,
+                        )
+                    )
+                if not futs:
+                    break
+                b_res, futs = self.executor.wait_batch(
+                    futs, max_returns=max(16, eff_workers // 2)
+                )
+                for c_res in b_res:
+                    out_flat.extend(c_res)
+        return out_flat
+
+    def _solve_step_matching(
+        self,
+        system: System,
+        otfkmc_info: OTFKMCInfo,
+    ) -> tuple[dict[tuple[str, bool], np.ndarray], str, bool, int]:
+        """Match cataloged patterns against ``system`` and filter clashes."""
+        from rxnetgen.runner.common._engine import (
+            filter_matching_steric_clashes,
+        )
+
+        start = perf_counter()
+        reuse_mode = str(
+            getattr(self.config.event, "reuse_mode", "subgraph")
+        ).lower()
+        sys_sig = system_match_signature(system)
+        use_tol = float(self.config.geometry.tolerance) > 0.0
+        pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = (
+            defaultdict(list)
+        )
+        pattern_store = self._pattern_cache
+        nsubmit = 0
+        for rxn_key in self.network.metadata.table.key_rxn:
+            info = self.network.read_event_info(rxn_key)
+            tol = (
+                float(
+                    _tolerance_for_cluster(
+                        self.config, self.network, info.for_cluster
+                    )
+                )
+                if use_tol
+                else 0.0
+            )
+            for is_forward, pat_key in (
+                (True, info.key_r),
+                (False, info.key_p),
+            ):
+                nsubmit += 1
+                if pat_key not in pattern_store:
+                    pattern_store[pat_key] = self.network.read_sysgraph(
+                        pat_key, "minima", True
+                    )
+                if pattern_can_match_system(
+                    sys_sig,
+                    pattern_store[pat_key],
+                    tolerance=tol,
+                    reuse_mode=reuse_mode,
+                ):
+                    pat_to_rxns[(pat_key, tol)].append((rxn_key, is_forward))
+
+        unique_specs = list(pat_to_rxns.keys())
+        is_serial = str(self.config.parallel).lower() == "serial"
+        eff_workers = (
+            self._window_size()
+            if hasattr(self, "_window_size")
+            else max(1, int(getattr(self.executor, "nworkers", 1)))
+        )
+        min_chunk = 2 if use_tol else 8
+        pat_matches = self._inc_state.solve_unique_patterns(
+            self.config,
+            system,
+            unique_specs,
+            pattern_store,
+            lambda sp: self._run_global_match_chunks(
+                system,
+                sp,
+                is_serial=is_serial,
+                eff_workers=eff_workers,
+                min_chunk=min_chunk,
+            ),
+        )
+        matching_dct: dict[tuple[str, bool], np.ndarray] = {}
+        for (pat_key, tol), single_match_res in pat_matches.items():
+            if single_match_res is None:
+                continue
+            if not isinstance(single_match_res, np.ndarray):
+                msg = (
+                    "Matching result is not a numpy array."
+                    f"Its type is {type(single_match_res)}."
+                )
+                self.logger.error(self._reformat_message(msg))
+                raise AssertionError(msg)
+            for rxn_key, rxn_is_forward in pat_to_rxns[(pat_key, tol)]:
+                matching_dct[(rxn_key, rxn_is_forward)] = single_match_res
+
+        matching_dct, n_dropped = filter_matching_steric_clashes(
+            self.config, system, matching_dct, self._get_apply_payload
+        )
+        if n_dropped > 0:
+            self.logger.info(
+                self._reformat_message(
+                    f"Steric clash filter dropped {n_dropped} "
+                    "colliding reaction channels."
+                )
+            )
+        otfkmc_info.cost_matching = perf_counter() - start
+        msg = (
+            f"Matching finished for {nsubmit} reactions "
+            f"({len(unique_specs)} unique patterns after pre-filter) "
+            f"by {otfkmc_info.cost_matching:.2f} seconds, "
+            f"got {len(matching_dct)} reactions can be applied."
+        )
+        self.logger.info(self._reformat_message(msg))
+        if len(matching_dct) == 0:
+            msg = "No reaction can be applied."
+            self.logger.error(self._reformat_message(msg))
+            raise AssertionError(msg)
+        self.logger.info(self._reformat_message("-" * self._log_length))
+        return matching_dct, reuse_mode, is_serial, eff_workers
+
+    def _select_and_apply_kmc_transition(
+        self,
+        system: System,
+        sys_key: str,
+        rec_cfg: RecyclingConfig,
+        sb_decision: SuperbasinDecision,
+        channels: list[ChannelRate],
+        matching_dct: dict[tuple[str, bool], np.ndarray],
+        nmatched_override: dict[tuple[str, bool], int] | None,
+    ) -> tuple[
+        pd.DataFrame | None,
+        str,
+        bool,
+        float,
+        float,
+        np.ndarray | None,
+        Any,
+        ApplyPayload,
+        Atoms,
+        float,
+        IncrementalTransition,
+        bool,
+        str,
+    ]:
+        """Select channel via MCAMC/BKL, apply it, and verify product graph."""
+        from rxnetgen.runner.common._engine import (
+            compute_product_must_intersect,
+        )
+
+        verify_prod = bool(getattr(rec_cfg, "verify_product_graph", False))
+        max_retries = (
+            max(0, int(getattr(rec_cfg, "max_apply_retries", 3)))
+            if verify_prod
+            else 0
+        )
+        blocked_channels: set[tuple[str, bool]] = set()
+        for attempt_idx in range(max_retries + 1):
+            if sb_decision.mcamc_jump is not None and attempt_idx == 0:
+                jump = sb_decision.mcamc_jump
+                selected_rxn_key = jump.rxn_key
+                rxn_is_forward = jump.is_forward
+                dt, rate_tot = jump.dt, jump.rate_tot
+                match_mode = jump.match_mode
+                apply_base: System | Atoms = (
+                    System.from_ase(
+                        atoms=jump.exit_atoms,
+                        parse_bonds=self.config.bonds,  # type: ignore[arg-type]
+                        parse_atoms_is_outer_or_not=True,
+                    )
+                    if match_mode is None
+                    else jump.exit_atoms
+                )
+                prev_state_for_sb = jump.exit_state_key
+                was_mcamc_jump = True
+                df: pd.DataFrame | None = None
+            else:
+                eff_overrides: dict[tuple[str, bool], float] | None = None
+                if sb_decision.rate_overrides is not None or blocked_channels:
+                    eff_overrides = dict(sb_decision.rate_overrides or {})
+                    for bk in blocked_channels:
+                        eff_overrides[bk] = 0.0
+                df, selected_rxn_key, rxn_is_forward, dt, rate_tot = (
+                    self.network.metadata.bkl_solver(
+                        matching_dct=matching_dct,
+                        env_pressure=self.gas_pressure_dct,
+                        nmatched_override=nmatched_override,
+                        rate_overrides=eff_overrides,
+                    )
+                )
+                match_mode = matching_dct[(selected_rxn_key, rxn_is_forward)]
+                apply_base = system
+                prev_state_for_sb = sys_key
+                was_mcamc_jump = False
+
+            selected_info, sel_payload = self.network.read_event_for_apply(
+                selected_rxn_key
+            )
+            eff_payload = (
+                sel_payload if rxn_is_forward else sel_payload.reversed
+            )
+            if not rxn_is_forward:
+                selected_info = selected_info.reversed
+            if match_mode is not None and not isinstance(
+                match_mode, np.ndarray
+            ):
+                msg = "The match_mode is not a numpy array."
+                self.logger.error(self._reformat_message(msg))
+                raise AssertionError(msg)
+
+            sel_tol = _tolerance_for_cluster(
+                self.config, self.network, selected_info.for_cluster
+            )
+            chosen_row = (
+                select_match_row_for_apply(
+                    eff_payload.R,
+                    apply_base,
+                    match_mode,
+                    select_mode="random",
+                )
+                if match_mode is not None
+                else None
+            )
+            _, _, apply_result, rmsd = compute_apply(
+                config=self.config,
+                system=apply_base,
+                rxn_key=selected_rxn_key,
+                forward=rxn_is_forward,
+                match_mode=(
+                    chosen_row if chosen_row is not None else match_mode
+                ),
+                rxn=sel_payload,
+                raise_when_fail=True,
+                tolerance=sel_tol,
+                select_mode="random",
+            )
+            if not isinstance(apply_result, Atoms):
+                msg = (
+                    "Apply result is not a ase.Atoms object."
+                    f"Its type is {type(apply_result)}."
+                )
+                self.logger.error(self._reformat_message(msg))
+                raise AssertionError(msg)
+            cand_transition = advance_system_incrementally(
+                self.config,
+                system,
+                apply_result,
+                payload=eff_payload,
+                selected_row=chosen_row,
+                was_mcamc_jump=was_mcamc_jump,
+            )
+            if verify_prod and not was_mcamc_jump:
+                prod_must = compute_product_must_intersect(
+                    system, cand_transition, eff_payload, chosen_row
+                )
+                if not verify_applied_product(
+                    self.config,
+                    cand_transition.next_system,
+                    eff_payload.P,
+                    tolerance=sel_tol,
+                    must_intersect=prod_must,
+                ):
+                    self.logger.warning(
+                        self._reformat_message(
+                            "Product-graph verification failed for "
+                            f"rxn={selected_rxn_key} (fwd={rxn_is_forward}, "
+                            f"attempt={attempt_idx + 1}/{max_retries + 1})."
+                        )
+                    )
+                    record_reconstruction(
+                        config=self.config,
+                        network=self.network,
+                        for_cluster=selected_info.for_cluster,
+                        rmsd=float("inf"),
+                        n_atoms=min(len(eff_payload.R), len(eff_payload.P)),
+                    )
+                    blocked_channels.add((selected_rxn_key, rxn_is_forward))
+                    rem_ov = dict(sb_decision.rate_overrides or {})
+                    for bk in blocked_channels:
+                        rem_ov[bk] = 0.0
+                    rem_rate = sum(
+                        ch.total_rate(self.gas_pressure_dct, rem_ov)
+                        for ch in channels
+                    )
+                    if attempt_idx < max_retries and rem_rate > 0.0:
+                        continue
+                    msg = (
+                        "All candidate channels failed product-graph "
+                        f"verification at step {self.istep}."
+                    )
+                    self.logger.error(self._reformat_message(msg))
+                    raise RuntimeError(msg)
+
+            return (
+                df,
+                selected_rxn_key,
+                rxn_is_forward,
+                dt,
+                rate_tot,
+                match_mode,
+                selected_info,
+                eff_payload,
+                apply_result,
+                rmsd,
+                cand_transition,
+                was_mcamc_jump,
+                prev_state_for_sb,
+            )
+
+        msg = (
+            "All candidate channels failed product-graph "
+            f"verification at step {self.istep}."
+        )
+        self.logger.error(self._reformat_message(msg))
+        raise RuntimeError(msg)
+
+    def _finalize_kmc_step(
+        self,
+        *,
+        otfkmc_info: OTFKMCInfo,
+        step_start: float,
+        df: pd.DataFrame | None,
+        sb_decision: SuperbasinDecision,
+        recycled_keys: set[tuple[str, bool]],
+        channels: list[ChannelRate],
+        selected_rxn_key: str,
+        rxn_is_forward: bool,
+        dt: float,
+        rate_tot: float,
+        match_mode: np.ndarray | None,
+        selected_info: Any,
+        eff_payload: ApplyPayload,
+        rmsd: float,
+        cand_transition: IncrementalTransition,
+        was_mcamc_jump: bool,
+        prev_state_for_sb: str,
+    ) -> None:
+        """Log, update gas/reconstruction/superbasin state, and record step."""
+        df_data = self.__df_data
+        otfkmc_info.select_rxn_key = selected_rxn_key
+        otfkmc_info.select_rxn_forward = rxn_is_forward
+        otfkmc_info.time = df_data[-1].time + dt
+        otfkmc_info.kmc_mode = (
+            "mcamc" if was_mcamc_jump else sb_decision.kmc_mode
+        )
+        otfkmc_info.rate_scale = float(sb_decision.rate_scale)
+        otfkmc_info.superbasin_size = int(sb_decision.superbasin_size)
+        otfkmc_info.recycled = (
+            selected_rxn_key,
+            rxn_is_forward,
+        ) in recycled_keys
+        if df is not None:
+            self.logger.info(f"Matched dataframe: \n{df}")
+        elif sb_decision.mcamc_jump is not None:
+            j = sb_decision.mcamc_jump
+            self.logger.info(
+                f"MCAMC superbasin escape (size={j.superbasin_size}, "
+                f"exit_state={j.exit_state_key}, "
+                f"mean_tau={j.mean_escape_time:.4e} s, "
+                f"p_exit={j.exit_probability:.4f})"
+            )
+        self.logger.info(f"KMC delta time: {dt} second")
+        self.logger.info(f"KMC total rate: {rate_tot} /s")
+        self.logger.info(f"Selected reaction is forward: {rxn_is_forward}")
+        self.logger.info(f"Selected reaction: {selected_rxn_key}")
+        self.logger.info(f"Selected reaction info: {selected_info}")
+        self.logger.info(f"Reaction match indexes: {match_mode}")
+
+        if eff_payload.G is not None:
+            update_gas_number(eff_payload, self.gas_number_dct, self.logger)
+            self.persist_gas_number_dct()
+        recon_ok, recon_delta, recon_limit = record_reconstruction(
+            config=self.config,
+            network=self.network,
+            for_cluster=selected_info.for_cluster,
+            rmsd=rmsd,
+            n_atoms=min(len(eff_payload.R), len(eff_payload.P)),
+        )
+        if not recon_ok:
+            self.logger.warning(
+                self._reformat_message(
+                    "reconstruction_failure "
+                    f"rmsd={rmsd:.4f} limit={recon_limit:.4f} "
+                    f"delta={recon_delta:.4f}"
+                )
+            )
+        next_sys = self._inc_state.record_step_transition(cand_transition)
+        if self._superbasin.enabled:
+            self._superbasin.record_transition(
+                prev_state=prev_state_for_sb,
+                next_state=fast_state_key(next_sys),
+                rxn_key=selected_rxn_key,
+                is_forward=rxn_is_forward,
+                has_gas=eff_payload.G is not None,
+                prev_channels=channels,
+                env_pressure=self.gas_pressure_dct,
+                was_mcamc_jump=was_mcamc_jump,
+            )
+            sb_every = max(
+                1,
+                int(getattr(self.config.superbasin, "persist_every_steps", 20)),
+            )
+            if (self.istep + 1) % sb_every == 0:
+                self._superbasin.save(self._superbasin_path)
+        self.logger.info(
+            f"Apply Rxn {selected_rxn_key} "
+            f"Successfully, RMSD: {rmsd:.4f}.\n {selected_info}"
+        )
+        otfkmc_info.cost_other = perf_counter() - step_start
+        otfkmc_info.energy = df_data[-1].energy + selected_info.dE
+        otfkmc_info.env_pressure_dct = json.dumps(self.gas_pressure_dct)
+        df_data.append(otfkmc_info)
+        self.logger.info(f"Step {self.istep} End")
+        self.logger.info("=" * 50)
 
     @override
     def run(self) -> None:
         """Run the simulation for the given number of steps."""
+        from rxnetgen.runner.common._engine import prepare_superbasin_decision
 
         atoms: Atoms | None = self.__atoms
-        df_data: list[OTFKMCInfo] = self.__df_data
-
-        if self.istep == 0:
-            system = self.get_system_for(None)
-            self.__traj.write(
-                Atoms(
-                    numbers=system.numbers,
-                    positions=system.positions,
-                    pbc=system.is_periodic,
-                    cell=system.ase_cell,
-                )
-            )
-
         n_expl_fail = 0
         try:
             while True:
@@ -270,54 +857,14 @@ class OTFKMC(ExplorationBase):
                 self.logger.info(f"Step {self.istep} Start")
                 self.logger.info("-" * self._log_length)
 
-                # -------------------------------------------
-                # prepare: System, Persistence, Criteria
-                # -------------------------------------------
-                system = self.get_system_for(atoms)
-                data = [i.model_dump() for i in df_data]
-                atomic_write(
-                    self.__info_path,
-                    writer=lambda p: pd.DataFrame(data).to_csv(p),
-                )
-                self.__traj.write(system.to_ase())
-                if df_data[-1].time > float(self.config.max_times):
-                    self.logger.info(
-                        self._reformat_message(
-                            f"Max time {self.config.max_times:.2f}"
-                            + f"(now={df_data[-1].time:.2f}) is "
-                            + "reached, stop the KMC simulation."
-                        )
-                    )
-                    break
-                elif self.istep >= int(self.config.max_steps):
-                    self.logger.info(
-                        self._reformat_message(
-                            f"Max steps {self.config.max_steps} is "
-                            + "reached, stop the KMC simulation."
-                        )
-                    )
+                system = self._prepare_step_and_check_stop(atoms)
+                if system is None:
                     break
 
-                # -------------------------------------------
-                # 1-2 step: analyze the system & exploration
-                # -------------------------------------------
-                start = perf_counter()
-                expl_success, energy_real = self.explore(system)
-                otfkmc_info.energy_real = energy_real
-                end = perf_counter()
-                otfkmc_info.cost_exploration = end - start
-                if expl_success:
-                    msg = f"Exploration finished by {end - start:.2f} s "
-                    msg += f"for system={system.get_key_for_metadata()}"
-                    self.logger.info(self._reformat_message(msg))
-                    msg = "-" * self._log_length
-                    self.logger.info(self._reformat_message(msg))
-                else:
-                    msg = f"Exploration failed by {end - start:.2f} s "
-                    msg += f"for system={system.get_key_for_metadata()}"
-                    self.logger.warning(self._reformat_message(msg))
-                    # The system is unchanged, so an unbounded retry loops
-                    # forever; allow a few retries for transient failures.
+                expl_success, energy_real = self._run_step_exploration(
+                    system, otfkmc_info
+                )
+                if not expl_success:
                     n_expl_fail += 1
                     if n_expl_fail >= _MAX_EXPLORATION_RETRIES:
                         self.logger.error(
@@ -331,172 +878,18 @@ class OTFKMC(ExplorationBase):
                     continue
                 n_expl_fail = 0
 
-                # -------------------------------------------
-                # 3 step: graph matching (deduplicated & pre-filtered)
-                # -------------------------------------------
-                start = perf_counter()
-                reuse_mode = str(
-                    getattr(self.config.event, "reuse_mode", "subgraph")
-                ).lower()
-                sys_sig = system_match_signature(system)
-                use_tol = float(self.config.geometry.tolerance) > 0.0
-                pat_to_rxns: dict[tuple[str, float], list[tuple[str, bool]]] = (
-                    defaultdict(list)
+                matching_dct, reuse_mode, is_serial, eff_workers = (
+                    self._solve_step_matching(system, otfkmc_info)
                 )
-                pattern_store = self._pattern_cache
-                nsubmit = 0
-                for rxn_key in self.network.metadata.table.key_rxn:
-                    info = self.network.read_event_info(rxn_key)
-                    tol = (
-                        float(
-                            _tolerance_for_cluster(
-                                self.config, self.network, info.for_cluster
-                            )
-                        )
-                        if use_tol
-                        else 0.0
-                    )
-                    for is_forward, pat_key in (
-                        (True, info.key_r),
-                        (False, info.key_p),
-                    ):
-                        nsubmit += 1
-                        if pat_key not in pattern_store:
-                            pattern_store[pat_key] = self.network.read_sysgraph(
-                                pat_key, "minima", True
-                            )
-                        if pattern_can_match_system(
-                            sys_sig,
-                            pattern_store[pat_key],
-                            tolerance=tol,
-                            reuse_mode=reuse_mode,
-                        ):
-                            pat_to_rxns[(pat_key, tol)].append(
-                                (rxn_key, is_forward)
-                            )
 
-                unique_specs = list(pat_to_rxns.keys())
-                chunk_size = max(
-                    1, int(getattr(self.config, "ray_match_chunk_size", 64))
-                )
-                matching_dct: dict[tuple[str, bool], np.ndarray] = {}
-                is_serial = str(self.config.parallel).lower() == "serial"
-                eff_workers = (
-                    self._window_size()
-                    if hasattr(self, "_window_size")
-                    else max(1, int(getattr(self.executor, "nworkers", 1)))
-                )
-                min_chunk = 2 if use_tol else 8
-                if (
-                    is_serial
-                    or eff_workers <= 1
-                    or len(unique_specs) <= min_chunk
-                ):
-                    chunk_results = [
-                        compute_match_unique_chunk(
-                            self.config, system, unique_specs, pattern_store
-                        )
-                    ]
-                else:
-                    eff_chunk = max(
-                        min_chunk,
-                        min(
-                            chunk_size,
-                            math.ceil(
-                                len(unique_specs) / max(1, eff_workers * 2)
-                            ),
-                        ),
-                    )
-                    worker_cfg = (
-                        None
-                        if getattr(self.executor, "has_worker_config", False)
-                        else self.config
-                    )
-                    futures: list = []
-                    for i in range(0, len(unique_specs), eff_chunk):
-                        sub_specs = unique_specs[i : i + eff_chunk]
-                        sub_store = {
-                            pk: pattern_store[pk] for pk, _ in sub_specs
-                        }
-                        futures.append(
-                            self.executor.submit(
-                                compute_match_unique_chunk,
-                                worker_cfg,
-                                system,
-                                sub_specs,
-                                sub_store,
-                            )
-                        )
-                    chunk_results = []
-                    while futures:
-                        batch_res, futures = self.executor.wait_batch(futures)
-                        chunk_results.extend(batch_res)
-                for chunk_res in chunk_results:
-                    for pat_key, tol, single_match_res in chunk_res:
-                        if single_match_res is not None:
-                            if not isinstance(single_match_res, np.ndarray):
-                                msg = "Matching result is not a numpy array."
-                                msg += f"Its type is {type(single_match_res)}."
-                                self.logger.error(self._reformat_message(msg))
-                                raise AssertionError(msg)
-                            for rxn_key, rxn_is_forward in pat_to_rxns[
-                                (pat_key, tol)
-                            ]:
-                                matching_dct[(rxn_key, rxn_is_forward)] = (
-                                    single_match_res
-                                )
-                if bool(
-                    getattr(self.config.geometry, "steric_clash_check", False)
-                ):
-                    clash_scale = float(
-                        getattr(self.config.geometry, "steric_clash_scale", 0.6)
-                    )
-                    filtered_dct: dict[tuple[str, bool], np.ndarray] = {}
-                    n_dropped = 0
-                    for (rxn_key, is_forward), mm in matching_dct.items():
-                        payload = self._get_apply_payload(rxn_key)
-                        eff_p = payload if is_forward else payload.reversed
-                        kept = filter_steric_clashes(
-                            system, eff_p, mm, scale=clash_scale
-                        )
-                        if kept is not None:
-                            filtered_dct[(rxn_key, is_forward)] = kept
-                        else:
-                            n_dropped += 1
-                    if n_dropped > 0:
-                        self.logger.info(
-                            self._reformat_message(
-                                f"Steric clash filter dropped {n_dropped} "
-                                "colliding reaction channels."
-                            )
-                        )
-                    matching_dct = filtered_dct
-
-                otfkmc_info.cost_matching = perf_counter() - start
-                msg = (
-                    f"Matching finished for {nsubmit} reactions "
-                    f"({len(unique_specs)} unique patterns after pre-filter) "
-                    f"by {otfkmc_info.cost_matching:.2f} seconds, "
-                    f"got {len(matching_dct)} reactions can be applied."
-                )
-                self.logger.info(self._reformat_message(msg))
-                if len(matching_dct) == 0:
-                    msg = "No reaction can be applied."
-                    self.logger.error(self._reformat_message(msg))
-                    raise AssertionError(msg)
-                self.logger.info(self._reformat_message("-" * self._log_length))
-
-                # -------------------------------------------
-                # 4-5 step: recycling, superbasin / BKL, apply & verify
-                # -------------------------------------------
-                start = perf_counter()
+                step_start = perf_counter()
                 nmatched_override = compute_bkl_nmatched_override(
                     self.network, matching_dct, reuse_mode=reuse_mode
                 )
                 rec_cfg = (
                     getattr(self.config, "recycling", None) or RecyclingConfig()
                 )
-                sys_key = system.get_key_for_metadata(False)
+                sys_key = fast_state_key(system)
                 need_channels = (
                     self._superbasin.enabled
                     or str(getattr(rec_cfg, "mode", "off")).lower() != "off"
@@ -517,260 +910,64 @@ class OTFKMC(ExplorationBase):
                     eff_workers=eff_workers,
                     is_serial=is_serial,
                 )
-
-                if self._superbasin.enabled:
-                    self._superbasin.register_state(
-                        sys_key,
-                        energy=energy_real,
-                        atoms=system.to_ase(
-                            exclude_energetics=True,
-                            exclude_bond_attibutes=True,
-                        ),
-                        channels=channels,
-                        match_modes=matching_dct,
-                    )
-                    sb_decision = self._superbasin.prepare_step(
-                        sys_key,
-                        channels,
-                        self.gas_pressure_dct,
-                        base_rate_overrides=recycle_overrides,
-                    )
-                else:
-                    sb_decision = SuperbasinDecision(
-                        kmc_mode="bkl",
-                        rate_overrides=recycle_overrides,
-                    )
-
-                verify_prod = bool(
-                    getattr(rec_cfg, "verify_product_graph", False)
+                sb_decision = prepare_superbasin_decision(
+                    self._superbasin,
+                    rec_cfg,
+                    system,
+                    sys_key,
+                    energy_real,
+                    channels,
+                    matching_dct,
+                    self.gas_pressure_dct,
+                    recycle_overrides,
                 )
-                max_retries = (
-                    max(0, int(getattr(rec_cfg, "max_apply_retries", 3)))
-                    if verify_prod
-                    else 0
-                )
-                blocked_channels: set[tuple[str, bool]] = set()
-                df: pd.DataFrame | None = None
-                was_mcamc_jump = False
-                prev_state_for_sb = sys_key
-                selected_rxn_key = ""
-                rxn_is_forward = True
-                dt = 0.0
-                rate_tot = 0.0
-                match_mode: np.ndarray | None = None
-                selected_info: Any = None
-                sel_payload: ApplyPayload | None = None
-                eff_payload: ApplyPayload | None = None
-                apply_result: Atoms | str = ""
-                rmsd = 0.0
-
-                for attempt_idx in range(max_retries + 1):
-                    if sb_decision.mcamc_jump is not None and attempt_idx == 0:
-                        jump = sb_decision.mcamc_jump
-                        selected_rxn_key = jump.rxn_key
-                        rxn_is_forward = jump.is_forward
-                        dt = jump.dt
-                        rate_tot = jump.rate_tot
-                        match_mode = jump.match_mode
-                        apply_base: System | Atoms = jump.exit_atoms
-                        prev_state_for_sb = jump.exit_state_key
-                        was_mcamc_jump = True
-                        df = None
-                    else:
-                        eff_overrides: dict[tuple[str, bool], float] | None = (
-                            None
-                        )
-                        if (
-                            sb_decision.rate_overrides is not None
-                            or blocked_channels
-                        ):
-                            eff_overrides = dict(
-                                sb_decision.rate_overrides or {}
-                            )
-                            for bk in blocked_channels:
-                                eff_overrides[bk] = 0.0
-                        bkl_result = self.network.metadata.bkl_solver(
-                            matching_dct=matching_dct,
-                            env_pressure=self.gas_pressure_dct,
-                            nmatched_override=nmatched_override,
-                            rate_overrides=eff_overrides,
-                        )
-                        (
-                            df,
-                            selected_rxn_key,
-                            rxn_is_forward,
-                            dt,
-                            rate_tot,
-                        ) = bkl_result
-                        match_mode = matching_dct[
-                            (selected_rxn_key, rxn_is_forward)
-                        ]
-                        apply_base = system
-                        prev_state_for_sb = sys_key
-                        was_mcamc_jump = False
-
-                    selected_info, sel_payload = (
-                        self.network.read_event_for_apply(selected_rxn_key)
-                    )
-                    eff_payload = (
-                        sel_payload if rxn_is_forward else sel_payload.reversed
-                    )
-                    if not rxn_is_forward:
-                        selected_info = selected_info.reversed
-                    if not isinstance(match_mode, np.ndarray):
-                        msg = "The match_mode is not a numpy array."
-                        self.logger.error(self._reformat_message(msg))
-                        raise AssertionError(msg)
-
-                    sel_tol = _tolerance_for_cluster(
-                        self.config, self.network, selected_info.for_cluster
-                    )
-                    _, _, apply_result, rmsd = compute_apply(
-                        config=self.config,
-                        system=apply_base,
-                        rxn_key=selected_rxn_key,
-                        forward=rxn_is_forward,
-                        match_mode=match_mode,
-                        rxn=sel_payload,
-                        raise_when_fail=True,
-                        tolerance=sel_tol,
-                    )
-                    if (
-                        verify_prod
-                        and not was_mcamc_jump
-                        and isinstance(apply_result, Atoms)
-                    ):
-                        if not verify_applied_product(
-                            self.config,
-                            apply_result,
-                            eff_payload.P,
-                            tolerance=sel_tol,
-                        ):
-                            self.logger.warning(
-                                self._reformat_message(
-                                    "Product-graph verification failed for "
-                                    f"rxn={selected_rxn_key} "
-                                    f"(fwd={rxn_is_forward}, "
-                                    f"attempt={attempt_idx + 1}/"
-                                    f"{max_retries + 1})."
-                                )
-                            )
-                            record_reconstruction(
-                                config=self.config,
-                                network=self.network,
-                                for_cluster=selected_info.for_cluster,
-                                rmsd=float("inf"),
-                                n_atoms=min(
-                                    len(eff_payload.R), len(eff_payload.P)
-                                ),
-                            )
-                            blocked_channels.add(
-                                (selected_rxn_key, rxn_is_forward)
-                            )
-                            rem_overrides = dict(
-                                sb_decision.rate_overrides or {}
-                            )
-                            for bk in blocked_channels:
-                                rem_overrides[bk] = 0.0
-                            rem_rate = sum(
-                                ch.total_rate(
-                                    self.gas_pressure_dct, rem_overrides
-                                )
-                                for ch in channels
-                            )
-                            if attempt_idx < max_retries and rem_rate > 0.0:
-                                continue
-                    break
-
-                assert eff_payload is not None and selected_info is not None
-                otfkmc_info.select_rxn_key = selected_rxn_key
-                otfkmc_info.select_rxn_forward = rxn_is_forward
-                otfkmc_info.time = df_data[-1].time + dt
-                otfkmc_info.kmc_mode = (
-                    "mcamc" if was_mcamc_jump else sb_decision.kmc_mode
-                )
-                otfkmc_info.rate_scale = float(sb_decision.rate_scale)
-                otfkmc_info.superbasin_size = int(sb_decision.superbasin_size)
-                otfkmc_info.recycled = (
+                (
+                    df,
                     selected_rxn_key,
                     rxn_is_forward,
-                ) in recycled_keys
-                if df is not None:
-                    self.logger.info(f"Matched dataframe: \n{df}")
-                elif sb_decision.mcamc_jump is not None:
-                    j = sb_decision.mcamc_jump
-                    self.logger.info(
-                        f"MCAMC superbasin escape (size={j.superbasin_size}, "
-                        f"exit_state={j.exit_state_key}, "
-                        f"mean_tau={j.mean_escape_time:.4e} s, "
-                        f"p_exit={j.exit_probability:.4f})"
-                    )
-                self.logger.info(f"KMC delta time: {dt} second")
-                self.logger.info(f"KMC total rate: {rate_tot} /s")
-                self.logger.info(
-                    f"Selected reaction is forward: {rxn_is_forward}"
+                    dt,
+                    rate_tot,
+                    match_mode,
+                    selected_info,
+                    eff_payload,
+                    atoms,
+                    rmsd,
+                    cand_transition,
+                    was_mcamc_jump,
+                    prev_state_for_sb,
+                ) = self._select_and_apply_kmc_transition(
+                    system,
+                    sys_key,
+                    rec_cfg,
+                    sb_decision,
+                    channels,
+                    matching_dct,
+                    nmatched_override,
                 )
-                self.logger.info(f"Selected reaction: {selected_rxn_key}")
-                self.logger.info(f"Selected reaction info: {selected_info}")
-                self.logger.info(f"Reaction match indexes: {match_mode}")
-
-                if isinstance(apply_result, Atoms):
-                    atoms = apply_result
-                else:
-                    msg = "Apply result is not a ase.Atoms object."
-                    msg += f"Its type is {type(apply_result)}."
-                    self.logger.error(self._reformat_message(msg))
-                    raise AssertionError(msg)
-                if eff_payload.G is not None:
-                    update_gas_number(
-                        eff_payload,
-                        self.gas_number_dct,
-                        self.logger,
-                    )
-                    # Persist now so a restart does not reuse stale gas counts.
-                    self.persist_gas_number_dct()
-                n_recon = min(len(eff_payload.R), len(eff_payload.P))
-                recon_ok, recon_delta, recon_limit = record_reconstruction(
-                    config=self.config,
-                    network=self.network,
-                    for_cluster=selected_info.for_cluster,
+                self._finalize_kmc_step(
+                    otfkmc_info=otfkmc_info,
+                    step_start=step_start,
+                    df=df,
+                    sb_decision=sb_decision,
+                    recycled_keys=recycled_keys,
+                    channels=channels,
+                    selected_rxn_key=selected_rxn_key,
+                    rxn_is_forward=rxn_is_forward,
+                    dt=dt,
+                    rate_tot=rate_tot,
+                    match_mode=match_mode,
+                    selected_info=selected_info,
+                    eff_payload=eff_payload,
                     rmsd=rmsd,
-                    n_atoms=n_recon,
+                    cand_transition=cand_transition,
+                    was_mcamc_jump=was_mcamc_jump,
+                    prev_state_for_sb=prev_state_for_sb,
                 )
-                if not recon_ok:
-                    self.logger.warning(
-                        self._reformat_message(
-                            "reconstruction_failure "
-                            f"rmsd={rmsd:.4f} limit={recon_limit:.4f} "
-                            f"delta={recon_delta:.4f}"
-                        )
-                    )
-                if self._superbasin.enabled:
-                    next_sys = System.from_ase(
-                        atoms=atoms,
-                        parse_bonds=self.config.bonds,  # type: ignore
-                        parse_atoms_is_outer_or_not=True,
-                    )
-                    self._superbasin.record_transition(
-                        prev_state=prev_state_for_sb,
-                        next_state=next_sys.get_key_for_metadata(False),
-                        rxn_key=selected_rxn_key,
-                        is_forward=rxn_is_forward,
-                        has_gas=eff_payload.G is not None,
-                        prev_channels=channels,
-                        env_pressure=self.gas_pressure_dct,
-                        was_mcamc_jump=was_mcamc_jump,
-                    )
-                    self._superbasin.save(self._superbasin_path)
-                self.logger.info(
-                    f"Apply Rxn {selected_rxn_key} "
-                    + f"Successfully, RMSD: {rmsd:.4f}.\n {selected_info}"
-                )
-                otfkmc_info.cost_other = perf_counter() - start
-                otfkmc_info.energy = df_data[-1].energy + selected_info.dE
-                otfkmc_info.env_pressure_dct = json.dumps(self.gas_pressure_dct)
-                df_data.append(otfkmc_info)  # `istep += 1`
-                self.logger.info(f"Step {self.istep} End")
-                self.logger.info("=" * 50)
         finally:
-            self.__traj.close()
+            if self._superbasin.enabled:
+                with contextlib.suppress(Exception):
+                    self._superbasin.save(self._superbasin_path)
+            with contextlib.suppress(Exception):
+                self.__traj.close()
+            with contextlib.suppress(Exception):
+                self.logger.remove()

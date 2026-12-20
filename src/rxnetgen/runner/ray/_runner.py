@@ -30,13 +30,15 @@ from rxnetgen.runner.common._base import (
     create_logger,
     find_clusters,
     parse_system,
+    read_configured_batch_atoms,
 )
 from graphatoms.system import Cluster, Gas, System
 from graphatoms.utils.bytestool import atomic_write_text
 
 from ._actor import RayNetworkActorHandle, create_network_actor
-from ._tasks import actor_call, submit_task, task_optimization
+from ._tasks import actor_call, pure_task_optimization, submit_task
 from ._worker_pool import ComputePoolProtocol, create_compute_pool
+import contextlib
 
 __all__ = ["RayRunnerBase"]
 
@@ -54,10 +56,11 @@ class RayRunnerBase:
         self._log_length = 80
         self.logger = create_logger(config, self.path)
 
-        self._init_ray()
-        self._config_ref = ray.put(config)
-        self._actor: RayNetworkActorHandle = create_network_actor(config)
+        self._started_ray = False
+        self._closed = False
+        self._actor: RayNetworkActorHandle | None = None  # type: ignore[assignment]
         self._worker_pool: ComputePoolProtocol | None = None
+        self._config_ref: Any | None = None
         # Cross-step incremental caches shared by RayExplorationMixin
         self._known_events_cache: dict[str, Any] = {}
         self._known_events_ref: Any | None = None
@@ -65,21 +68,37 @@ class RayRunnerBase:
         self._gas_cache_ref: Any | None = None
         self._gas_refs: dict[str, Any] = {}
         self._cluster_refs: dict[str, Any] = {}
-        self._init_gases()
-        self._init_gas_numbers()
-        self._init_run_state()
-        # Spawn compute workers asynchronously after the network actor is ready
-        # so worker Python imports overlap with initial system parsing without
-        # contending with _RayNetworkActor.__init__.
-        if self._worker_pool is None:
-            self._worker_pool = create_compute_pool(
-                self.config, config_ref=self._config_ref
-            )
+        try:
+            self._init_ray()
+            self._actor = create_network_actor(config)
+            self._init_gases()
+            if self._config_ref is None:
+                self._config_ref = ray.put(self.config)
+            self._init_gas_numbers()
+            self._init_run_state()
+            # Spawn compute workers asynchronously after gas_sticking is
+            # normalized and the network actor is ready.
+            if self._worker_pool is None:
+                self._worker_pool = create_compute_pool(
+                    self.config, config_ref=self._config_ref
+                )
+        except Exception:
+            self.close()
+            if self._started_ray and ray.is_initialized():
+                with contextlib.suppress(Exception):
+                    ray.shutdown()
+            raise
 
         self.logger.info("=" * self._log_length)
         self.logger.info("The Configuration:\n" + OmegaConf.to_yaml(config))
         self.logger.info(f"self.path floder : {self.path}")
         self.logger.info("=" * self._log_length)
+
+    def __del__(self) -> None:
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            with contextlib.suppress(Exception):
+                logger.remove()
 
     # ------------------------------------------------------------------
     #                        initialization
@@ -90,17 +109,13 @@ class RayRunnerBase:
         pworkers = int(self.config.parallel_workers)
         init_kwargs: dict[str, Any] = {
             "ignore_reinit_error": True,
-            "num_cpus": None if pworkers <= 0 else pworkers,
         }
-        # Disable the local Ray dashboard by default to cut ~1.5-2s startup
-        # latency and avoid background dashboard-agent CPU usage. Never pass
-        # include_dashboard when connecting to an existing cluster.
-        if (
-            "RAY_ADDRESS" not in os.environ
-            and "RXNETGEN_RAY_DASHBOARD" not in os.environ
-        ):
-            init_kwargs["include_dashboard"] = False
+        if "RAY_ADDRESS" not in os.environ:
+            init_kwargs["num_cpus"] = None if pworkers <= 0 else pworkers
+            if "RXNETGEN_RAY_DASHBOARD" not in os.environ:
+                init_kwargs["include_dashboard"] = False
         ray.init(**init_kwargs)
+        self._started_ray = True
 
     @property
     def actor(self) -> RayNetworkActorHandle:
@@ -112,6 +127,9 @@ class RayRunnerBase:
         pool = getattr(self, "_worker_pool", None)
         if pool is None:
             cfg_ref = getattr(self, "_config_ref", None)
+            if cfg_ref is None and ray.is_initialized():
+                cfg_ref = ray.put(self.config)
+                self._config_ref = cfg_ref
             pool = create_compute_pool(self.config, config_ref=cfg_ref)
             self._worker_pool = pool
         return pool
@@ -143,8 +161,7 @@ class RayRunnerBase:
             )
         return ray.get(
             submit_task(
-                task_optimization,
-                actor=self._actor,
+                pure_task_optimization,
                 config=self.config,
                 graph=graph,
                 graph_label=graph_label,
@@ -184,13 +201,19 @@ class RayRunnerBase:
                 )
                 gas_k = gas.get_key_for_metadata()
                 raw_entries.append((gas_name, sticking, gas, gas_k))
+                new_gas_sticking_dct[gas.smiles] = sticking
+
+            # Normalize gas_sticking on config before putting _config_ref or
+            # spawning worker actors so workers see normalized SMILES keys.
+            self.config.event.gas_sticking = dict(new_gas_sticking_dct)
+            self._config_ref = ray.put(self.config)
 
             unique_keys = list(dict.fromkeys(k for _, _, _, k in raw_entries))
-            cached_atoms: dict[str, Atoms] = actor_call(
-                self._actor, "batch_read_atoms", unique_keys, "gas"
+            cached_graphs: dict[str, Gas] = actor_call(
+                self._actor, "batch_read_sysgraphs", unique_keys, "gas", False
             )
             resolved_gas: dict[str, Gas] = {
-                gk: Gas.from_ase(at) for gk, at in cached_atoms.items()
+                gk: g for gk, g in cached_graphs.items() if isinstance(g, Gas)
             }
 
             to_opt: list[tuple[str, Gas, str]] = []
@@ -258,6 +281,8 @@ class RayRunnerBase:
         actor_call(self._actor, "set_gas_sticking", new_gas_sticking_dct)
         self.config.event.gas_sticking = new_gas_sticking_dct
         self._gas_sticking = dict(new_gas_sticking_dct)
+        if self._config_ref is None:
+            self._config_ref = ray.put(self.config)
         actor_call(self._actor, "persistence")
         self.logger.info(f"New gas sticking dict: {new_gas_sticking_dct}")
 
@@ -306,28 +331,42 @@ class RayRunnerBase:
         return parse_system(self.config, inp, self.logger)
 
     def get_batch_system_for(self) -> list[System]:
-        from ase.io import iread
-
-        from rxnetgen.config.atoms import AseReadAtomsConfig
-
         if self.config.run_type == "rxngen":
-            if isinstance(self.config.atoms, AseReadAtomsConfig):
-                return [
-                    self.get_system_for(atoms)
-                    for atoms in iread(self.config.atoms.filename)
-                ]
+            batch = read_configured_batch_atoms(self.config)
+            if batch is not None:
+                filename, frames = batch
+                self.logger.info(f"Read the system list from {filename}")
+                return [self.get_system_for(atoms) for atoms in frames]
         return [self.get_system_for(None)]
 
     def analysis(
         self,
         system: System | Atoms | None,
+        *,
+        active_mask: np.ndarray | None = None,
     ) -> tuple[dict[tuple[bool, int, str], Cluster], str, float]:
+        from rxnetgen.runner.common._incremental import fast_state_key
+
         if not isinstance(system, System):
             system = self.get_system_for(system)
-        sys_k = system.get_key_for_metadata(False)
-        if actor_call(self._actor, "contain_sysgraph", sys_k, "system"):
-            atoms = actor_call(self._actor, "read_atoms", sys_k, "system")
-            system = System.from_ase(atoms)
+        opt_sys_enabled = bool(self.config.exploration.optimization_for_system)
+        try:
+            is_small_sys = len(system) <= 2000
+        except TypeError:
+            is_small_sys = True
+        sys_k = (
+            system.get_key_for_metadata(False)
+            if opt_sys_enabled or is_small_sys
+            else fast_state_key(system)
+        )
+        if (opt_sys_enabled or is_small_sys) and actor_call(
+            self._actor, "contain_sysgraph", sys_k, "system"
+        ):
+            loaded = actor_call(
+                self._actor, "read_sysgraph", sys_k, "system", False
+            )
+            assert isinstance(loaded, System)
+            system = loaded
             self.logger.info(f"Load system({sys_k}) from database.")
         elif bool(self.config.exploration.optimization_for_system):
             result = self._run_optimization(
@@ -357,9 +396,18 @@ class RayRunnerBase:
         if float(self.config.geometry.tolerance) > 0:
             # The ITLEE pass reads and writes the equivalence registry, which
             # the actor owns; run it there to keep the single-writer rule.
-            result, energy = actor_call(
-                self._actor, "find_clusters", system, self.gas_lst
-            )
+            if active_mask is not None:
+                result, energy = actor_call(
+                    self._actor,
+                    "find_clusters",
+                    system,
+                    self.gas_lst,
+                    active_mask,
+                )
+            else:
+                result, energy = actor_call(
+                    self._actor, "find_clusters", system, self.gas_lst
+                )
             self.logger.info(
                 f"Find {len(result)} ITLEE-unique cluster for "
                 f"system={system.hash}."
@@ -370,8 +418,115 @@ class RayRunnerBase:
                 system,
                 self.gas_lst,
                 self.logger,
+                active_mask=active_mask,
             )
-        return result, system.get_key_for_metadata(False), energy
+        out_sys_k = (
+            system.get_key_for_metadata(False)
+            if opt_sys_enabled or is_small_sys
+            else sys_k
+        )
+        return result, out_sys_k, energy
+
+    def _optimize_ray_systems_batch(
+        self,
+        to_opt: list[tuple[str, System]],
+        resolved: dict[str, System | None],
+    ) -> None:
+        """Relax uncached systems on the Ray worker pool and persist them."""
+        pool = self.worker_pool
+        opt_out: dict[str, Any] = {}
+        idx = 0
+        while idx < len(to_opt) or pool.inflight_count > 0:
+            while idx < len(to_opt) and pool.has_idle():
+                sk, s_obj = to_opt[idx]
+                pool.submit(
+                    "run_optimization",
+                    s_obj,
+                    sk,
+                    meta=sk,
+                    allow_hash_change=True,
+                    allow_not_connected=False,
+                    run_vibration=False,
+                    deep_copy=True,
+                )
+                idx += 1
+            for res, sk, exc in pool.wait_batch(
+                max_returns=max(1, pool.inflight_count),
+                timeout=0.0,
+            ):
+                if exc is not None:
+                    self.logger.warning(f"Ray worker failure: {exc}")
+                    opt_out[sk] = None
+                else:
+                    opt_out[sk] = res
+
+        writes: list[tuple[System, str]] = []
+        for sk, _ in to_opt:
+            res = opt_out.get(sk)
+            if res is None or res.result is None:
+                if res is not None:
+                    self.logger.warning(res.message)
+                self.logger.info(f"Optimization system({sk}) failed. skip it.")
+                resolved[sk] = None
+                continue
+            if not isinstance(res.result, System):
+                msg = f"Unknown type of output: {type(res.result)}"
+                self.logger.error(msg)
+                raise ValueError(msg)
+            opt_sys = res.result
+            resolved[sk] = opt_sys
+            writes.append((opt_sys, "system"))
+            self.logger.info(
+                f"Optimization system({sk}) successfully. E={opt_sys.energy}"
+            )
+        if writes:
+            actor_call(self._actor, "batch_write_sysgraph", writes)
+
+    def _build_ray_cluster_map(
+        self,
+        valid_keys: list[str],
+        valid_systems: list[System],
+    ) -> dict[str, tuple[dict[tuple[bool, int, str], Cluster], str, float]]:
+        """Enumerate unique clusters for ``valid_systems``."""
+        cluster_map: dict[
+            str, tuple[dict[tuple[bool, int, str], Cluster], str, float]
+        ] = {}
+        if not valid_systems:
+            return cluster_map
+        if float(self.config.geometry.tolerance) > 0:
+            fc_results = actor_call(
+                self._actor,
+                "find_clusters_batch",
+                valid_systems,
+                self.gas_lst,
+            )
+            for sk, opt_sys, (res_dct, energy) in zip(
+                valid_keys, valid_systems, fc_results, strict=True
+            ):
+                self.logger.info(
+                    f"Find {len(res_dct)} ITLEE-unique cluster for "
+                    f"system={opt_sys.hash}."
+                )
+                cluster_map[sk] = (
+                    res_dct,
+                    opt_sys.get_key_for_metadata(False),
+                    energy,
+                )
+            return cluster_map
+
+        for sk, opt_sys in zip(valid_keys, valid_systems, strict=True):
+            res_dct, energy = find_clusters(
+                self.config,
+                opt_sys,
+                self.gas_lst,
+                self.logger,
+            )
+            cluster_map[sk] = (
+                res_dct,
+                opt_sys.get_key_for_metadata(False),
+                energy,
+            )
+        return cluster_map
 
     def analysis_batch(
         self,
@@ -393,15 +548,24 @@ class RayRunnerBase:
             parsed[req_key] = (sys_parsed, sys_k)
             unique_sys.setdefault(sys_k, sys_parsed)
 
-        cached_atoms: dict[str, Atoms] = actor_call(
-            self._actor, "batch_read_atoms", list(unique_sys.keys()), "system"
+        cached_systems: dict[str, System] = actor_call(
+            self._actor,
+            "batch_read_sysgraphs",
+            list(unique_sys.keys()),
+            "system",
+            False,
         )
         resolved: dict[str, System | None] = {}
         to_opt: list[tuple[str, System]] = []
         opt_enabled = bool(self.config.exploration.optimization_for_system)
         for sys_k, sys_obj in unique_sys.items():
-            if sys_k in cached_atoms:
-                resolved[sys_k] = System.from_ase(cached_atoms[sys_k])
+            if sys_k in cached_systems:
+                loaded_s = cached_systems[sys_k]
+                resolved[sys_k] = (
+                    loaded_s
+                    if isinstance(loaded_s, System)
+                    else System.from_ase(loaded_s)  # type: ignore[arg-type]
+                )
                 self.logger.info(f"Load system({sys_k}) from database.")
             elif opt_enabled:
                 to_opt.append((sys_k, sys_obj))
@@ -409,108 +573,19 @@ class RayRunnerBase:
                 resolved[sys_k] = sys_obj
 
         if to_opt:
-            pool = self.worker_pool
-            opt_out: dict[str, Any] = {}
-            idx = 0
-            while idx < len(to_opt) or pool.inflight_count > 0:
-                while idx < len(to_opt) and pool.has_idle():
-                    sk, s_obj = to_opt[idx]
-                    pool.submit(
-                        "run_optimization",
-                        s_obj,
-                        sk,
-                        meta=sk,
-                        allow_hash_change=True,
-                        allow_not_connected=False,
-                        run_vibration=False,
-                        deep_copy=True,
-                    )
-                    idx += 1
-                for res, sk, exc in pool.wait_batch(
-                    max_returns=max(1, pool.inflight_count),
-                    timeout=0.0,
-                ):
-                    if exc is not None:
-                        self.logger.warning(f"Ray worker failure: {exc}")
-                        opt_out[sk] = None
-                    else:
-                        opt_out[sk] = res
-
-            writes: list[tuple[System, str]] = []
-            for sk, _ in to_opt:
-                res = opt_out.get(sk)
-                if res is None or res.result is None:
-                    if res is not None:
-                        self.logger.warning(res.message)
-                    self.logger.info(
-                        f"Optimization system({sk}) failed. skip it."
-                    )
-                    resolved[sk] = None
-                    continue
-                if not isinstance(res.result, System):
-                    msg = f"Unknown type of output: {type(res.result)}"
-                    self.logger.error(msg)
-                    raise ValueError(msg)
-                opt_sys = res.result
-                resolved[sk] = opt_sys
-                writes.append((opt_sys, "system"))
-                self.logger.info(
-                    f"Optimization system({sk}) successfully. "
-                    f"E={opt_sys.energy}"
-                )
-            if writes:
-                actor_call(self._actor, "batch_write_sysgraph", writes)
+            self._optimize_ray_systems_batch(to_opt, resolved)
 
         valid_keys = [sk for sk in unique_sys if resolved.get(sk) is not None]
-        valid_systems = [resolved[sk] for sk in valid_keys]
-        cluster_map: dict[
-            str, tuple[dict[tuple[bool, int, str], Cluster], str, float]
-        ] = {}
-        if valid_systems:
-            if float(self.config.geometry.tolerance) > 0:
-                fc_results = actor_call(
-                    self._actor,
-                    "find_clusters_batch",
-                    valid_systems,
-                    self.gas_lst,
-                )
-                for sk, opt_sys, (res_dct, energy) in zip(
-                    valid_keys, valid_systems, fc_results, strict=True
-                ):
-                    assert opt_sys is not None
-                    self.logger.info(
-                        f"Find {len(res_dct)} ITLEE-unique cluster for "
-                        f"system={opt_sys.hash}."
-                    )
-                    cluster_map[sk] = (
-                        res_dct,
-                        opt_sys.get_key_for_metadata(False),
-                        energy,
-                    )
-            else:
-                for sk, opt_sys in zip(valid_keys, valid_systems, strict=True):
-                    assert opt_sys is not None
-                    res_dct, energy = find_clusters(
-                        self.config,
-                        opt_sys,
-                        self.gas_lst,
-                        self.logger,
-                    )
-                    cluster_map[sk] = (
-                        res_dct,
-                        opt_sys.get_key_for_metadata(False),
-                        energy,
-                    )
-
-        out: dict[
-            str, tuple[dict[tuple[bool, int, str], Cluster], str, float]
-        ] = {}
-        for req_key, (_, orig_sk) in parsed.items():
-            if orig_sk in cluster_map:
-                out[req_key] = cluster_map[orig_sk]
-            else:
-                out[req_key] = ({}, "", float("nan"))
-        return out
+        valid_systems = [
+            resolved[sk]  # type: ignore[misc]
+            for sk in valid_keys
+            if resolved[sk] is not None
+        ]
+        cluster_map = self._build_ray_cluster_map(valid_keys, valid_systems)
+        return {
+            req_key: cluster_map.get(orig_sk, ({}, "", float("nan")))
+            for req_key, (_, orig_sk) in parsed.items()
+        }
 
     def _check_reconstruction(self, rxn_key: str, rmsd: float) -> None:
         """Run the ITLEE L3a reconstruction check on the actor (if enabled)."""
@@ -545,16 +620,33 @@ class RayRunnerBase:
     # ------------------------------------------------------------------
     def close(self) -> None:
         """Drain compute workers, persist the network, and stop the actor."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         pool = getattr(self, "_worker_pool", None)
+        actor = getattr(self, "_actor", None)
         try:
             if pool is not None:
                 pool.close()
                 self._worker_pool = None
         finally:
             try:
-                actor_call(self._actor, "persistence")
+                if actor is not None:
+                    try:
+                        actor_call(actor, "persistence")
+                    finally:
+                        ray.kill(actor, no_restart=True)  # type: ignore
             finally:
-                ray.kill(self._actor, no_restart=True)  # type: ignore
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    with contextlib.suppress(Exception):
+                        logger.remove()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def run(self) -> None:
         raise NotImplementedError

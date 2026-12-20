@@ -20,6 +20,7 @@ from graphatoms.system import Cluster, Gas, SysGraph, System
 from rxnetgen.config import Config
 from rxnetgen.network._attempt import AttemptSpec, KnownEventFingerprint
 from rxnetgen.parallel._base import pin_worker_threads
+from rxnetgen.parallel._ray import ray_wait_ready
 from rxnetgen.reaction import ApplyPayload, EventBase, EventInfo
 from rxnetgen.runner.common._helper import (
     compute_apply_chunk,
@@ -41,6 +42,7 @@ from rxnetgen.runner.common._helper_tasks import (
     compute_neb,
     compute_optimization,
 )
+import contextlib
 
 __all__ = [
     "ComputePoolProtocol",
@@ -53,6 +55,8 @@ __all__ = [
 _CACHE_SENTINEL = "__RXNETGEN_WORKER_CACHE__"
 _WORKER_LRU_MAX = 64
 _DRIVER_LRU_MAX = 48
+_WORKER_SYSTEM_LRU_MAX = 8
+_DRIVER_SYSTEM_LRU_MAX = 4
 
 # Method -> (positional slot specs, keyword slot specs, primary affinity pos)
 # Each slot spec is ``(slot_name, is_latest_slot)``:
@@ -120,7 +124,7 @@ _METHOD_CACHE_SPEC: dict[
 class _WorkerSlotCache:
     """Driver-side mirror of objects currently cached in one compute worker."""
 
-    lru_refs: OrderedDict[str, None] = dc.field(default_factory=OrderedDict)
+    lru_refs: OrderedDict[str, str] = dc.field(default_factory=OrderedDict)
     latest_slots: dict[str, str] = dc.field(default_factory=dict)
 
     def apply_updates(
@@ -131,8 +135,14 @@ class _WorkerSlotCache:
             if is_latest:
                 self.latest_slots[slot_name] = ref_id
             else:
-                self.lru_refs[ref_id] = None
+                self.lru_refs[ref_id] = slot_name
                 self.lru_refs.move_to_end(ref_id)
+                if slot_name == "system":
+                    sys_ids = [
+                        k for k, s in self.lru_refs.items() if s == "system"
+                    ]
+                    while len(sys_ids) > _DRIVER_SYSTEM_LRU_MAX:
+                        self.lru_refs.pop(sys_ids.pop(0), None)
                 while len(self.lru_refs) > _DRIVER_LRU_MAX:
                     self.lru_refs.popitem(last=False)
 
@@ -200,16 +210,14 @@ class _RayComputeWorker:
 
     def __init__(self, config: Config) -> None:
         self._config = config
-        self._lru_cache: OrderedDict[str, Any] = OrderedDict()
+        self._lru_cache: OrderedDict[str, tuple[str, Any]] = OrderedDict()
         self._latest_slots: dict[str, tuple[str, Any]] = {}
         if bool(getattr(config, "pin_worker_threads", True)):
             ncpus = max(1, int(getattr(config, "parallel_ncpus_for_tasks", 1)))
             pin_worker_threads(ncpus)
         # Eagerly warm the per-process calculator cache when possible.
-        try:
+        with contextlib.suppress(Exception):
             get_calculator(config)
-        except Exception:
-            pass
 
     def _resolve_arg(
         self,
@@ -231,7 +239,7 @@ class _RayComputeWorker:
                         f"{cached_id} != {ref_id}"
                     )
                 return obj
-            obj = self._lru_cache[ref_id]
+            _, obj = self._lru_cache[ref_id]
             self._lru_cache.move_to_end(ref_id)
             return obj
         if cache_put and name in cache_put:
@@ -239,8 +247,16 @@ class _RayComputeWorker:
             if is_latest:
                 self._latest_slots[name] = (ref_id, val)
             else:
-                self._lru_cache[ref_id] = val
+                self._lru_cache[ref_id] = (name, val)
                 self._lru_cache.move_to_end(ref_id)
+                if name == "system":
+                    sys_ids = [
+                        k
+                        for k, (s_name, _) in self._lru_cache.items()
+                        if s_name == "system"
+                    ]
+                    while len(sys_ids) > _WORKER_SYSTEM_LRU_MAX:
+                        self._lru_cache.pop(sys_ids.pop(0), None)
                 while len(self._lru_cache) > _WORKER_LRU_MAX:
                     self._lru_cache.popitem(last=False)
         return val
@@ -349,9 +365,12 @@ class _RayComputeWorker:
         self,
         cluster: Cluster | System | Any,
         cluster_key: str,
-        intermediate_atoms: Atoms,
-        final_atoms: Atoms,
+        intermediate_atoms: Atoms | None = None,
+        final_atoms: Atoms | None = None,
         *,
+        atom_index: int | None = None,
+        inter_pos: tuple[float, float, float] | None = None,
+        final_pos: tuple[float, float, float] | None = None,
         candidate_key: str = "",
         for_system: str = "",
         allow_fixed_bonds_change: bool = False,
@@ -366,6 +385,9 @@ class _RayComputeWorker:
             cluster_key=cluster_key,
             intermediate_atoms=intermediate_atoms,
             final_atoms=final_atoms,
+            atom_index=atom_index,
+            inter_pos=inter_pos,
+            final_pos=final_pos,
             candidate_key=candidate_key,
             for_system=for_system,
             allow_fixed_bonds_change=allow_fixed_bonds_change,
@@ -512,27 +534,9 @@ def _wait_ready_refs(
     max_returns: int,
     timeout: float | None,
 ) -> list[Any]:
-    """Return ready refs without sleeping when at least one task is done.
-
-    When ``timeout is None`` (e.g. ``drain()``), blocks until ``n_req`` refs
-    finish. Otherwise blocks until the first ref completes (0 ms extra sleep),
-    then drains up to ``n_req - 1`` additional already-ready refs with
-    ``timeout=0.0``.
-    """
-    n_req = min(max(1, int(max_returns)), len(refs))
-    if timeout is None:
-        done, _ = ray.wait(refs, num_returns=n_req)
-        return list(done)
-    done, remaining = ray.wait(refs, num_returns=1)
-    if n_req > 1 and remaining:
-        extra, _ = ray.wait(
-            remaining,
-            num_returns=min(n_req - 1, len(remaining)),
-            timeout=0.0,
-        )
-        if extra:
-            return list(done) + list(extra)
-    return list(done)
+    """Return ready refs without sleeping when at least one task is done."""
+    done, _ = ray_wait_ready(refs, max_returns=max_returns, timeout=timeout)
+    return done
 
 
 class ComputePoolProtocol:
@@ -778,10 +782,8 @@ class RayComputeWorkerPool(ComputePoolProtocol):
             except ray.exceptions.RayActorError as exc:
                 # Worker crashed (e.g. calculator segfault/OOM): replace it
                 # so the pool retains full capacity and reset its cache mirror.
-                try:
+                with contextlib.suppress(Exception):
                     ray.kill(self._workers[worker_idx], no_restart=True)
-                except Exception:
-                    pass
                 if not self._closed:
                     self._workers[worker_idx] = self._spawn_worker()
                     self._slot_caches[worker_idx] = _WorkerSlotCache()
@@ -816,10 +818,8 @@ class RayComputeWorkerPool(ComputePoolProtocol):
             self._idle.append(worker_idx)
             return res
         except ray.exceptions.RayActorError:
-            try:
+            with contextlib.suppress(Exception):
                 ray.kill(self._workers[worker_idx], no_restart=True)
-            except Exception:
-                pass
             if not self._closed:
                 self._workers[worker_idx] = self._spawn_worker()
                 self._slot_caches[worker_idx] = _WorkerSlotCache()
@@ -837,10 +837,8 @@ class RayComputeWorkerPool(ComputePoolProtocol):
             self.drain()
         finally:
             for w in self._workers:
-                try:
+                with contextlib.suppress(Exception):
                     ray.kill(w, no_restart=True)
-                except Exception:
-                    pass
             self._workers.clear()
             self._slot_caches.clear()
             self._idle.clear()

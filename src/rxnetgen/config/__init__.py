@@ -74,6 +74,11 @@ class ExplConfig:
     ip_sps_min_neg_steps: int = 2
     ip_sps_audit_stride: int = 16
     ip_sps_auto_halve: bool = False
+    # Deterministic double-buffered epoch-lagged IP-SPS (batch b reads b-2)
+    ip_sps_epoch_lag: bool = True
+    max_speculation_window: int = 32
+    # Local relaxation radius for large systems (<= 0 uses auto threshold)
+    system_relax_radius: float = -1.0
     # Thermally accessible window (eOn-style, in units of kB*T; < 0 disables)
     taw_kbt: float = -1.0
     taw_buffer_kbt: float = 0.0
@@ -140,6 +145,9 @@ class RecyclingConfig:
     verify_connectivity: bool = False  # +/- downhill connectivity check
     verify_product_graph: bool = False  # post-apply product topology check
     max_apply_retries: int = 3  # resample retries on clash or basin jump
+    # Auto-enable local relaxation & Method B local super-cluster for N > thresh
+    auto_local_recycle_natoms: int = 500
+    cache_max_entries: int = 2048
 
 
 @dataclass
@@ -160,6 +168,7 @@ class SuperbasinConfig:
     mcamc_energy_window_ev: float = 0.3  # eV for grouping="energy_level"
     mcamc_max_basin_size: int = 128
     mcamc_cond_limit: float = 1e12  # fallback to BKL if ill-conditioned
+    persist_every_steps: int = 20
 
 
 @dataclass
@@ -215,8 +224,8 @@ class Config:
     optimizer: OptConfig = field(default_factory=OptConfig)
 
 
-def validate_config_options(config: Config) -> None:
-    """Validate saddle, prefactor, recycling, TAW, and superbasin options."""
+def _validate_event_and_geometry_config(config: Config) -> None:
+    """Validate ``event`` and ``geometry`` configuration sections."""
     ev_cfg = getattr(config, "event", None)
     if ev_cfg is not None:
         pmode = str(getattr(ev_cfg, "prefactor_mode", "harmonic_tst")).lower()
@@ -235,22 +244,55 @@ def validate_config_options(config: Config) -> None:
             )
         if float(getattr(ev_cfg, "default_prefactor", 1e13)) <= 0.0:
             raise ValueError("event.default_prefactor must be positive.")
+        if float(getattr(ev_cfg, "temperature", 300.0)) <= 0.0:
+            raise ValueError("event.temperature must be positive.")
+        if float(getattr(ev_cfg, "max_force", 0.05)) <= 0.0:
+            raise ValueError("event.max_force must be positive.")
+        if float(getattr(ev_cfg, "min_frequency", 10.0)) < 0.0:
+            raise ValueError("event.min_frequency must be >= 0.")
+        if float(getattr(ev_cfg, "min_frequency_for_ts", 20.0)) < 0.0:
+            raise ValueError("event.min_frequency_for_ts must be >= 0.")
 
     geom_cfg = getattr(config, "geometry", None)
     if geom_cfg is not None:
+        if float(getattr(geom_cfg, "tolerance", 0.0)) < 0.0:
+            raise ValueError("geometry.tolerance must be >= 0.")
+        if int(getattr(geom_cfg, "max_branches", 200_000)) < 1:
+            raise ValueError("geometry.max_branches must be >= 1.")
         if float(getattr(geom_cfg, "steric_clash_scale", 0.6)) <= 0.0:
             raise ValueError("geometry.steric_clash_scale must be positive.")
 
-    geom_cfg = getattr(config, "geometry", None)
-    if geom_cfg is not None:
-        if float(getattr(geom_cfg, "steric_clash_scale", 0.6)) <= 0.0:
-            raise ValueError("geometry.steric_clash_scale must be positive.")
 
+def _validate_exploration_and_opt_config(config: Config) -> None:
+    """Validate ``exploration``, ``optimizer``, and top-level run limits."""
     expl_cfg = getattr(config, "exploration", None)
     if expl_cfg is not None:
         if float(getattr(expl_cfg, "taw_buffer_kbt", 0.0)) < 0.0:
             raise ValueError("exploration.taw_buffer_kbt must be >= 0.")
+        if int(getattr(expl_cfg, "maxtry", 1000)) < 1:
+            raise ValueError("exploration.maxtry must be >= 1.")
+        if int(getattr(expl_cfg, "batch_size", 16)) < 1:
+            raise ValueError("exploration.batch_size must be >= 1.")
+        if int(getattr(expl_cfg, "max_speculation_window", 32)) < 1:
+            raise ValueError("exploration.max_speculation_window must be >= 1.")
+        if int(getattr(expl_cfg, "max_ncore_for_surface", 3)) < 1:
+            raise ValueError("exploration.max_ncore_for_surface must be >= 1.")
 
+    opt_cfg = getattr(config, "optimizer", None)
+    if opt_cfg is not None:
+        if float(getattr(opt_cfg, "fmax", 0.05)) <= 0.0:
+            raise ValueError("optimizer.fmax must be positive.")
+        if int(getattr(opt_cfg, "steps", 200)) < 0:
+            raise ValueError("optimizer.steps must be >= 0.")
+
+    if int(getattr(config, "max_steps", 100000)) < 0:
+        raise ValueError("max_steps must be >= 0.")
+    if float(getattr(config, "max_times", 1000.0)) < 0.0:
+        raise ValueError("max_times must be >= 0.")
+
+
+def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
+    """Validate ``saddle``, ``recycling``, and ``superbasin`` sections."""
     saddle_cfg = getattr(config, "saddle", None)
     if saddle_cfg is not None:
         smethod = str(getattr(saddle_cfg, "method", "ase_dimer")).lower()
@@ -298,6 +340,13 @@ def validate_config_options(config: Config) -> None:
                 f"Invalid superbasin.mcamc_grouping={grp!r}. "
                 "Choose 'transition_counting', 'energy_level', or 'rate'."
             )
+
+
+def validate_config_options(config: Config) -> None:
+    """Validate saddle, prefactor, recycling, TAW, and superbasin options."""
+    _validate_event_and_geometry_config(config)
+    _validate_exploration_and_opt_config(config)
+    _validate_saddle_recycling_superbasin_config(config)
 
 
 def validate_search_reuse_modes(config: Config) -> tuple[str, str]:

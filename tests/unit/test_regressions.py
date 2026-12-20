@@ -347,46 +347,49 @@ def test_bkl_solver_edge_cases(monkeypatch) -> None:
 def test_exploration_collect_cancels_remaining_dimer_futures(
     tmp_path: Path,
 ) -> None:
-    from rxnetgen.runner.exploration import ExplorationBase
+    from rxnetgen.config import Config
+    from rxnetgen.runner.common._orchestrator import GlobalExplorationScheduler
 
-    canceled: list[str] = []
-
-    class _FakeExecutor:
-        def wait(self, futures):
-            return futures[0], futures[1:]
-
-        def cancel(self, future):
-            canceled.append(future)
-
-    net = ReactionNetwork(tmp_path / "event", restart=False)
-    # After 1 failed/old check with maxconfidence=0.5 (Xu-Henkelman >= 1),
-    # set maxconfidence=1 so 2 consecutive olds trigger finish.
-    runner = object.__new__(ExplorationBase)
-    runner.network = net
-    runner.executor = _FakeExecutor()  # type: ignore[assignment]
-    runner.config = SimpleNamespace(
-        event=SimpleNamespace(simplified_threshold=7.0),
-        exploration=SimpleNamespace(maxconfidence=1.0),
-    )  # type: ignore
-    runner.logger = SimpleNamespace(info=lambda *a, **kw: None)  # type: ignore
-    net.recorder.cluster["c1"] = OldNewRecorder4Confidence(
-        old=1, new=1, continuous_old=1, continuous_nonnew=1
+    del tmp_path
+    cfg = Config()
+    cfg.exploration.maxtry = 6
+    cfg.exploration.batch_size = 2
+    scheduler = GlobalExplorationScheduler(
+        cfg, max_inflight_per_cluster=3, pool_size=3
     )
+    fake_cluster = SimpleNamespace(
+        idx_fix=None, get_key_for_metadata=lambda _p=False: "c1"
+    )
+    assert scheduler.register_surface_cluster(
+        fake_cluster,  # type: ignore[arg-type]
+        for_system="s1",
+    )
+    st = scheduler.dimer_states["c1"]
+    issued = [scheduler.pop_next_work() for _ in range(3)]
+    assert [it.spec.dir_id for it in issued if it is not None] == [0, 1, 2]
 
+    f0 = HelperDimerResult(
+        result=None, message="skip", is_skipped=True, for_cluster="c1", dir_id=0
+    )
     f1 = HelperDimerResult(
-        result=None, message="skip", is_skipped=True, for_cluster="c1"
+        result=None, message="f1", is_failed=True, for_cluster="c1", dir_id=1
     )
     f2 = HelperDimerResult(
-        result=None, message="f2", is_failed=True, for_cluster="c1"
+        result=None, message="f2", is_failed=True, for_cluster="c1", dir_id=2
     )
-    f3 = HelperDimerResult(
-        result=None, message="f3", is_failed=True, for_cluster="c1"
-    )
-    # Simulate 2 consecutive olds already achieved before collecting f1.
-    net.recorder.cluster["c1"].found_old()
-    runner._dimer_futures = {"c1": [f1, f2, f3]}  # type: ignore[assignment]
-    runner.collect([f1, f2, f3])
-    assert canceled == [f2, f3]
+    # Out-of-order completion of dir_id=2 is buffered until dir_id=0 arrives.
+    ready2, late2 = st.receive_result(f2)
+    assert ready2 == [] and late2 == []
+    ready0, late0 = st.receive_result(f0)
+    assert ready0 == [f0] and late0 == []
+
+    # Stopping at dir_id=0 flushes buffered dir_id=2 as late, classifies
+    # in-flight dir_id=1 as late on arrival, and halts dir_ids 3..5.
+    flushed_late = st.mark_stopped(0)
+    assert flushed_late == [f2]
+    assert scheduler.pop_next_work() is None
+    ready1, late1 = st.receive_result(f1)
+    assert ready1 == [] and late1 == [f1]
 
 
 def test_adsorption_import_is_lazy_without_matplotlib() -> None:
@@ -436,10 +439,10 @@ def test_view_structure_falls_back_to_database(
     tmp_path: Path, monkeypatch
 ) -> None:
     net_dir = tmp_path / "event"
-    net = ReactionNetwork(net_dir, restart=False)
-    gas = Gas.read_npz(DATA / "for-match" / "adsorption" / "CO.npz")
-    net.write_sysgraph(gas, "gas")
-    net.persistence()
+    with ReactionNetwork(net_dir, restart=False) as net:
+        gas = Gas.read_npz(DATA / "for-match" / "adsorption" / "CO.npz")
+        net.write_sysgraph(gas, "gas")
+        net.persistence()
 
     viewed: list = []
     monkeypatch.setattr(_commands, "_ase_view", lambda a: viewed.append(a))
