@@ -8,6 +8,7 @@ All notable releases of `rxnetgen` are linked to their corresponding
 ### Added
 
 - Added Hydra calculator preset `calculator=arrayff` (`ArrayFFCalcConfig` / `config/calculator/arrayff.yaml`) and declared explicit `arrayff>=0.2` dependency.
+- Added authoritative ARTn / r-ARTn saddle-point search backend (`saddle.method="artn"`, `call_artn_saddle`) implementing Jay et al. (*JCTC* 2020, *CMS* 2022) and Poberžnik et al. (*CPC* 2024 pARTn): isotropic/cone/guess harmonic-basin escape, warm-started Lanczos, smooth linear reorientation, adaptive eigenvector climbing, progressive perpendicular FIRE relaxation, and IP-SPS early pruning.
 
 ### Changed
 

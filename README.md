@@ -24,6 +24,7 @@ RxNetGen discovers surface reactions, bulk diffusion events, adsorption, and des
   - `ase_dimer` (default): ASE `DimerControl` + `MinModeAtoms`.
   - `lanczos`: pure NumPy/SciPy matrix-free Lanczos minimum-mode search with L-BFGS or FIRE translation.
   - `gpr_dimer`: derivative-enhanced Gaussian Process (GP) surrogate saddle search with exact-PES verification, trust-radius / uncertainty guardrails, and automatic Lanczos fallback for large active subspaces (`saddle.gpr_max_dof`).
+  - `artn`: Activation-Relaxation Technique nouveau (ARTn / r-ARTn, Jay et al. 2020/2022, Poberžnik et al. 2024 pARTn) with smooth reorientation, warm-started Lanczos, adaptive eigenvector climbing, and progressive perpendicular FIRE relaxation.
 - **Local approximation guardrails & on-demand saddle recycling (`recycling.*`, `geometry.steric_clash_*`)**:
   - Pre-BKL steric clash filtering (`geometry.steric_clash_check`) drops candidate Kabsch-mapped events that collide with surrounding atoms.
   - On-demand local saddle recycling (`recycling.mode`: `off | rmsd_triggered | top_k | all`) re-converges matched saddle points in the current system environment and corrects rates via a thermodynamic-cycle electronic shift (or full local harmonic vibrations with `recycling.recompute_vib=true`), backed by an LRU cache.
@@ -117,7 +118,7 @@ uv run rxnetgen-run \
 | `event.check_frequency` | `true` | Compute/validate vibrational frequencies (`false` uses force + curvature checks). |
 | `event.prefactor_mode` | `harmonic_tst` | `harmonic_tst`, `fixed`, `lazy_harmonic`, or `vineyard`. |
 | `event.default_prefactor` | `1e13` | Constant prefactor ($\text{s}^{-1}$) for `fixed` (and unvibrated fallback). |
-| `saddle.method` | `ase_dimer` | Saddle search backend: `ase_dimer`, `lanczos`, or `gpr_dimer`. |
+| `saddle.method` | `ase_dimer` | Saddle search backend: `ase_dimer`, `lanczos`, `gpr_dimer`, or `artn`. |
 | `saddle.lanczos_translator` | `lbfgs` | Translation optimizer for Lanczos/GPR-Dimer: `lbfgs` or `fire`. |
 | `saddle.gpr_max_dof` | `45` | Max free DOFs (`3 * n_free`) for GP surrogate before auto-falling back to Lanczos. |
 | `geometry.steric_clash_check` | `false` | Filter Kabsch-applied match rows that produce short atomic contacts. |
