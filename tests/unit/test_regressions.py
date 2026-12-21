@@ -406,6 +406,55 @@ def test_adsorption_import_is_lazy_without_matplotlib() -> None:
     assert "matplotlib.use(" not in inspect.getsource(ads_mod)
 
 
+def test_adsorption_v033_pose_generation_and_orchestrator() -> None:
+    from ase.build import fcc100
+
+    from rxnetgen.config import Config
+    from rxnetgen.runner.common._orchestrator import build_adsorption_items
+    from rxnetgen.utils.adsorption import (
+        DirectAdsorption,
+        Helper,
+        RawAdsorption,
+        generate_adsorption_candidates,
+    )
+
+    slab = fcc100("Cu", size=(3, 3, 3), a=3.615, vacuum=10.0)
+    top_idx = int(np.argmax(slab.positions[:, 2]))
+
+    poses = generate_adsorption_candidates(
+        slab, [[top_idx]], "CO", max_per_core=4, nfibonacci=8
+    )
+    assert len(poses) >= 1
+    assert poses[0].shape == (2, 3)
+
+    placed_raw, ok_raw = RawAdsorption()(slab, "CO", core=top_idx)
+    assert ok_raw and len(placed_raw) == len(slab) + 2
+
+    placed_dir, ok_dir = DirectAdsorption()(slab, "CO", core=[top_idx])
+    assert ok_dir and len(placed_dir) == len(slab) + 2
+
+    helper = Helper(slab, "CO", core=top_idx, nfibonacci=8)
+    assert helper.nrun >= 1
+    assert len(helper(0)) == len(slab) + 2
+
+    cfg = Config()
+    cfg.bonds = {"method": "raw"}  # type: ignore[assignment]
+    cfg.exploration.maxtry = 4
+    cfg.exploration.nfibonacci = 8
+    sys_obj = System.from_ase(
+        atoms=slab,
+        parse_bonds=cfg.bonds,
+        parse_atoms_is_outer_or_not=True,
+    )
+    gas_co = Gas.from_name("CO", parse_bonds=cfg.bonds)  # type: ignore[arg-type]
+    items = build_adsorption_items(cfg, sys_obj, gas_co, for_system="sys_cu")
+    assert 1 <= len(items) <= 4
+    assert all(
+        it.adsorbate_atoms is not None and len(it.adsorbate_atoms) == 2
+        for it in items
+    )
+
+
 def test_parallel_executor_backends_and_ray_wait_kwargs(monkeypatch) -> None:
     with pytest.raises(ValueError) as exc_info:
         get_executor("joblib")

@@ -33,7 +33,7 @@ from rxnetgen.runner.common._recycling import (
 
 def _make_pt100_hop_event() -> tuple[Config, System, Reaction, EventInfo]:
     """Create a real EMT Pt(100) adatom hopping reaction and system."""
-    atoms = fcc100("Pt", size=(3, 3, 2), vacuum=12.0)
+    atoms = fcc100("Pt", size=(4, 4, 2), vacuum=12.0)
     add_adsorbate(atoms, "Pt", 1.611, "hollow")
     atoms.set_constraint(FixAtoms(mask=[a.tag > 1 for a in atoms]))
     cfg: Config = OmegaConf.structured(  # type: ignore[assignment]
@@ -67,8 +67,8 @@ def _make_pt100_hop_event() -> tuple[Config, System, Reaction, EventInfo]:
     cluster = Cluster.from_select(
         sys_opt,
         np.array([len(atoms) - 1], dtype=int),
-        env_threshold=6.0,
-        max_moved_threshold=3.5,
+        env_threshold=8.0,
+        max_moved_threshold=5.5,
         method="distance",
     )
     opt_cluster, _, _ = helper_optimization(

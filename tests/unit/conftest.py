@@ -3,6 +3,7 @@ import time
 
 os.environ.setdefault("RAY_DEDUP_LOGS", "0")
 os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
 
 import numpy as np
 import pytest
@@ -18,6 +19,13 @@ def return_big_object(i) -> np.ndarray:
 def set_ray_env() -> None:
     os.environ["RAY_DEDUP_LOGS"] = "0"
     os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+    os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
+    try:
+        from ray._private import ray_constants
+
+        ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV = False
+    except Exception:
+        pass
 
 
 _RAY_REAPER_PIPE_MODULES = {
@@ -28,18 +36,27 @@ _RAY_REAPER_PIPE_MODULES = {
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Ignore Ray reaper subprocess anonymous-pipe FD warning on shutdown."""
-    unraisable_mark = pytest.mark.filterwarnings(
-        r"ignore:Exception ignored in.*<_io\.FileIO name=[0-9]+:"
-        r"pytest.PytestUnraisableExceptionWarning"
-    )
-    res_mark = pytest.mark.filterwarnings(
-        r"ignore:unclosed file <_io\..* name=[0-9]+>:ResourceWarning"
+    """Ignore Ray reaper/Popen child shutdown warnings in real-Ray tests."""
+    ray_marks = (
+        pytest.mark.filterwarnings(
+            r"ignore:Exception ignored in.*<_io\.FileIO name=[0-9]+:"
+            r"pytest.PytestUnraisableExceptionWarning"
+        ),
+        pytest.mark.filterwarnings(
+            r"ignore:unclosed file <_io\..* name=[0-9]+>:ResourceWarning"
+        ),
+        pytest.mark.filterwarnings(
+            r"ignore:Exception ignored in.*Popen\.__del__:"
+            r"pytest.PytestUnraisableExceptionWarning"
+        ),
+        pytest.mark.filterwarnings(
+            r"ignore:subprocess [0-9]+ is still running:ResourceWarning"
+        ),
     )
     for item in items:
         if (
             item.path.name in _RAY_REAPER_PIPE_MODULES
             or item.name == "test_system_mode_ray_otfkmc_integration"
         ):
-            item.add_marker(unraisable_mark)
-            item.add_marker(res_mark)
+            for mark in ray_marks:
+                item.add_marker(mark)

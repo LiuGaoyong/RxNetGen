@@ -19,16 +19,17 @@ from rxnetgen.runner.ray._tasks import actor_call  # noqa: E402
 @pytest.fixture(scope="module")
 def ray_cluster():
     started = not ray.is_initialized()
-    if started:
-        ray.init(
-            ignore_reinit_error=True,
-            num_cpus=2,
-            include_dashboard=False,
-            logging_level="ERROR",
-        )
-    yield
-    if started:
-        ray.shutdown()
+    try:
+        if started:
+            ray.init(
+                ignore_reinit_error=True,
+                num_cpus=2,
+                include_dashboard=False,
+            )
+        yield
+    finally:
+        if started and ray.is_initialized():
+            ray.shutdown()
 
 
 @pytest.fixture

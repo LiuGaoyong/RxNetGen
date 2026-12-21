@@ -14,7 +14,6 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
-from graphatoms.geometry import generate_adsorption_poses
 from graphatoms.system import Cluster, Gas, System
 
 from rxnetgen.config import Config
@@ -29,7 +28,10 @@ from rxnetgen.runner.common._helper_tasks import (
     HelperDimerResult,
     HelperNebResult,
 )
-from rxnetgen.utils.adsorption import Helper as AdsorptionHelper
+from rxnetgen.utils.adsorption import (
+    Helper as AdsorptionHelper,
+    generate_adsorption_candidates,
+)
 from rxnetgen.utils.aseqhull import (
     get_voronoi_edge_positions,
 )
@@ -578,9 +580,9 @@ def build_adsorption_items(
 ) -> list[AdsWorkItem]:
     """Generate the adsorption candidates for one ``(cluster|system, gas)``.
 
-    Uses ``graphatoms.geometry.generate_adsorption_poses`` with a shared
-    :class:`SpatialNeighborIndex`, generating at most ``maxtry`` compact
-    adsorbate poses without cloning the host ``Cluster`` / ``System``.
+    Uses ``adsorption`` (>=0.3.3) multi-site adaptive placement and geometric
+    screening, generating at most ``maxtry`` compact adsorbate poses without
+    cloning the host ``Cluster`` / ``System`` per candidate.
     """
     cluster_key = cluster.get_key_for_metadata(False)
     gas_key = gas.get_key_for_metadata(False)
@@ -616,42 +618,17 @@ def build_adsorption_items(
     if not unique_cores:
         return []
 
-    spatial_index = cluster.get_spatial_index(cutoff=6.0)
     per_core = max(2, math.ceil((maxtry * 1.5) / len(unique_cores)))
-    n_azim = max(4, min(12, nfib))
     gas_nums = np.asarray(gas.numbers, dtype=int)
-
-    pose_list: list[np.ndarray] = []
-    for idx_core in unique_cores:
-        try:
-            poses = generate_adsorption_poses(
-                cluster,
-                idx_core,
-                gas,
-                max_poses=per_core,
-                spatial_index=spatial_index,
-                clash_scale=0.70,
-                n_azimuth=n_azim,
-                rng=rng,
-            )
-            if len(poses) == 0:
-                poses = generate_adsorption_poses(
-                    cluster,
-                    idx_core,
-                    gas,
-                    max_poses=min(per_core, 4),
-                    spatial_index=spatial_index,
-                    clash_scale=0.45,
-                    n_azimuth=n_azim,
-                    rng=rng,
-                )
-        except Exception:
-            poses = np.empty((0, len(gas), 3), dtype=float)
-        for pose in poses:
-            pose_list.append(np.array(pose, dtype=float, copy=True))
+    pose_list = generate_adsorption_candidates(
+        cluster,
+        unique_cores,
+        gas,
+        max_per_core=per_core,
+        nfibonacci=nfib,
+    )
 
     if not pose_list:
-        # Fallback to AdsorptionHelper if tight pocket had 0 poses
         base_atoms = cluster.to_ase(
             exclude_bond_attibutes=True,
             exclude_energetics=True,

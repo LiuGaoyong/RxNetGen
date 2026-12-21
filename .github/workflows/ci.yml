@@ -53,22 +53,28 @@ jobs:
             --ignore=tests/unit/test_runner_ray_integration.py \
             --ignore=tests/unit/test_runner_ray_tolerance.py \
             -k "not test_system_mode_ray_otfkmc_integration"
-      - name: Pytest (process-isolated Ray suite)
+      - name: Pytest (Ray mock unit tests)
         shell: bash
-        env:
-          RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
         run: |
-          for t in \
-            tests/unit/test_ray_worker_pool.py \
+          uv run pytest -o addopts="-rf" \
             tests/unit/test_runner_ray_actor.py \
             tests/unit/test_parallel_ray.py \
             tests/unit/test_runner_ray_tolerance.py \
+            tests/unit/test_ray_worker_pool.py \
+            -k "not test_real_ray_compute_worker_pool_lifecycle"
+      - name: Pytest (process-isolated Ray daemon suite)
+        shell: bash
+        env:
+          RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
+          RAY_USAGE_STATS_ENABLED: "0"
+        run: |
+          for t in \
+            tests/unit/test_ray_worker_pool.py::test_real_ray_compute_worker_pool_lifecycle \
             tests/unit/test_system_mode_and_graph_iso.py::test_system_mode_ray_otfkmc_integration \
             tests/unit/test_parallel.py \
             tests/unit/test_runner_ray_integration.py::test_actor_owns_network_and_gas_metadata \
             tests/unit/test_runner_ray_integration.py::test_actor_can_be_reopened_from_persistence \
             tests/unit/test_runner_ray_integration.py::test_actor_persists_bulk_candidates; do
-            uv run ray stop --force >/dev/null 2>&1 || true
             uv run pytest -o addopts="-rf" "$t"
+            uv run ray stop --force >/dev/null 2>&1 || true
           done
-          uv run ray stop --force >/dev/null 2>&1 || true

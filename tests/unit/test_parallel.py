@@ -67,11 +67,7 @@ def test_parallel_call(
 
         ray.init(
             ignore_reinit_error=True,
-            runtime_env={
-                "env_vars": {
-                    "PYTHONPATH": this_dir,
-                }
-            },
+            include_dashboard=False,
         )
         print("Initialize & Register Ray.")
 

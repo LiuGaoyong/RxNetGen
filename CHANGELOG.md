@@ -7,9 +7,11 @@ All notable releases of `rxnetgen` are linked to their corresponding
 
 ### Breaking changes
 
-- Upgraded minimum `graphatoms` dependency to `graphatoms[hdf5,hydra]>=4.1.0`
-  and `ase>=3.28`, adopting compact `int32` `(N_match, N_pattern)` subgraph
-  match arrays across all reaction, recycling, and KMC pipelines.
+- Upgraded minimum `graphatoms` dependency to `graphatoms[hdf5,hydra]>=4.1`,
+  adopted `adsorption>=0.3.3` for multi-site adaptive adsorption placement and
+  steric screening, and required `ase>=3.28` (`Python >=3.12, <3.14`), adopting
+  compact `int32` `(N_match, N_pattern)` subgraph match arrays across all
+  reaction, recycling, and KMC pipelines.
 - `Adsorption.get_rate` now computes local PBC-aware contact area changes via
   `graphatoms.geometry.adsorption_contact_area`, removing non-periodic cell-edge
   artifacts and large-area floating-point cancellation on periodic slabs.

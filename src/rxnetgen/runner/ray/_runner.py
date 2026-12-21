@@ -111,6 +111,12 @@ class RayRunnerBase:
             "ignore_reinit_error": True,
         }
         if "RAY_ADDRESS" not in os.environ:
+            if "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
+                os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
+                with contextlib.suppress(Exception):
+                    from ray._private import ray_constants
+
+                    ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV = False
             init_kwargs["num_cpus"] = None if pworkers <= 0 else pworkers
             if "RXNETGEN_RAY_DASHBOARD" not in os.environ:
                 init_kwargs["include_dashboard"] = False

@@ -345,14 +345,13 @@ def test_real_ray_compute_worker_pool_lifecycle(tmp_path: Path) -> None:
     import ray
 
     started = not ray.is_initialized()
-    if started:
-        ray.init(
-            ignore_reinit_error=True,
-            num_cpus=2,
-            include_dashboard=False,
-            logging_level="ERROR",
-        )
     try:
+        if started:
+            ray.init(
+                ignore_reinit_error=True,
+                num_cpus=2,
+                include_dashboard=False,
+            )
         from rxnetgen.config.calculator import EMTCalcConfig
 
         cfg = Config(
@@ -432,7 +431,7 @@ def test_real_ray_compute_worker_pool_lifecycle(tmp_path: Path) -> None:
         assert pool.inflight_count == 0
         pool.close()
     finally:
-        if started:
+        if started and ray.is_initialized():
             ray.shutdown()
 
 

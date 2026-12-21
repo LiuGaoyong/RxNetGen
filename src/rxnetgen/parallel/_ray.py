@@ -82,7 +82,15 @@ class RayExecutor(ParallelExecutorABC):
             )
         if not ray.is_initialized():  # type: ignore
             init_kw = dict(kwargs)
-            if "RAY_ADDRESS" not in os.environ:
+            if "RAY_ADDRESS" not in os.environ and "address" not in init_kw:
+                if "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
+                    os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
+                    try:
+                        from ray._private import ray_constants
+
+                        ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV = False
+                    except Exception:
+                        pass
                 init_kw.setdefault("num_cpus", nworkers)
                 if (
                     "RXNETGEN_RAY_DASHBOARD" not in os.environ
