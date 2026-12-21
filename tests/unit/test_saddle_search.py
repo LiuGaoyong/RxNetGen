@@ -21,6 +21,7 @@ from rxnetgen.config import SaddleConfig
 from rxnetgen.utils import asetools
 from rxnetgen.utils.saddle_search import (
     DerivativeGP,
+    call_artn_saddle,
     call_gpr_dimer_saddle,
     call_lanczos_saddle,
     call_saddle_search,
@@ -439,3 +440,127 @@ def test_derivative_gp_predicts_quadratic_energy_and_forces() -> None:
     assert e_pred == pytest.approx(e_true, abs=5e-3)
     np.testing.assert_allclose(f_pred, f_true, atol=2e-2)
     assert max_std >= 0.0
+
+
+def test_artn_escapes_harmonic_basin_to_exact_analytic_saddle() -> None:
+    """ARTn leaves basin (-1, c, 0), crosses inflection, finds (0, 0, 0)."""
+    calc = _AnalyticSaddleCalc(a=0.5, ky=3.0, kz=4.5, coupling=0.15)
+    # Start directly at the local minimum (-1, c, 0) where Hessian evals > 0.
+    atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [-1.0, 0.15, 0.0]])
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    push = np.array([[0.0, 0.0, 0.0], [1.0, 0.05, -0.02]])
+
+    res = call_saddle_search(
+        atoms,
+        calc=calc,
+        saddle_cfg=SaddleConfig(
+            method="artn",
+            artn_ninit=2,
+            artn_push_step_size=0.2,
+            artn_eigen_step_size=0.2,
+            artn_eigval_thr=-0.05,
+            artn_nsmooth=3,
+            artn_nperp_limitation=[2, 4, 8, -1],
+        ),
+        displacement=push,
+        max_steps=120,
+        fmax=1e-2,
+        seed=0,
+    )
+    assert res.converged is True
+    assert res.curvature == pytest.approx(-2.0, abs=0.08)
+    pos = res.final_atoms.get_positions()
+    np.testing.assert_allclose(pos[0], [0.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(pos[1], [0.0, 0.0, 0.0], atol=1.5e-2)
+    assert float(res.final_atoms.get_potential_energy()) == pytest.approx(
+        0.5, abs=1e-3
+    )
+
+
+def test_r_artn_refines_from_guessed_saddle_with_ninit_zero() -> None:
+    """r-ARTn (artn_ninit=0 / apply_displacement=False) refines directly."""
+    calc = _AnalyticSaddleCalc(a=0.6, ky=3.2, kz=4.8, coupling=0.2)
+    atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [0.22, 0.08, -0.04]])
+    atoms.set_constraint(FixAtoms(indices=[0]))
+
+    res = call_artn_saddle(
+        atoms,
+        calc=calc,
+        apply_displacement=False,
+        artn_ninit=0,
+        artn_nsmooth=0,
+        artn_eigval_thr=-0.05,
+        max_steps=80,
+        fmax=1e-2,
+        seed=1,
+    )
+    assert res.converged is True
+    assert res.curvature == pytest.approx(-2.4, abs=0.1)
+    np.testing.assert_allclose(
+        res.final_atoms.get_positions()[1], [0.0, 0.0, 0.0], atol=1.5e-2
+    )
+
+
+def test_artn_pt100_adatom_diffusion_respects_fixatoms() -> None:
+    """Ported & corrected from Alchemist test_artn_Pt_diffusion (EMT)."""
+    from ase.optimize import LBFGS
+
+    atoms = fcc100("Pt", size=(2, 2, 1), vacuum=10.0)
+    add_adsorbate(atoms, "Pt", 1.611, "hollow")
+    fixed_mask = np.asarray([atom.tag > 0 for atom in atoms], dtype=bool)
+    atoms.set_constraint(FixAtoms(mask=fixed_mask.tolist()))
+    calc = EMT()
+    atoms.calc = calc
+    assert LBFGS(atoms, logfile=None).run(fmax=0.02)
+    slab_pos0 = atoms.get_positions()[fixed_mask].copy()
+    e_min = float(atoms.get_potential_energy())
+
+    # Push adatom toward adjacent bridge site along [1, 0, 0.15] (cone/guess).
+    push = np.zeros_like(atoms.get_positions())
+    push[-1] = [1.0, 0.0, 0.15]
+    res = call_saddle_search(
+        atoms.copy(),
+        calc=calc,
+        saddle_cfg=SaddleConfig(
+            method="artn",
+            artn_ninit=2,
+            artn_push_step_size=0.25,
+            artn_eigen_step_size=0.2,
+            artn_eigval_thr=-0.05,
+            artn_nsmooth=2,
+            artn_nperp_limitation=[2, 4, 8, -1],
+        ),
+        displacement=push,
+        max_steps=160,
+        fmax=0.05,
+        seed=7,
+    )
+    assert res.converged is True
+    assert res.curvature < -0.1
+    e_sad = float(res.final_atoms.get_potential_energy())
+    assert e_sad > e_min + 0.1
+    # Fixed slab atoms must not move at all.
+    np.testing.assert_allclose(
+        res.final_atoms.get_positions()[fixed_mask], slab_pos0, atol=1e-12
+    )
+    # Cross-check against ASE FD Hessian at the converged saddle.
+    _, fd_eval, _ = _ase_fd_cartesian_hessian(
+        res.final_atoms, calc, free_mask=~fixed_mask, delta=1e-2
+    )
+    assert fd_eval < -0.1
+    assert res.curvature == pytest.approx(fd_eval, rel=0.1, abs=0.05)
+
+
+def test_artn_config_validation_rejects_invalid_parameters() -> None:
+    from rxnetgen.config import (
+        Config,
+        _validate_saddle_recycling_superbasin_config,
+    )
+
+    cfg = Config()
+    cfg.saddle = SaddleConfig(method="artn")
+    _validate_saddle_recycling_superbasin_config(cfg)
+
+    cfg.saddle = SaddleConfig(method="artn", artn_eigval_thr=0.1)
+    with pytest.raises(ValueError, match="artn_eigval_thr"):
+        _validate_saddle_recycling_superbasin_config(cfg)

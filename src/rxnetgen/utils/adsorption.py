@@ -8,18 +8,22 @@ strictly lazy inside :func:`plot`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from adsorption.base.pipeline import AdsorptionConfigurationPipeline
 from adsorption.filters import GeometryFilter
 from adsorption.generate import AdsorptionConfigurationGenerator, Sampling
-from adsorption.geometry import ExplicitSites, GraphAtomsSites
+from adsorption.geometry import (
+    ExplicitSites,
+    GraphAtomsSites,
+    compute_site_frame,
+    generate_adsorption_poses,
+)
 import numpy as np
 from ase import Atom, Atoms
 from ase.build import molecule
-from graphatoms.geometry import compute_site_frame, generate_adsorption_poses
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from numpy.typing import ArrayLike
 
@@ -43,14 +47,17 @@ _DEFAULT_DISTANCE_LST.flags.writeable = False
 
 def _coerce_host_atoms_and_graph(
     atoms: Atoms | System | Cluster | SysGraph,
+    *,
+    parse_bonds: Mapping[str, Any] | None = None,
 ) -> tuple[Atoms, SysGraph]:
+    bonds_cfg = {"method": "raw"} if parse_bonds is None else dict(parse_bonds)
     if isinstance(atoms, Atoms):
         host_atoms = atoms.copy()
         host_atoms.constraints = None
         host_atoms.calc = None
         host_sys = System.from_ase(
             atoms=host_atoms,
-            parse_bonds={"method": "raw"},
+            parse_bonds=bonds_cfg,
             parse_atoms_is_outer_or_not=False,
         )
         return host_atoms, host_sys
@@ -67,21 +74,22 @@ def _coerce_host_atoms_and_graph(
 
 def _coerce_gas_and_atoms(
     adsorbate: Atoms | Gas | Atom | str,
+    *,
+    parse_bonds: Mapping[str, Any] | None = None,
 ) -> tuple[Gas, Atoms]:
+    bonds_cfg = {"method": "raw"} if parse_bonds is None else dict(parse_bonds)
     if isinstance(adsorbate, Gas):
         gas = adsorbate
     elif isinstance(adsorbate, str):
         try:
             gas = Gas.from_name(adsorbate)
         except Exception:
-            gas = Gas.from_ase(
-                molecule(adsorbate), parse_bonds={"method": "raw"}
-            )
+            gas = Gas.from_ase(molecule(adsorbate), parse_bonds=bonds_cfg)
     elif isinstance(adsorbate, Atom):
         at = Atoms([adsorbate.symbol], positions=[adsorbate.position])
-        gas = Gas.from_ase(at, parse_bonds={"method": "raw"})
+        gas = Gas.from_ase(at, parse_bonds=bonds_cfg)
     elif isinstance(adsorbate, Atoms):
-        gas = Gas.from_ase(adsorbate, parse_bonds={"method": "raw"})
+        gas = Gas.from_ase(adsorbate, parse_bonds=bonds_cfg)
     else:
         raise TypeError(f"Unsupported adsorbate type: {type(adsorbate)}")
     gas_atoms = Atoms(
@@ -131,19 +139,22 @@ def generate_adsorption_candidates(
     nfibonacci: int = 12,
     adsorbate_index: Literal["com"] | int | None = None,
     filter_scale: float = 0.85,
+    parse_bonds: Mapping[str, Any] | None = None,
 ) -> list[np.ndarray]:
-    """Generate clash-screened ``(n_gas, 3)`` poses via ``adsorption >= 0.3.3``.
+    """Generate clash-screened ``(n_gas, 3)`` poses via :mod:`adsorption`.
 
     Builds a single multi-site :class:`AdsorptionConfigurationGenerator` with
     adaptive contact distances on the outward site hemisphere and filters
-    candidates with :class:`GeometryFilter`.  Falls back smoothly to
-    :func:`graphatoms.geometry.generate_adsorption_poses` if an element lacks
-    tabulated Lennard-Jones ``sigma`` parameters.
+    candidates with :class:`GeometryFilter`. Falls back to
+    :func:`adsorption.geometry.generate_adsorption_poses` when a site has no
+    explicit neighbor shell.
     """
     if not cores:
         return []
-    host_atoms, host_sys = _coerce_host_atoms_and_graph(host)
-    gas, gas_atoms = _coerce_gas_and_atoms(adsorbate)
+    host_atoms, host_sys = _coerce_host_atoms_and_graph(
+        host, parse_bonds=parse_bonds
+    )
+    gas, gas_atoms = _coerce_gas_and_atoms(adsorbate, parse_bonds=parse_bonds)
     n_sub = len(host_atoms)
     core_lists = [_coerce_core_indices(c).tolist() for c in cores]
     anchor = _resolve_adsorption_anchor(adsorbate_index)

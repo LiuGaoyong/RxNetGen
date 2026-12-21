@@ -610,7 +610,7 @@ class EventInfo(BaseModel):
     dE: float
 
     def to_dict(self) -> dict[str, float | str | None]:
-        return {k: getattr(self, k) for k in self.__pydantic_fields__}
+        return {k: getattr(self, k) for k in type(self).model_fields}
 
     @property
     def reversed(self) -> Self:

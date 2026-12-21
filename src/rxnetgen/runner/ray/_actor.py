@@ -1007,20 +1007,11 @@ RayNetworkActorHandle = ActorProxy[_RayNetworkActor]
 
 def create_network_actor(config: Config) -> RayNetworkActorHandle:
     """Create the reaction-network actor pinned to the local driver node."""
+    from arrayff.parallel.runtime import create_local_actor
+
     if ray.is_initialized() and hasattr(RayNetworkActor, "options"):
         try:
-            node_id = ray.get_runtime_context().get_node_id()
-            if node_id:
-                from ray.util.scheduling_strategies import (
-                    NodeAffinitySchedulingStrategy,
-                )
-
-                return RayNetworkActor.options(
-                    scheduling_strategy=NodeAffinitySchedulingStrategy(
-                        node_id=node_id,
-                        soft=False,
-                    )
-                ).remote(config)  # type: ignore[return-value]
+            return create_local_actor(RayNetworkActor, config, num_cpus=0)  # type: ignore[return-value]
         except Exception:
             pass
     return RayNetworkActor.remote(config)

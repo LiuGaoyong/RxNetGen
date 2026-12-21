@@ -11,7 +11,7 @@ from omegaconf import MISSING, OmegaConf
 from .atoms import AseReadAtomsConfig, AtomsConfig
 from .atoms import OctahedronAtomsConfig as OctAtomsConfig
 from .bonds import BondsConfig, RawBondsConfig
-from .calculator import CalcConfig, EMTCalcConfig
+from .calculator import ArrayFFCalcConfig, CalcConfig, EMTCalcConfig
 from .calculator import NequipCalcConfig as NequipConfig
 
 CONFIG_DIR = Path(__file__).parent
@@ -46,7 +46,6 @@ class ExplConfig:
     max_ncore_for_surface: int = 3  # 4, 5, 6
     optimization_for_system: bool = True
     surface_only_explore_single_core: bool = True
-    allow_multiple_adsorption: bool = False
     allow_explore_bulk: bool = False
     # < 0 disables IP-SPS; > 0 enables batch-frozen Known-SP IP-SPS (degrees)
     thetacutoff: float = -1
@@ -112,7 +111,7 @@ class EventConfig:
 class SaddleConfig:
     """Saddle-point search backend and algorithm parameters."""
 
-    method: str = "ase_dimer"  # ase_dimer, lanczos, gpr_dimer
+    method: str = "ase_dimer"  # ase_dimer, lanczos, gpr_dimer, artn
     lanczos_max_iter: int = 15
     lanczos_tol: float = 1e-2
     lanczos_fd_step: float = 1e-2  # Angstrom
@@ -125,6 +124,18 @@ class SaddleConfig:
     gpr_max_dof: int = 45  # fallback to Lanczos if 3*n_free > gpr_max_dof
     gpr_length_scale: float = 1.0  # Angstrom
     gpr_noise: float = 1e-5
+    # ARTn (Jay 2020/2022, Poberznik 2024 pARTn) parameters
+    artn_ninit: int = 3  # 0 enables r-ARTn refinement from guessed TS
+    artn_push_step_size: float = 0.2  # Angstrom initial push step
+    artn_eigen_step_size: float = 0.2  # Angstrom max eigenvector push step
+    artn_eigval_thr: float = -0.05  # eV/Angstrom^2 inflection threshold
+    artn_nsmooth: int = 3  # smooth mixing steps (Jay 2020 Eq. 1)
+    artn_neigen: int = 1  # eigenvector pushes per perp-relax macro-step
+    artn_nperp_limitation: list[int] = field(
+        default_factory=lambda: [4, 8, 12, 16, -1]
+    )
+    artn_nnewchance: int = 0  # retries on lost negative curvature
+    artn_etot_diff_limit: float = 0.0  # >0 aborts if dE exceeds limit (eV)
     # Negative-curvature threshold (eV / Angstrom^2) when check_frequency=False
     min_ts_curvature: float = 0.01
 
@@ -291,15 +302,33 @@ def _validate_exploration_and_opt_config(config: Config) -> None:
         raise ValueError("max_times must be >= 0.")
 
 
+def _validate_artn_config(saddle_cfg: Any) -> None:
+    """Validate ARTn parameters inside ``SaddleConfig``."""
+    if int(getattr(saddle_cfg, "artn_ninit", 3)) < 0:
+        raise ValueError("saddle.artn_ninit must be >= 0.")
+    if float(getattr(saddle_cfg, "artn_push_step_size", 0.2)) <= 0.0:
+        raise ValueError("saddle.artn_push_step_size must be positive.")
+    if float(getattr(saddle_cfg, "artn_eigen_step_size", 0.2)) <= 0.0:
+        raise ValueError("saddle.artn_eigen_step_size must be positive.")
+    if float(getattr(saddle_cfg, "artn_eigval_thr", -0.05)) >= 0.0:
+        raise ValueError("saddle.artn_eigval_thr must be negative.")
+    if int(getattr(saddle_cfg, "artn_nsmooth", 3)) < 0:
+        raise ValueError("saddle.artn_nsmooth must be >= 0.")
+    if int(getattr(saddle_cfg, "artn_neigen", 1)) < 1:
+        raise ValueError("saddle.artn_neigen must be >= 1.")
+    if int(getattr(saddle_cfg, "artn_nnewchance", 0)) < 0:
+        raise ValueError("saddle.artn_nnewchance must be >= 0.")
+
+
 def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
     """Validate ``saddle``, ``recycling``, and ``superbasin`` sections."""
     saddle_cfg = getattr(config, "saddle", None)
     if saddle_cfg is not None:
         smethod = str(getattr(saddle_cfg, "method", "ase_dimer")).lower()
-        if smethod not in ("ase_dimer", "lanczos", "gpr_dimer"):
+        if smethod not in ("ase_dimer", "lanczos", "gpr_dimer", "artn"):
             raise ValueError(
                 f"Invalid saddle.method={smethod!r}. "
-                "Choose 'ase_dimer', 'lanczos', or 'gpr_dimer'."
+                "Choose 'ase_dimer', 'lanczos', 'gpr_dimer', or 'artn'."
             )
         trans = str(getattr(saddle_cfg, "lanczos_translator", "lbfgs")).lower()
         if trans not in ("lbfgs", "fire"):
@@ -307,6 +336,7 @@ def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
                 f"Invalid saddle.lanczos_translator={trans!r}. "
                 "Choose 'lbfgs' or 'fire'."
             )
+        _validate_artn_config(saddle_cfg)
 
     rec_cfg = getattr(config, "recycling", None)
     if rec_cfg is not None:
@@ -432,6 +462,7 @@ cs.store(group="atoms", name="atoms_aseread", node=AseReadAtomsConfig)
 cs.store(group="atoms", name="atoms_octahedron", node=OctAtomsConfig)
 cs.store(group="bonds", name="bonds_raw", node=RawBondsConfig)
 cs.store(group="calculator", name="calc_emt", node=EMTCalcConfig)
+cs.store(group="calculator", name="calc_arrayff", node=ArrayFFCalcConfig)
 cs.store(group="calculator", name="calc_nequip", node=NequipConfig)
 
 

@@ -49,14 +49,9 @@ def fast_state_key(
     threshold: int = _FAST_KEY_NATOMS_THRESHOLD,
 ) -> str:
     """Return a graph-invariant state key without O(N^2) BLISS stalls."""
-    try:
-        is_small = len(system) <= int(threshold)
-    except TypeError:
-        is_small = True
-    if is_small:
-        return system.get_key_for_metadata(False)
-    fml = system.symbols.get_chemical_formula("metal")
-    return f"{fml}-wl-{system.hash}"
+    return system.get_key_for_metadata(
+        False, method="auto", wl_threshold=int(threshold)
+    )
 
 
 def _encode_edges_int64(pair: np.ndarray | None) -> np.ndarray:

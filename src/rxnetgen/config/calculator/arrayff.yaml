@@ -1,0 +1,7 @@
+defaults:
+  - calc_arrayff
+
+_target_: arrayff.interfaces.ase.ArrayFFCalculator
+_args_:
+  - lj
+backend: auto

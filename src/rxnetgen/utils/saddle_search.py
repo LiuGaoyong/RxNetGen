@@ -1,4 +1,4 @@
-"""Native minimum-mode saddle-point search backends (Lanczos & GPR-Dimer).
+"""Native minimum-mode saddle-point search backends (Lanczos, GPR-Dimer, ARTn).
 
 Provides a unified entry point :func:`call_saddle_search` returning
 :class:`rxnetgen.utils.asetools.DimerRunResult` for:
@@ -9,6 +9,10 @@ Provides a unified entry point :func:`call_saddle_search` returning
 * ``"gpr_dimer"``: derivative-observation Gaussian Process surrogate guiding
   inner Lanczos steps under trust-radius and force-uncertainty guardrails,
   falling back seamlessly to exact Lanczos when needed.
+* ``"artn"``: Activation-Relaxation Technique nouveau (Jay et al., JCTC 2020;
+  Jay et al., CMS 2022; Poberznik et al., CPC 2024 pARTn) with smooth
+  reorientation, warm-started Lanczos, adaptive eigenvector climbing, and
+  perpendicular FIRE relaxation.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from rxnetgen.utils.asetools import (
 
 __all__ = [
     "DerivativeGP",
+    "call_artn_saddle",
     "call_gpr_dimer_saddle",
     "call_lanczos_saddle",
     "call_saddle_search",
@@ -1391,13 +1396,690 @@ def call_gpr_dimer_saddle(
     )
 
 
+def _artn_build_initial_push(
+    disp_mask: np.ndarray,
+    opt_mask: np.ndarray,
+    free_idx: np.ndarray,
+    natoms: int,
+    *,
+    displacement: np.ndarray | None,
+    push_cone: tuple[np.ndarray, float] | None,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Construct unit initial push vector on ``free_idx`` (global L2 norm)."""
+    d = 3 * len(free_idx)
+    if displacement is not None:
+        arr = np.asarray(displacement, dtype=float)
+        if arr.shape == (natoms, 3):
+            vec = arr[free_idx].reshape(-1).copy()
+        else:
+            vec = arr.reshape(-1).copy()
+        nrm = float(np.linalg.norm(vec))
+        if vec.size == d and nrm > 1e-12:
+            return vec / nrm
+
+    active_push = disp_mask & opt_mask
+    if not bool(np.any(active_push)):
+        active_push = opt_mask.copy()
+    push_rel = np.flatnonzero(active_push[free_idx])
+    full_free = np.zeros((len(free_idx), 3), dtype=float)
+    if push_cone is not None:
+        axis_raw, half_deg = push_cone
+        axis = np.asarray(axis_raw, dtype=float).reshape(3)
+        axis_n = float(np.linalg.norm(axis))
+        if axis_n <= 1e-12:
+            raise ValueError("push_cone axis must be non-zero")
+        axis = axis / axis_n
+        cos_min = float(np.cos(np.deg2rad(float(half_deg))))
+        for idx_r in push_rel.tolist():
+            for _ in range(1000):
+                cand = rng.standard_normal(3)
+                cn = float(np.linalg.norm(cand))
+                if cn > 1e-12 and float(np.dot(cand / cn, axis)) >= cos_min:
+                    full_free[idx_r] = cand / cn
+                    break
+            else:
+                full_free[idx_r] = axis
+    else:
+        full_free[push_rel] = rng.standard_normal((len(push_rel), 3))
+
+    vec = _project_lanczos_translations(
+        full_free.reshape(-1), n_free=len(free_idx), natoms=natoms
+    )
+    nrm = float(np.linalg.norm(vec))
+    if nrm <= 1e-12:
+        vec = rng.standard_normal(d)
+        nrm = float(np.linalg.norm(vec))
+    return vec / max(nrm, 1e-12)
+
+
+def _artn_perp_relax(
+    work: Atoms,
+    calc: Calculator,
+    free_idx: np.ndarray,
+    opt_mask: np.ndarray,
+    d_hat: np.ndarray,
+    *,
+    e_cur: float,
+    f_cur: np.ndarray,
+    cur_curv: float,
+    in_eigen_phase: bool,
+    fmax: float,
+    max_perp: int,
+    max_step: float,
+    record_trajectory: bool,
+    snap_constraints: list[Any],
+    data: list[Atoms],
+) -> tuple[float, np.ndarray, int, bool]:
+    """Perpendicular FIRE relaxation (pARTn Eq. 14 & Sec 9.2.5)."""
+    perp_fire = _FIRETranslator(dt=0.1, dt_max=1.0, max_step=max_step)
+    steps_used = 0
+    converged = False
+    for _ in range(max_perp):
+        f_free = f_cur[free_idx].reshape(-1)
+        f_par_s = float(np.dot(f_free, d_hat))
+        f_perp = f_free - f_par_s * d_hat
+        norm_perp = float(np.linalg.norm(f_perp))
+        norm_par = abs(f_par_s)
+        if in_eigen_phase and cur_curv < 0.0:
+            if _free_fmax(f_cur, opt_mask) <= fmax:
+                converged = True
+                break
+            # Jay 2022 Sec 2.4 & pARTn Sec 9.2.5: stop once F_perp < F_par
+            if norm_perp < norm_par:
+                break
+        elif norm_perp <= 1e-10:
+            break
+
+        if perp_fire._v is not None:
+            perp_fire._v = (
+                perp_fire._v - float(np.dot(perp_fire._v, d_hat)) * d_hat
+            )
+        x_free = work.positions[free_idx].reshape(-1)
+        dx_perp = perp_fire.step(x_free, f_perp)
+        dx_perp = dx_perp - float(np.dot(dx_perp, d_hat)) * d_hat
+        work.positions[free_idx] = (x_free + dx_perp).reshape(-1, 3)
+        e_cur, f_cur = _eval_energy_forces(work, calc)
+        steps_used += 1
+        if record_trajectory:
+            data.append(
+                _snapshot_atoms(
+                    work,
+                    e_cur,
+                    f_cur,
+                    cur_curv,
+                    constraints=snap_constraints,
+                )
+            )
+    if (
+        not converged
+        and in_eigen_phase
+        and cur_curv < 0.0
+        and _free_fmax(f_cur, opt_mask) <= fmax
+    ):
+        converged = True
+    return e_cur, f_cur, steps_used, converged
+
+
+def _artn_choose_push(
+    f_free: np.ndarray,
+    r_init: np.ndarray,
+    cur_mode: np.ndarray | None,
+    free_idx: np.ndarray,
+    *,
+    in_eigen_phase: bool,
+    cur_curv: float,
+    push_step: float,
+    eigen_step: float,
+    nsmooth: int,
+    ismooth: int,
+    neigen: int,
+    ieigen_macro: int,
+    nperp_seq: list[int],
+) -> tuple[np.ndarray | None, float, int, int, int, int]:
+    """Compute push direction, step length, count, and perp-relax limit."""
+    if not in_eigen_phase:
+        return r_init, push_step, 1, nperp_seq[0], ismooth, ieigen_macro
+
+    assert cur_mode is not None
+    e_m = cur_mode[free_idx].reshape(-1).copy()
+    em_n = float(np.linalg.norm(e_m))
+    if em_n <= 1e-12:
+        return None, 0.0, 0, 0, ismooth, ieigen_macro
+    e_m /= em_n
+
+    if nsmooth > 0 and ismooth < nsmooth:
+        ismooth += 1
+        if float(np.dot(e_m, r_init)) < 0.0:
+            e_m = -e_m
+        eta = float(ismooth) / float(nsmooth)
+        d_vec = (1.0 - eta) * r_init + eta * e_m
+        dn = float(np.linalg.norm(d_vec))
+        d_hat = (d_vec / dn) if dn > 1e-12 else e_m
+        f_par = float(np.dot(f_free, d_hat))
+        if f_par > 0.0:
+            d_hat = -d_hat
+            f_par = -f_par
+        dr = min(eigen_step, abs(f_par) / max(abs(cur_curv), 0.5))
+        if dr < 1e-8:
+            dr = min(eigen_step, push_step)
+    else:
+        f_par = float(np.dot(f_free, e_m))
+        if f_par > 0.0:
+            e_m = -e_m
+            f_par = -f_par
+        d_hat = e_m
+        dr = min(eigen_step, abs(f_par) / max(abs(cur_curv), 0.5))
+
+    lim_idx = min(1 + ieigen_macro, len(nperp_seq) - 1)
+    perp_lim = nperp_seq[lim_idx]
+    return d_hat, dr, neigen, perp_lim, ismooth, ieigen_macro + 1
+
+
+def _artn_apply_pushes(
+    work: Atoms,
+    calc: Calculator,
+    free_idx: np.ndarray,
+    opt_mask: np.ndarray,
+    d_hat: np.ndarray,
+    dr: float,
+    *,
+    n_pushes: int,
+    max_remaining: int,
+    in_eigen_phase: bool,
+    cur_curv: float,
+    eigen_step: float,
+    fmax: float,
+    e_cur: float,
+    f_cur: np.ndarray,
+    record_trajectory: bool,
+    snap_constraints: list[Any],
+    data: list[Atoms],
+) -> tuple[np.ndarray, float, np.ndarray, int, bool]:
+    """Apply ``n_pushes`` uphill displacements along ``d_hat``."""
+    steps_used = 0
+    converged = False
+    for push_i in range(n_pushes):
+        if steps_used >= max_remaining:
+            break
+        if push_i > 0 and in_eigen_phase:
+            f_free = f_cur[free_idx].reshape(-1)
+            f_par = float(np.dot(f_free, d_hat))
+            if f_par > 0.0:
+                d_hat = -d_hat
+                f_par = -f_par
+            dr = min(eigen_step, abs(f_par) / max(abs(cur_curv), 0.5))
+        if dr > 0.0:
+            work.positions[free_idx] = (
+                work.positions[free_idx].reshape(-1) + dr * d_hat
+            ).reshape(-1, 3)
+            e_cur, f_cur = _eval_energy_forces(work, calc)
+            steps_used += 1
+            if record_trajectory:
+                data.append(
+                    _snapshot_atoms(
+                        work,
+                        e_cur,
+                        f_cur,
+                        cur_curv,
+                        constraints=snap_constraints,
+                    )
+                )
+            if (
+                in_eigen_phase
+                and cur_curv < 0.0
+                and _free_fmax(f_cur, opt_mask) <= fmax
+            ):
+                converged = True
+                break
+    return d_hat, e_cur, f_cur, steps_used, converged
+
+
+def _artn_eval_lanczos_stage(
+    work: Atoms,
+    calc: Calculator,
+    opt_mask: np.ndarray,
+    free_idx: np.ndarray,
+    cur_mode: np.ndarray | None,
+    f_cur: np.ndarray,
+    *,
+    in_eigen_phase: bool,
+    eigval_thr: float,
+    nnewchance: int,
+    inewchance: int,
+    lanczos_fd_step: float,
+    lanczos_max_iter: int,
+    lanczos_tol: float,
+    rng: np.random.Generator,
+) -> tuple[float, np.ndarray, int, bool]:
+    """Run warm-started Lanczos with optional ``nnewchance`` recovery."""
+    lanc_init = (
+        cur_mode
+        if cur_mode is not None
+        else rng.standard_normal(3 * len(free_idx))
+    )
+    cur_curv, cur_mode_new, _ = lanczos_min_mode(
+        work,
+        calc,
+        opt_mask,
+        init_vec=lanc_init,
+        f0=f_cur,
+        fd_step=lanczos_fd_step,
+        max_iter=lanczos_max_iter,
+        tol=lanczos_tol,
+    )
+    lost_neg_curv = False
+    if in_eigen_phase and cur_curv >= 0.0:
+        while inewchance < nnewchance and cur_curv >= 0.0:
+            inewchance += 1
+            cur_curv, cur_mode_new, _ = lanczos_min_mode(
+                work,
+                calc,
+                opt_mask,
+                init_vec=rng.standard_normal(3 * len(free_idx)),
+                f0=f_cur,
+                fd_step=lanczos_fd_step,
+                max_iter=lanczos_max_iter,
+                tol=lanczos_tol,
+            )
+        if cur_curv >= 0.0:
+            lost_neg_curv = True
+    _ = eigval_thr
+    return cur_curv, cur_mode_new, inewchance, lost_neg_curv
+
+
+def _artn_normalize_init_mode(
+    init_mode: np.ndarray | None,
+    free_idx: np.ndarray,
+    natoms: int,
+) -> np.ndarray | None:
+    if init_mode is None:
+        return None
+    m_arr = np.asarray(init_mode, dtype=float)
+    if m_arr.shape != (natoms, 3):
+        return None
+    m_free = m_arr[free_idx].reshape(-1)
+    mn = float(np.linalg.norm(m_free))
+    if mn <= 1e-12:
+        return None
+    out = np.zeros((natoms, 3), dtype=float)
+    out[free_idx] = (m_free / mn).reshape(-1, 3)
+    return out
+
+
+def _artn_check_ip_sps(
+    work_pos: np.ndarray,
+    init_pos: np.ndarray,
+    disp_mask: np.ndarray,
+    cur_mode: np.ndarray | None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
+    *,
+    n_steps: int,
+    ip_sps_interval: int,
+    neg_curv_streak: int,
+    ip_sps_min_neg_steps: int,
+    cos_thresh: float,
+    ip_sps_min_disp: float,
+    ip_sps_mode_cos_min: float,
+    audit_no_ip_sps: bool,
+    audit_candidate_hash: str | None,
+    early_angle_deg: float | None,
+) -> tuple[str | None, float | None, str | None, bool]:
+    if (
+        known_sps is None
+        or ip_sps_interval <= 0
+        or (n_steps % ip_sps_interval != 0)
+        or neg_curv_streak < ip_sps_min_neg_steps
+    ):
+        return None, early_angle_deg, audit_candidate_hash, False
+    m_hash, m_ang = _check_ip_sps_match(
+        work_pos,
+        init_pos,
+        disp_mask,
+        cur_mode,
+        known_sps,
+        cos_thresh=cos_thresh,
+        ip_sps_min_disp=ip_sps_min_disp,
+        ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+    )
+    if m_hash is None:
+        return None, early_angle_deg, audit_candidate_hash, False
+    if audit_no_ip_sps:
+        if audit_candidate_hash is None:
+            return None, m_ang, m_hash, False
+        return None, early_angle_deg, audit_candidate_hash, False
+    return m_hash, m_ang, audit_candidate_hash, True
+
+
+def _finalize_artn_saddle(
+    work: Atoms,
+    calc: Calculator,
+    opt_mask: np.ndarray,
+    free_idx: np.ndarray,
+    *,
+    e_cur: float,
+    f_cur: np.ndarray,
+    cur_curv: float,
+    cur_mode: np.ndarray | None,
+    converged: bool,
+    fmax: float,
+    lanczos_fd_step: float,
+    lanczos_max_iter: int,
+    lanczos_tol: float,
+    snap_constraints: list[Any],
+    data: list[Atoms],
+    record_trajectory: bool,
+) -> tuple[bool, float, np.ndarray | None, Atoms, list[Atoms]]:
+    """Refresh saddle curvature at final geometry and assemble trajectory."""
+    if converged and free_idx.size > 0:
+        cur_curv, cur_mode, _ = lanczos_min_mode(
+            work,
+            calc,
+            opt_mask,
+            init_vec=cur_mode,
+            f0=f_cur,
+            fd_step=float(lanczos_fd_step),
+            max_iter=int(lanczos_max_iter),
+            tol=float(lanczos_tol),
+        )
+        converged = bool(
+            cur_curv < 0.0 and _free_fmax(f_cur, opt_mask) <= float(fmax)
+        )
+    final_atoms = _snapshot_atoms(
+        work, e_cur, f_cur, cur_curv, constraints=snap_constraints
+    )
+    if record_trajectory and data:
+        data[-1] = final_atoms
+    traj = [data[0], final_atoms] if not record_trajectory else data
+    return converged, float(cur_curv), cur_mode, final_atoms, traj
+
+
+def call_artn_saddle(
+    atoms: Atoms,
+    calc: Calculator,
+    *,
+    fmax: float = 0.05,
+    max_steps: int = 200,
+    step_distance: float = 0.2,
+    parse_mask_from_atoms: bool = True,
+    mask: list[bool] | np.ndarray | None = None,
+    displacement: np.ndarray | None = None,
+    apply_displacement: bool = True,
+    init_mode: np.ndarray | None = None,
+    push_cone: tuple[np.ndarray, float] | None = None,
+    seed: int | None = None,
+    lanczos_max_iter: int = 16,
+    lanczos_tol: float = 1e-2,
+    lanczos_fd_step: float = 1e-2,
+    artn_ninit: int = 3,
+    artn_push_step_size: float | None = None,
+    artn_eigen_step_size: float = 0.2,
+    artn_eigval_thr: float = -0.05,
+    artn_nsmooth: int = 3,
+    artn_neigen: int = 1,
+    artn_nperp_limitation: tuple[int, ...] | list[int] = (4, 8, 12, 16, -1),
+    artn_nnewchance: int = 0,
+    artn_etot_diff_limit: float = 0.0,
+    record_trajectory: bool = True,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    ip_sps_interval: int = 0,
+    ip_sps_min_disp: float = 0.2,
+    ip_sps_angle_deg: float = 5.0,
+    ip_sps_min_neg_steps: int = 2,
+    ip_sps_mode_cos_min: float = 0.9,
+    audit_no_ip_sps: bool = False,
+    **_: Any,
+) -> DimerRunResult:
+    """Activation-Relaxation Technique nouveau (ARTn / r-ARTn) saddle search.
+
+    Implements the authoritative algorithm of Jay et al. (JCTC 2020, CMS 2022)
+    and Poberznik et al. (CPC 2024, pARTn).
+    """
+    disp_mask, opt_mask, snap_constraints = _resolve_saddle_masks(
+        atoms, parse_mask_from_atoms=parse_mask_from_atoms, mask=mask
+    )
+    free_idx = np.flatnonzero(opt_mask)
+    natoms = len(atoms)
+    if free_idx.size == 0:
+        raise ValueError("ARTn saddle search requires at least one free atom.")
+
+    rng = np.random.default_rng(seed)
+    push_step = (
+        float(step_distance)
+        if artn_push_step_size is None
+        else float(artn_push_step_size)
+    )
+    eigen_step = float(artn_eigen_step_size)
+    eigval_thr = float(artn_eigval_thr)
+    nsmooth = max(0, int(artn_nsmooth))
+    neigen = max(1, int(artn_neigen))
+    nperp_seq = (
+        [int(v) for v in artn_nperp_limitation]
+        if artn_nperp_limitation
+        else [4, 8, 12, 16, -1]
+    )
+    nnewchance = max(0, int(artn_nnewchance))
+    etot_limit = float(artn_etot_diff_limit)
+    effective_ninit = 0 if not apply_displacement else max(0, int(artn_ninit))
+
+    r_init = _artn_build_initial_push(
+        disp_mask,
+        opt_mask,
+        free_idx,
+        natoms,
+        displacement=displacement,
+        push_cone=push_cone,
+        rng=rng,
+    )
+
+    work = atoms.copy()
+    work.constraints = []
+    init_pos = work.get_positions().copy()
+    cur_mode = _artn_normalize_init_mode(init_mode, free_idx, natoms)
+
+    cos_thresh = float(np.cos(np.deg2rad(float(ip_sps_angle_deg))))
+    n_steps = 0
+    converged = False
+    cur_curv = 0.0
+    in_eigen_phase = False
+    ismooth = 0
+    ieigen_macro = 0
+    inewchance = 0
+    neg_curv_streak = 0
+    early_matched_hash: str | None = None
+    early_angle_deg: float | None = None
+    audit_candidate_hash: str | None = None
+    data: list[Atoms] = []
+
+    with _count_calculator_calls(calc) as force_calls:
+        e_cur, f_cur = _eval_energy_forces(work, calc)
+        e_init = e_cur
+        data.append(
+            _snapshot_atoms(
+                work, e_cur, f_cur, cur_curv, constraints=snap_constraints
+            )
+        )
+
+        macro_iter = 0
+        while n_steps < int(max_steps) and not converged:
+            if etot_limit > 0.0 and (e_cur - e_init) > etot_limit:
+                break
+
+            if macro_iter >= effective_ninit:
+                (
+                    cur_curv,
+                    cur_mode,
+                    inewchance,
+                    lost_neg_curv,
+                ) = _artn_eval_lanczos_stage(
+                    work,
+                    calc,
+                    opt_mask,
+                    free_idx,
+                    cur_mode,
+                    f_cur,
+                    in_eigen_phase=in_eigen_phase,
+                    eigval_thr=eigval_thr,
+                    nnewchance=nnewchance,
+                    inewchance=inewchance,
+                    lanczos_fd_step=lanczos_fd_step,
+                    lanczos_max_iter=lanczos_max_iter,
+                    lanczos_tol=lanczos_tol,
+                    rng=rng,
+                )
+                neg_curv_streak = neg_curv_streak + 1 if cur_curv < 0.0 else 0
+                if lost_neg_curv:
+                    break
+                if cur_curv < eigval_thr:
+                    if not in_eigen_phase:
+                        in_eigen_phase = True
+                        ismooth = 0
+                        ieigen_macro = 0
+                    if _free_fmax(f_cur, opt_mask) <= fmax:
+                        converged = True
+                        break
+
+            (
+                d_hat,
+                dr,
+                n_pushes,
+                perp_lim,
+                ismooth,
+                ieigen_macro,
+            ) = _artn_choose_push(
+                f_cur[free_idx].reshape(-1),
+                r_init,
+                cur_mode,
+                free_idx,
+                in_eigen_phase=in_eigen_phase,
+                cur_curv=cur_curv,
+                push_step=push_step,
+                eigen_step=eigen_step,
+                nsmooth=nsmooth,
+                ismooth=ismooth,
+                neigen=neigen,
+                ieigen_macro=ieigen_macro,
+                nperp_seq=nperp_seq,
+            )
+            if d_hat is None:
+                break
+            if in_eigen_phase:
+                cur_mode = np.zeros((natoms, 3), dtype=float)
+                cur_mode[free_idx] = d_hat.reshape(-1, 3)
+
+            d_hat, e_cur, f_cur, used_p, converged = _artn_apply_pushes(
+                work,
+                calc,
+                free_idx,
+                opt_mask,
+                d_hat,
+                dr,
+                n_pushes=n_pushes,
+                max_remaining=int(max_steps) - n_steps,
+                in_eigen_phase=in_eigen_phase,
+                cur_curv=cur_curv,
+                eigen_step=eigen_step,
+                fmax=fmax,
+                e_cur=e_cur,
+                f_cur=f_cur,
+                record_trajectory=record_trajectory,
+                snap_constraints=snap_constraints,
+                data=data,
+            )
+            n_steps += used_p
+
+            if not converged and n_steps < int(max_steps):
+                rem = int(max_steps) - n_steps
+                max_perp = rem if perp_lim < 0 else min(perp_lim, rem)
+                e_cur, f_cur, used_r, converged = _artn_perp_relax(
+                    work,
+                    calc,
+                    free_idx,
+                    opt_mask,
+                    d_hat,
+                    e_cur=e_cur,
+                    f_cur=f_cur,
+                    cur_curv=cur_curv,
+                    in_eigen_phase=in_eigen_phase,
+                    fmax=fmax,
+                    max_perp=max_perp,
+                    max_step=max(push_step, eigen_step),
+                    record_trajectory=record_trajectory,
+                    snap_constraints=snap_constraints,
+                    data=data,
+                )
+                n_steps += used_r
+
+            if not converged:
+                (
+                    early_matched_hash,
+                    early_angle_deg,
+                    audit_candidate_hash,
+                    should_stop,
+                ) = _artn_check_ip_sps(
+                    work.positions,
+                    init_pos,
+                    disp_mask,
+                    cur_mode,
+                    known_sps,
+                    n_steps=n_steps,
+                    ip_sps_interval=ip_sps_interval,
+                    neg_curv_streak=neg_curv_streak,
+                    ip_sps_min_neg_steps=ip_sps_min_neg_steps,
+                    cos_thresh=cos_thresh,
+                    ip_sps_min_disp=ip_sps_min_disp,
+                    ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+                    audit_no_ip_sps=audit_no_ip_sps,
+                    audit_candidate_hash=audit_candidate_hash,
+                    early_angle_deg=early_angle_deg,
+                )
+                if should_stop:
+                    break
+
+            macro_iter += 1
+
+        converged, cur_curv, cur_mode, final_atoms, traj = (
+            _finalize_artn_saddle(
+                work,
+                calc,
+                opt_mask,
+                free_idx,
+                e_cur=e_cur,
+                f_cur=f_cur,
+                cur_curv=cur_curv,
+                cur_mode=cur_mode,
+                converged=converged,
+                fmax=float(fmax),
+                lanczos_fd_step=float(lanczos_fd_step),
+                lanczos_max_iter=int(lanczos_max_iter),
+                lanczos_tol=float(lanczos_tol),
+                snap_constraints=snap_constraints,
+                data=data,
+                record_trajectory=record_trajectory,
+            )
+        )
+
+    return DimerRunResult(
+        trajectory=traj,
+        final_atoms=final_atoms,
+        converged=bool(converged),
+        eigenmode=cur_mode,
+        curvature=float(cur_curv),
+        n_steps=n_steps,
+        n_force_calls=force_calls[0],
+        early_matched_hash=early_matched_hash,
+        early_angle_deg=early_angle_deg,
+        audit_candidate_hash=audit_candidate_hash,
+    )
+
+
 def call_saddle_search(
     atoms: Atoms,
     calc: Calculator,
     saddle_cfg: SaddleConfig | Any | None = None,
     **kwargs: Any,
 ) -> DimerRunResult:
-    """Dispatch saddle search to ase_dimer, lanczos, or gpr_dimer."""
+    """Dispatch saddle search to ase_dimer, lanczos, gpr_dimer, or artn."""
     cfg = saddle_cfg if saddle_cfg is not None else SaddleConfig()
     method = str(getattr(cfg, "method", "ase_dimer")).lower()
     if method == "ase_dimer":
@@ -1441,7 +2123,31 @@ def call_saddle_search(
             gpr_noise=float(getattr(cfg, "gpr_noise", 1e-5)),
             **kwargs,
         )
+    if method == "artn":
+        return call_artn_saddle(
+            atoms=atoms,
+            calc=calc,
+            lanczos_max_iter=int(getattr(cfg, "lanczos_max_iter", 15)),
+            lanczos_tol=float(getattr(cfg, "lanczos_tol", 1e-2)),
+            lanczos_fd_step=float(getattr(cfg, "lanczos_fd_step", 1e-2)),
+            artn_ninit=int(getattr(cfg, "artn_ninit", 3)),
+            artn_push_step_size=float(getattr(cfg, "artn_push_step_size", 0.2)),
+            artn_eigen_step_size=float(
+                getattr(cfg, "artn_eigen_step_size", 0.2)
+            ),
+            artn_eigval_thr=float(getattr(cfg, "artn_eigval_thr", -0.05)),
+            artn_nsmooth=int(getattr(cfg, "artn_nsmooth", 3)),
+            artn_neigen=int(getattr(cfg, "artn_neigen", 1)),
+            artn_nperp_limitation=list(
+                getattr(cfg, "artn_nperp_limitation", [4, 8, 12, 16, -1])
+            ),
+            artn_nnewchance=int(getattr(cfg, "artn_nnewchance", 0)),
+            artn_etot_diff_limit=float(
+                getattr(cfg, "artn_etot_diff_limit", 0.0)
+            ),
+            **kwargs,
+        )
     raise ValueError(
         f"Unknown saddle.method={method!r}. "
-        "Choose 'ase_dimer', 'lanczos', or 'gpr_dimer'."
+        "Choose 'ase_dimer', 'lanczos', 'gpr_dimer', or 'artn'."
     )

@@ -251,7 +251,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             for graph_key in db:
                 if graph_key not in db_res:
                     graph = db.get_graph(graph_key, cls=SysGraph)
-                    db_res._save(graph_key, graph)
+                    db_res.put(graph_key, graph)
 
         cls._merge_network_table_and_equiv(result, network)
 
@@ -1576,7 +1576,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 # ===========================================
                 print(self.__metadata.table.dataframe)
                 # pop metadata from the table
-                for k in self.__metadata.table.__pydantic_fields__:
+                for k in type(self.__metadata.table).model_fields:
                     v = getattr(self.__metadata.table, k)
                     if isinstance(v, list):
                         v.pop(-1)

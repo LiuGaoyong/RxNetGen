@@ -24,6 +24,7 @@ RxNetGen discovers surface reactions, bulk diffusion events, adsorption, and des
   - `ase_dimer` (default): ASE `DimerControl` + `MinModeAtoms`.
   - `lanczos`: pure NumPy/SciPy matrix-free Lanczos minimum-mode search with L-BFGS or FIRE translation.
   - `gpr_dimer`: derivative-enhanced Gaussian Process (GP) surrogate saddle search with exact-PES verification, trust-radius / uncertainty guardrails, and automatic Lanczos fallback for large active subspaces (`saddle.gpr_max_dof`).
+  - `artn`: Activation-Relaxation Technique nouveau (ARTn / r-ARTn, Jay et al. 2020/2022, Poberžnik et al. 2024 pARTn) with smooth reorientation, warm-started Lanczos, adaptive eigenvector climbing, and progressive perpendicular FIRE relaxation.
 - **Local approximation guardrails & on-demand saddle recycling (`recycling.*`, `geometry.steric_clash_*`)**:
   - Pre-BKL steric clash filtering (`geometry.steric_clash_check`) drops candidate Kabsch-mapped events that collide with surrounding atoms.
   - On-demand local saddle recycling (`recycling.mode`: `off | rmsd_triggered | top_k | all`) re-converges matched saddle points in the current system environment and corrects rates via a thermodynamic-cycle electronic shift (or full local harmonic vibrations with `recycling.recompute_vib=true`), backed by an LRU cache.
@@ -117,7 +118,7 @@ uv run rxnetgen-run \
 | `event.check_frequency` | `true` | Compute/validate vibrational frequencies (`false` uses force + curvature checks). |
 | `event.prefactor_mode` | `harmonic_tst` | `harmonic_tst`, `fixed`, `lazy_harmonic`, or `vineyard`. |
 | `event.default_prefactor` | `1e13` | Constant prefactor ($\text{s}^{-1}$) for `fixed` (and unvibrated fallback). |
-| `saddle.method` | `ase_dimer` | Saddle search backend: `ase_dimer`, `lanczos`, or `gpr_dimer`. |
+| `saddle.method` | `ase_dimer` | Saddle search backend: `ase_dimer`, `lanczos`, `gpr_dimer`, or `artn`. |
 | `saddle.lanczos_translator` | `lbfgs` | Translation optimizer for Lanczos/GPR-Dimer: `lbfgs` or `fire`. |
 | `saddle.gpr_max_dof` | `45` | Max free DOFs (`3 * n_free`) for GP surrogate before auto-falling back to Lanczos. |
 | `geometry.steric_clash_check` | `false` | Filter Kabsch-applied match rows that produce short atomic contacts. |
@@ -143,8 +144,7 @@ src/rxnetgen/
 │   ├── common/   # RunnerABC, orchestrator, task helpers (_helper.py, _helper_tasks.py), _recycling.py
 │   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
 │   ├── exploration.py, otfkmc.py, rxngen.py   # Local runners used by `rxnetgen-run`
-│   ├── ray/      # Ray-native runners (single-writer RayNetworkActor + RayComputeWorkerPool)
-│   └── v2/, general/   # Deprecated import aliases
+│   └── ray/      # Ray-native runners (single-writer RayNetworkActor + RayComputeWorkerPool)
 └── utils/        # asetools (opt/dimer/NEB/vib), saddle_search (Lanczos & GPR-Dimer), adsorption, aseqhull
 tests/
 ├── unit/         # pytest unit & integration suite (`testpaths`)
@@ -168,6 +168,16 @@ uv run pytest tests/unit/test_runner_ray_actor.py
 uv run pytest tests/unit/test_runner_ray_integration.py
 uv run ray stop --force
 ```
+
+## Version Compatibility
+
+`RxNetGen` depends on [`adsorption`](https://pypi.org/project/adsorption/#history), [`graphatoms`](https://pypi.org/project/graphatoms/#history), and [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/rxnetgen/#history) version combinations:
+
+| [`rxnetgen`](https://pypi.org/project/rxnetgen/#history) | Python | [`adsorption`](https://pypi.org/project/adsorption/#history) | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `>0.0.2` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>0.3.3` (`HEAD`) | `>4.1.0` (`HEAD`) | `>0.3.0` (`HEAD`) | Delegates parallel/opt to `arrayff`, adsorption poses to `adsorption`, public `graphatoms` APIs, `calculator=arrayff` preset |
+| `0.0.2` (Latest PyPI) | `3.12 - 3.13` | `0.3.3` | `4.1.0` | `0.2.0 - 0.3.0` | First release depending on `adsorption>=0.3.3` and `graphatoms>=4.1.0` (`arrayff` pulled transitively) |
+| `0.0.1` | `3.12 - 3.13` | — | `3.0.0 - 3.1.1` | `0.0.1 - 0.1.0` (`graphatoms>=3.1`) | Initial release (no `adsorption` dependency); incompatible with `graphatoms>=4.0` |
 
 ## License
 

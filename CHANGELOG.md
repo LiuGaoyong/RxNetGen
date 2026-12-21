@@ -3,7 +3,23 @@
 All notable releases of `rxnetgen` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/rxnetgen/#history).
 
-## [0.0.2] - Unreleased
+## [Unreleased]
+
+### Added
+
+- Added Hydra calculator preset `calculator=arrayff` (`ArrayFFCalcConfig` / `config/calculator/arrayff.yaml`) and declared explicit `arrayff>=0.2` dependency.
+- Added authoritative ARTn / r-ARTn saddle-point search backend (`saddle.method="artn"`, `call_artn_saddle`) implementing Jay et al. (*JCTC* 2020, *CMS* 2022) and Poberžnik et al. (*CPC* 2024 pARTn): isotropic/cone/guess harmonic-basin escape, warm-started Lanczos, smooth linear reorientation, adaptive eigenvector climbing, progressive perpendicular FIRE relaxation, and IP-SPS early pruning.
+
+### Changed
+
+- Delegated `rxnetgen.parallel` executors, thread pinning, Ray runtime initialization, worker slot budgeting, local actor placement, and POSIX `SharedSystemHandle` to `arrayff.parallel`.
+- Replaced all private `GraphAtoms` calls (`_get_neighbor_igraph`, `_save`, manual SHM reflection, manual WL state keys, custom algorithm selector) with official public `GraphAtoms` APIs (`get_neighbors(hop=...)`, `DatabaseABC.put`, `to_array_bundle`/`from_array_bundle`, `get_key_for_metadata(..., method="auto")`, `select_subgraph_algorithm`).
+- Consolidated `rxnetgen.utils.adsorption` fallback onto `adsorption.geometry.{compute_site_frame, generate_adsorption_poses}` and delegated `asetools.call_optimization` to `arrayff.optimize.call_optimization`.
+- Removed dead code (`runner/_compat.py`, `RecorderV2`, unused `allow_multiple_adsorption`), synchronized `__version__ = "0.0.2"`, and updated `model_fields` usage for Pydantic v2.11+.
+
+## [0.0.2] - 2026-12-21
+
+- **PyPI**: <https://pypi.org/project/rxnetgen/0.0.2/>
 
 ### Breaking changes
 
@@ -73,7 +89,8 @@ Initial public release of `rxnetgen` on PyPI:
 
 | Version | Release date (PyPI) |
 | ------- | ------------------- |
+| [0.0.2] | 2026-12-21          |
 | [0.0.1] | 2026-10-30          |
 
-[0.0.2]: https://github.com/LiuGaoyong/RxNetGen/compare/v0.0.1...HEAD
+[0.0.2]: https://pypi.org/project/rxnetgen/0.0.2/
 [0.0.1]: https://pypi.org/project/rxnetgen/0.0.1/

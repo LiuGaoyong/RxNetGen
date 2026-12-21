@@ -428,11 +428,11 @@ def simplify_rtgp_graphs(
             "bonding between R and P."
         )
 
-    sub1_r = r._get_neighbor_igraph(moved, hop=env_hop)
-    sub1_p = p._get_neighbor_igraph(moved, hop=env_hop)
+    sub1_r = r.get_neighbors(moved, hop=env_hop)
+    sub1_p = p.get_neighbors(moved, hop=env_hop)
     sub1 = np.setdiff1d(np.append(sub1_r, sub1_p), gas_moved)
     if t is not None:
-        sub1_t = t._get_neighbor_igraph(moved, hop=env_hop)
+        sub1_t = t.get_neighbors(moved, hop=env_hop)
         sub1 = np.setdiff1d(np.append(sub1, sub1_t), gas_moved)
 
     radius = max(1e-6, float(env_radius))

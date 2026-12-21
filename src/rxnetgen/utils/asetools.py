@@ -252,43 +252,20 @@ def call_optimization(
     assert method in OPTIMIZE_METHODS, (
         f"Method {method} not found in `ase.optimize`."
     )
-    OPT_CLS: type[Optimizer] = OPTIMIZE_METHODS[method]
-    result_lst: list[Atoms] = []
-    converged = False
+    from arrayff.optimize import call_optimization as _arrayff_call_optimization
 
-    # NOTE: `atoms` can also be an `ase.mep.neb.BaseNEB` (see `call_neb`).
-    # It is optimized like an `Atoms`, but it only provides the
-    # `get_positions()` method instead of the `positions` attribute, and each
-    # image already owns its own calculator.
-    if not isinstance(atoms, BaseNEB):
-        atoms.calc = calc
-        atoms.calc.reset()
-    optimizer: Optimizer = OPT_CLS(
+    res = _arrayff_call_optimization(
         atoms,
+        None if isinstance(atoms, BaseNEB) else calc,
+        method=method,
+        max_steps=int(max_steps),
+        fmax=float(fmax),
+        logfile=logfile,
         trajectory=trajectory,
         append_trajectory=append_trajectory,
-        logfile=logfile,
+        record_trajectory=record_trajectory,
     )
-    if record_trajectory:
-        optimizer.attach(
-            _trajectory_record,
-            container=result_lst,
-            object=optimizer,
-            interval=1,
-        )
-    try:
-        for converged in optimizer.irun(fmax=fmax, steps=max_steps):
-            positions: np.ndarray = atoms.get_positions()  # type: ignore
-            if np.any(np.isinf(positions)) or np.any(np.isnan(positions)):
-                raise RuntimeError(_ERR_MSG)
-            if converged:
-                break
-    except RuntimeError as e:
-        converged = False
-        raise e
-    if not record_trajectory or len(result_lst) == 0:
-        _trajectory_record(container=result_lst, object=optimizer)
-    return result_lst, bool(converged)
+    return res.lst, res.converged
 
 
 @dc.dataclass
