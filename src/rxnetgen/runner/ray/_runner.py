@@ -104,24 +104,31 @@ class RayRunnerBase:
     #                        initialization
     # ------------------------------------------------------------------
     def _init_ray(self) -> None:
+        from arrayff.parallel.runtime import ensure_ray_initialized
+
         if ray.is_initialized():
             return
         pworkers = int(self.config.parallel_workers)
-        init_kwargs: dict[str, Any] = {
-            "ignore_reinit_error": True,
-        }
-        if "RAY_ADDRESS" not in os.environ:
-            if "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ:
-                os.environ["RAY_ENABLE_UV_RUN_RUNTIME_ENV"] = "0"
-                with contextlib.suppress(Exception):
-                    from ray._private import ray_constants
-
-                    ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV = False
-            init_kwargs["num_cpus"] = None if pworkers <= 0 else pworkers
-            if "RXNETGEN_RAY_DASHBOARD" not in os.environ:
-                init_kwargs["include_dashboard"] = False
-        ray.init(**init_kwargs)
-        self._started_ray = True
+        addr = os.environ.get("RAY_ADDRESS")
+        include_dash = (
+            False
+            if (addr is None and "RXNETGEN_RAY_DASHBOARD" not in os.environ)
+            else None
+        )
+        started = ensure_ray_initialized(
+            address=addr,
+            num_cpus=(
+                None if (addr is not None or pworkers <= 0) else pworkers
+            ),
+            include_dashboard=include_dash,
+            disable_uv_runtime_env=(
+                "RAY_ENABLE_UV_RUN_RUNTIME_ENV" not in os.environ
+            ),
+            ignore_reinit_error=True,
+            install_hint="pip install 'rxnetgen[ray]'",
+        )
+        if started:
+            self._started_ray = True
 
     @property
     def actor(self) -> RayNetworkActorHandle:

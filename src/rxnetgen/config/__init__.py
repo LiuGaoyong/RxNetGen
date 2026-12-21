@@ -11,7 +11,7 @@ from omegaconf import MISSING, OmegaConf
 from .atoms import AseReadAtomsConfig, AtomsConfig
 from .atoms import OctahedronAtomsConfig as OctAtomsConfig
 from .bonds import BondsConfig, RawBondsConfig
-from .calculator import CalcConfig, EMTCalcConfig
+from .calculator import ArrayFFCalcConfig, CalcConfig, EMTCalcConfig
 from .calculator import NequipCalcConfig as NequipConfig
 
 CONFIG_DIR = Path(__file__).parent
@@ -46,7 +46,6 @@ class ExplConfig:
     max_ncore_for_surface: int = 3  # 4, 5, 6
     optimization_for_system: bool = True
     surface_only_explore_single_core: bool = True
-    allow_multiple_adsorption: bool = False
     allow_explore_bulk: bool = False
     # < 0 disables IP-SPS; > 0 enables batch-frozen Known-SP IP-SPS (degrees)
     thetacutoff: float = -1
@@ -432,6 +431,7 @@ cs.store(group="atoms", name="atoms_aseread", node=AseReadAtomsConfig)
 cs.store(group="atoms", name="atoms_octahedron", node=OctAtomsConfig)
 cs.store(group="bonds", name="bonds_raw", node=RawBondsConfig)
 cs.store(group="calculator", name="calc_emt", node=EMTCalcConfig)
+cs.store(group="calculator", name="calc_arrayff", node=ArrayFFCalcConfig)
 cs.store(group="calculator", name="calc_nequip", node=NequipConfig)
 
 

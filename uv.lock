@@ -3,10 +3,10 @@ revision = 5
 requires-python = ">=3.12, <3.14"
 resolution-markers = [
     "python_full_version >= '3.13' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version >= '3.13' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version >= '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
@@ -2910,6 +2910,7 @@ version = "0.0.2"
 source = { editable = "." }
 dependencies = [
     { name = "adsorption" },
+    { name = "arrayff" },
     { name = "ase" },
     { name = "graphatoms", extra = ["hdf5", "hydra"] },
     { name = "hydra-core" },
@@ -2946,6 +2947,7 @@ notebook = [
 [package.metadata]
 requires-dist = [
     { name = "adsorption", specifier = ">=0.3.3" },
+    { name = "arrayff", specifier = ">=0.2" },
     { name = "ase", specifier = ">=3.28" },
     { name = "graphatoms", extras = ["hdf5", "hydra"], specifier = ">=4.1" },
     { name = "hydra-core", specifier = ">=1.3" },

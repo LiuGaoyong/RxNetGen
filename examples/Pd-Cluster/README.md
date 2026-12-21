@@ -101,8 +101,9 @@ can be enabled for large MLIP campaigns:
 
 ## Multi-Node Slurm Execution
 
-All `run.sh` templates auto-detect Slurm (`SLURM_JOB_ID`) and launch Ray across
-allocated nodes using `graphatoms-ray symmetric-run`:
+The `run.sh` templates auto-detect Slurm (`SLURM_JOB_ID`); start a multi-node
+Ray cluster with standard `ray start --head` / `ray start --address=...` (or
+your site launcher) and export `RAY_ADDRESS` before invoking `rxnetgen-run`:
 
 ```bash
 cd examples/Pd-Cluster/ray-otfkmc-nogas-tuned

@@ -494,6 +494,8 @@ def compute_pool_size(config: Config) -> int:
     * ``0``: reserve no CPUs.
     * ``> 0``: reserve exactly that many CPUs from ``total_cpus``.
     """
+    from arrayff.parallel.runtime import compute_worker_slots
+
     ncpus = max(1, int(config.parallel_ncpus_for_tasks))
     ngpus = max(0.0, float(getattr(config, "parallel_ngpus_for_tasks", 0.0)))
     reserve_cfg = int(getattr(config, "ray_reserve_driver_cpus", -1))
@@ -504,28 +506,25 @@ def compute_pool_size(config: Config) -> int:
         resources = {}
     total_cpus = int(resources.get("CPU", 0))
     if total_cpus <= 0:
-        p = max(1, explicit_workers)
-    else:
-        if reserve_cfg > 0:
-            reserve = reserve_cfg
-        elif (
-            reserve_cfg < 0
-            and explicit_workers <= 0
-            and ngpus <= 0.0
-            and total_cpus >= 4
-        ):
-            reserve = 1
-        else:
-            reserve = 0
-        avail_cpus = max(ncpus, total_cpus - reserve)
-        p = max(1, avail_cpus // ncpus)
-    if ngpus > 0.0:
-        total_gpus = float(resources.get("GPU", 0.0))
-        if total_gpus > 0.0:
-            p = min(p, max(1, int(total_gpus // ngpus)))
-    if explicit_workers > 0:
-        p = min(p, explicit_workers)
-    return max(1, p)
+        return max(1, explicit_workers)
+    eff_reserve = (
+        reserve_cfg
+        if reserve_cfg >= 0
+        else (
+            1
+            if (explicit_workers <= 0 and ngpus <= 0.0 and total_cpus >= 4)
+            else 0
+        )
+    )
+    total_gpus = float(resources.get("GPU", 0.0))
+    return compute_worker_slots(
+        total_cpus,
+        total_gpus=total_gpus,
+        requested_workers=explicit_workers if explicit_workers > 0 else None,
+        cpus_per_worker=ncpus,
+        gpus_per_worker=ngpus,
+        reserve_driver_cpus=eff_reserve,
+    )
 
 
 def _wait_ready_refs(

@@ -143,8 +143,7 @@ src/rxnetgen/
 │   ├── common/   # RunnerABC, orchestrator, task helpers (_helper.py, _helper_tasks.py), _recycling.py
 │   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
 │   ├── exploration.py, otfkmc.py, rxngen.py   # Local runners used by `rxnetgen-run`
-│   ├── ray/      # Ray-native runners (single-writer RayNetworkActor + RayComputeWorkerPool)
-│   └── v2/, general/   # Deprecated import aliases
+│   └── ray/      # Ray-native runners (single-writer RayNetworkActor + RayComputeWorkerPool)
 └── utils/        # asetools (opt/dimer/NEB/vib), saddle_search (Lanczos & GPR-Dimer), adsorption, aseqhull
 tests/
 ├── unit/         # pytest unit & integration suite (`testpaths`)
@@ -168,6 +167,16 @@ uv run pytest tests/unit/test_runner_ray_actor.py
 uv run pytest tests/unit/test_runner_ray_integration.py
 uv run ray stop --force
 ```
+
+## Version Compatibility
+
+`RxNetGen` depends on [`adsorption`](https://pypi.org/project/adsorption/#history), [`graphatoms`](https://pypi.org/project/graphatoms/#history), and [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/rxnetgen/#history) version combinations:
+
+| [`rxnetgen`](https://pypi.org/project/rxnetgen/#history) | Python | [`adsorption`](https://pypi.org/project/adsorption/#history) | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `>0.0.2` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>0.3.3` (`HEAD`) | `>4.1.0` (`HEAD`) | `>0.3.0` (`HEAD`) | Delegates parallel/opt to `arrayff`, adsorption poses to `adsorption`, public `graphatoms` APIs, `calculator=arrayff` preset |
+| `0.0.2` (Latest PyPI) | `3.12 - 3.13` | `0.3.3` | `4.1.0` | `0.2.0 - 0.3.0` | First release depending on `adsorption>=0.3.3` and `graphatoms>=4.1.0` (`arrayff` pulled transitively) |
+| `0.0.1` | `3.12 - 3.13` | — | `3.0.0 - 3.1.1` | `0.0.1 - 0.1.0` (`graphatoms>=3.1`) | Initial release (no `adsorption` dependency); incompatible with `graphatoms>=4.0` |
 
 ## License
 

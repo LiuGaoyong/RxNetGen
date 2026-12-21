@@ -336,15 +336,9 @@ def _select_subgraph_algorithm(
     pattern: SysGraph,
     must_intersect: np.ndarray | None,
 ) -> Literal["lad", "vf2"]:
-    """Choose ``'vf2'`` for high-multiplicity terrace patterns on big slabs.
+    """Delegate algorithm choice to ``graphatoms.system.subiso``."""
+    from graphatoms.system.subiso import select_subgraph_algorithm
 
-    ``igraph``'s LAD runs Hopcroft-Karp domain filtering of size
-    ``|V_pat| x |V_sys|`` at every search tree node, which degrades to tens of
-    seconds on ``10^3-10^4``-atom slabs when every pattern color is an abundant
-    terrace/bulk color (``>= 256`` occurrences).  ``'vf2'`` returns the exact
-    same induced subgraph isomorphisms 15x-50x faster in that regime while
-    keeping ``'lad'`` for local or rare-color queries.
-    """
     if must_intersect is not None:
         return "lad"
     try:
@@ -356,12 +350,12 @@ def _select_subgraph_algorithm(
     sys_colors = getattr(system, "node_colors", None)
     if pat_colors is None or sys_colors is None:
         return "lad"
-    sys_counts = _fast_int_counts(sys_colors)
-    min_dom = min(
-        (sys_counts.get(int(c), 0) for c in np.unique(pat_colors)),
-        default=0,
+    return select_subgraph_algorithm(
+        sys_colors,
+        pat_colors,
+        high_multiplicity_threshold=256,
+        has_anchor_constraint=False,
     )
-    return "vf2" if min_dom >= 256 else "lad"
 
 
 def _match_pattern(

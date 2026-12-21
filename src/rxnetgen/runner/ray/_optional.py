@@ -1,21 +1,14 @@
-"""Optional-Ray import handling.
-
-``ray`` is an optional dependency (``pip install 'rxnetgen[ray]'``).  This
-module mirrors the pattern used by
-:mod:`rxnetgen.parallel._ray`: it imports Ray when available and
-otherwise exposes ``ray = None`` plus a clear error helper, so the runner
-package can be imported on installations without Ray.
-"""
+"""Optional-Ray import handling backed by :mod:`arrayff.parallel.runtime`."""
 
 from __future__ import annotations
 
-try:
-    import ray
+from arrayff.parallel.runtime import ray_available
 
-    _RAY_AVAILABLE = True
-except ImportError:  # pragma: no cover - exercised when ray absent
+_RAY_AVAILABLE = ray_available()
+if _RAY_AVAILABLE:
+    import ray
+else:  # pragma: no cover - exercised when ray absent
     ray = None  # type: ignore[assignment]
-    _RAY_AVAILABLE = False
 
 RAY_INSTALL_HINT = (
     "ray is not installed. Install the optional Ray dependency with: "

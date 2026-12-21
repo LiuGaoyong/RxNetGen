@@ -15855,6 +15855,7 @@ packages:
   name: rxnetgen
   requires_dist:
   - adsorption>=0.3.3
+  - arrayff>=0.2
   - ase>=3.28
   - graphatoms[hdf5,hydra]>=4.1
   - hydra-core>=1.3

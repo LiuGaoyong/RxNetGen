@@ -61,7 +61,7 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
             exclude_keys = {"db_format"}
         msg = r"The keys of {} must be the same as input, "
         msg += r"but we got {}(from self) and {}(from input)"
-        for k in self.__pydantic_fields__:
+        for k in type(self).model_fields:
             if k in exclude_keys:
                 continue
             v1 = getattr(self, k)
@@ -107,8 +107,8 @@ class _MetaDataTable(BaseModel):
     @classmethod
     def __check(cls, data: Any) -> Any:
         msg = "The fields of EventInfo must be in the metadata table."
-        a = set(EventInfo.__pydantic_fields__)
-        b = set(cls.__pydantic_fields__)
+        a = set(EventInfo.model_fields)
+        b = set(cls.model_fields)
         assert a <= b, msg
         return data
 
@@ -210,7 +210,7 @@ class _MetaDataTable(BaseModel):
         data: dict[str, list[Any]] = {}
         for k in df.columns:
             values: list[Any] = df[k].to_list()
-            field = cls.__pydantic_fields__.get(k)
+            field = cls.model_fields.get(k)
             if field is not None and _is_list_of_optional_str(field.annotation):
                 values = [_missing_to_none(v) for v in values]
             data[k] = values

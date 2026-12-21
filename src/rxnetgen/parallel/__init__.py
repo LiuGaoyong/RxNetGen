@@ -1,6 +1,7 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from arrayff.parallel.runtime import compute_worker_slots
 from rxnetgen.parallel._base import (
     MultiprocessingExecutor,
     ParallelExecutorABC,
@@ -81,21 +82,25 @@ def get_executor(
         import os
 
         total_cpus = os.cpu_count() or 1
-        if reserve_driver_cpus > 0:
-            avail_cpus = max(1, total_cpus - reserve_driver_cpus)
-        elif reserve_driver_cpus < 0 and total_cpus >= 4:
-            avail_cpus = max(1, total_cpus - 1)
-        else:
-            avail_cpus = total_cpus
         eff_task_cpus = (
             int(ncpus_for_tasks)
             if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0
             else 1
         )
         if nworkers is None or nworkers <= 0:
-            nworkers = max(1, avail_cpus // eff_task_cpus)
+            nworkers = compute_worker_slots(
+                total_cpus,
+                cpus_per_worker=eff_task_cpus,
+                reserve_driver_cpus=reserve_driver_cpus,
+            )
         if pin_threads and "worker_ncpus" not in kwargs:
             eff_workers = max(1, int(nworkers))
+            if reserve_driver_cpus > 0:
+                avail_cpus = max(1, total_cpus - reserve_driver_cpus)
+            elif reserve_driver_cpus < 0 and total_cpus >= 4:
+                avail_cpus = max(1, total_cpus - 1)
+            else:
+                avail_cpus = total_cpus
             if ncpus_for_tasks is not None and int(ncpus_for_tasks) > 0:
                 kwargs["worker_ncpus"] = int(ncpus_for_tasks)
             elif eff_workers > 1:

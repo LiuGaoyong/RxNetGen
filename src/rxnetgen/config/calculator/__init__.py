@@ -14,6 +14,13 @@ class EMTCalcConfig(CalcConfig):
 
 
 @dataclass
+class ArrayFFCalcConfig(CalcConfig):
+    _target_: str = "arrayff.interfaces.ase.ArrayFFCalculator"
+    _args_: list[str] = field(default_factory=lambda: ["lj"])
+    backend: str = "auto"
+
+
+@dataclass
 class _NequipCalcConfig(CalcConfig):
     _target_: str = "os.path.expanduser"
     path: str = MISSING

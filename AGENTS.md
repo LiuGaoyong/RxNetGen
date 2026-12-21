@@ -46,8 +46,7 @@ src/rxnetgen/
 │   ├── common/   # RunnerABC, task helpers (`_helper.py`, `_helper_tasks.py`)
 │   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
 │   ├── exploration.py, otfkmc.py, rxngen.py   # Runners used by `rxnetgen-run`
-│   ├── ray/      # Ray-native runners (actor owns the network)
-│   └── v2/, general/   # Deprecated import aliases only, do not add code
+│   └── ray/      # Ray-native runners (actor owns the network)
 └── utils/        # asetools (opt/dimer/NEB/vib), adsorption, aseqhull
 tests/
 ├── unit/         # pytest suite (`testpaths`)
