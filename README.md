@@ -1,5 +1,10 @@
 # RxNetGen
 
+[![Conda Version](https://img.shields.io/conda/vn/conda-forge/rxnetgen.svg)](https://anaconda.org/conda-forge/rxnetgen)
+[![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/rxnetgen.svg)](https://anaconda.org/conda-forge/rxnetgen)
+[![PyPI version](https://img.shields.io/pypi/v/rxnetgen)](https://pypi.org/project/rxnetgen/)
+[![PyPI Downloads](https://static.pepy.tech/badge/rxnetgen)](https://pepy.tech/projects/rxnetgen)
+
 On-the-fly reaction network exploration and kinetic Monte Carlo (OTF-KMC) simulation for catalytic systems.
 
 RxNetGen discovers surface reactions, bulk diffusion events, adsorption, and desorption on the fly using minimum-mode saddle-point and NEB searches, stores them in a reusable graph-indexed reaction network, and runs either **OTF-KMC** (`run_type=otfkmc`) or **reaction-network generation** (`run_type=rxngen`). The core chemical graph and geometry primitives are provided by [`graphatoms`](https://github.com/LiuGaoyong/GraphAtoms); RxNetGen builds the application layer on top of it: Hydra/OmegaConf configuration, persistent network storage, exploration orchestration, parallel/Ray execution, rate models, local saddle recycling, superbasin acceleration, and CLI entry points.
