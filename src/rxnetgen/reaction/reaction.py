@@ -13,6 +13,7 @@ from rxnetgen.reaction._event import (
     EventBase,
     apply_adsorption_once,
     apply_desorption_once,
+    free_energy_clamped,
     kB,
 )
 from rxnetgen.reaction.xxsorption import (
@@ -175,12 +176,8 @@ class ReactionER(ReactionBase):
                 raise ValueError("Electronic energies must be populated.")
             e_p, e_r = float(self.P.energy), float(self.R.energy)
         else:
-            e_p = self.P.get_free_energy(
-                fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-            )
-            e_r = self.R.get_free_energy(
-                fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-            )
+            e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
+            e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         return float(
             e_p - e_r - g_gas if self.is_gas_uptake else e_p + g_gas - e_r
         )

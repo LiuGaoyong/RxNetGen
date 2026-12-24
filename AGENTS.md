@@ -11,7 +11,8 @@ Guidance for AI coding agents working in this repository.
   review.
 - **Reply in Chinese.** Answer the user in Simplified Chinese by default,
   unless they write in another language or ask for one. Code, identifiers,
-  comments, docstrings, commit messages and this file stay in English.
+  comments, docstrings, commit messages, `docs/en/`, and this file stay in
+  English, while Simplified Chinese user documentation lives under `docs/zh/`.
 - **Environments: uv first.** Create and manage the virtual environment with
   `uv`. Use `pixi` only to refresh `pixi.lock` (`pixi lock`); do not use
   `pixi install`, `pixi run` or `pixi shell` to run code. Whenever

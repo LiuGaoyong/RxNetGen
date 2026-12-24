@@ -8,9 +8,13 @@ distributed backends (``ray``, ``dask``, ``mpi4py``).
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import inspect
 import logging
+import os
+import sys
 from typing import Any
 
+import arrayff.parallel as _aff_parallel
 from arrayff.parallel import (
     ParallelExecutor as ParallelExecutorABC,
     ProcessExecutor as _ArrayFFProcessExecutor,
@@ -22,7 +26,6 @@ from arrayff.parallel import (
     get_executor as _arrayff_get_executor,
     limit_threads,
     mpi_available,
-    mpi_world_size_hint,
     ray_available,
     resolve_engine,
 )
@@ -39,12 +42,114 @@ __all__ = [
     "executor_map",
     "get_executor",
     "get_executor_map",
+    "mpi_world_size_hint",
     "pin_worker_threads",
     "resolve_rxnetgen_parallel",
     "resolve_shared_system",
 ]
 
 _LOG = logging.getLogger(__name__)
+
+_MPI_SIZE_ENV_VARS: tuple[str, ...] = (
+    "OMPI_COMM_WORLD_SIZE",
+    "PMI_SIZE",
+    "PMIX_SIZE",
+    "MV2_COMM_WORLD_SIZE",
+    "MPI_LOCALNRANKS",
+    "SLURM_STEP_NUM_TASKS",
+    "SLURM_NTASKS",
+)
+
+try:
+    _RESOLVE_ENGINE_PARAMS: frozenset[str] = frozenset(
+        inspect.signature(resolve_engine).parameters.keys()
+    )
+except (TypeError, ValueError):
+    _RESOLVE_ENGINE_PARAMS = frozenset()
+
+
+def mpi_world_size_hint() -> int:
+    """Estimate active MPI world size without triggering ``MPI_Init()``."""
+    native_fn: Any = getattr(_aff_parallel, "mpi_world_size_hint", None)
+    if native_fn is not None:
+        return int(native_fn())
+    if not mpi_available():
+        return 0
+    mpi_mod = sys.modules.get("mpi4py.MPI")
+    if mpi_mod is not None:
+        try:
+            return int(mpi_mod.COMM_WORLD.Get_size())
+        except Exception:
+            return 1
+    env_size = 1
+    for var in _MPI_SIZE_ENV_VARS:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        try:
+            val = int(raw.split("(", 1)[0].split(",", 1)[0].strip())
+            if val > env_size:
+                env_size = val
+        except ValueError:
+            continue
+    if env_size < 2:
+        return 1
+    try:
+        from mpi4py import MPI  # type: ignore[import-not-found]
+
+        return int(MPI.COMM_WORLD.Get_size())
+    except Exception:
+        return env_size
+
+
+def _resolve_engine_compat(
+    requested: str,
+    workers: int,
+    *,
+    default_backend: str = "multiprocessing",
+    engines: Sequence[str] = ("auto", "serial", "multiprocessing"),
+    is_mpi_available: Callable[[], bool] | None = None,
+    prefer_mpi_in_auto: bool = False,
+    mpi_world_size_fn: Callable[[], int] | None = None,
+) -> str:
+    """Call ``arrayff.parallel.resolve_engine`` compatibly on 0.4.1+."""
+    if "prefer_mpi_in_auto" in _RESOLVE_ENGINE_PARAMS:
+        fn: Any = resolve_engine
+        extra: dict[str, Any] = {"prefer_mpi_in_auto": prefer_mpi_in_auto}
+        if (
+            mpi_world_size_fn is not None
+            and "mpi_world_size_fn" in _RESOLVE_ENGINE_PARAMS
+        ):
+            extra["mpi_world_size_fn"] = mpi_world_size_fn
+        return str(
+            fn(
+                requested,
+                workers,
+                default_backend=default_backend,
+                engines=engines,
+                is_mpi_available=is_mpi_available,
+                **extra,
+            )
+        )
+    if (
+        str(requested).strip().lower() == "auto"
+        and prefer_mpi_in_auto
+        and "mpi" in tuple(str(e).strip().lower() for e in engines)
+        and is_mpi_available is not None
+        and bool(is_mpi_available())
+    ):
+        wsize = int(mpi_world_size_fn()) if mpi_world_size_fn is not None else 1
+        if wsize >= 2:
+            return "mpi"
+    return str(
+        resolve_engine(
+            requested,
+            workers,
+            default_backend=default_backend,
+            engines=engines,
+            is_mpi_available=is_mpi_available,
+        )
+    )
 
 
 def _is_cancelled(fut: Any) -> bool:
@@ -286,7 +391,7 @@ def resolve_rxnetgen_parallel(
         has_mpi = bool(mpi_avail_fn())
         wsize = int(world_fn()) if has_mpi else 1
         if has_mpi and wsize >= 2:
-            resolved = resolve_engine(
+            resolved = _resolve_engine_compat(
                 "auto",
                 max(2, wsize - 1),
                 default_backend="multiprocessing",
@@ -312,7 +417,7 @@ def resolve_rxnetgen_parallel(
                 logger.info(msg)
             else:
                 _LOG.info(msg)
-        resolved = resolve_engine(
+        resolved = _resolve_engine_compat(
             "auto",
             target_workers,
             default_backend="multiprocessing",

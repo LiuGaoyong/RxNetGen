@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths-ignore:
       - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
       - "**/*.md"
   pull_request:
     paths-ignore:
       - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yml"
       - "**/*.md"
   workflow_dispatch:
   workflow_call: # reused by publish.yml to gate tag releases
@@ -47,12 +51,11 @@ jobs:
         shell: bash
 
   test:
-    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Test (ubuntu-latest, Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -60,6 +63,41 @@ jobs:
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
+      - run: uv sync
+      - name: Verify optional Ray & MPI lazy imports
+        shell: bash
+        run: |
+          uv run python -c "import sys; sys.modules['ray'] = None; sys.modules['mpi4py'] = None; import rxnetgen.runner; import rxnetgen.parallel"
+          uv run python -c "import sys, rxnetgen.parallel, rxnetgen.runner; assert 'ray' not in sys.modules and 'mpi4py' not in sys.modules"
+      - name: Pytest (non-Ray suite)
+        shell: bash
+        run: uv run pytest -o addopts="-rf" -k "not ray_daemon"
+      - name: Pytest (process-isolated Ray daemon suite)
+        shell: bash
+        env:
+          RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
+          RAY_USAGE_STATS_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          nodeids="$(uv run pytest --collect-only -q -k "ray_daemon" | grep '::')"
+          while IFS= read -r nodeid; do
+            [ -n "${nodeid}" ] || continue
+            uv run pytest -o addopts="-rf" "${nodeid}"
+            uv run ray stop --force >/dev/null 2>&1 || true
+          done <<< "${nodeids}"
+
+  test_macos:
+    # Run macOS verification on release tags and manual dispatches only,
+    # avoiding hosted macOS arm64 runner queue cancellations on routine pushes.
+    name: Test (macos-latest, Python 3.12)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
       - run: uv sync
       - name: Verify optional Ray & MPI lazy imports
         shell: bash

@@ -18,6 +18,7 @@ from rxnetgen.reaction._event import (
     EventBase,
     apply_adsorption_once,
     apply_desorption_once,
+    free_energy_clamped,
     kB,
 )
 
@@ -65,13 +66,11 @@ def _gas_ideal_free_energy(
     ``check_frequency=False``.
     """
     if include_vibrations and gas.frequencies is not None:
-        return float(
-            gas.get_free_energy(
-                fqmin=fqmin,
-                temp=temperature,
-                pressure=pressure,
-                low_freq_treatment="clamp",
-            )
+        return free_energy_clamped(
+            gas,
+            fqmin=fqmin,
+            temp=temperature,
+            pressure=pressure,
         )
     if gas.energy is None:
         raise ValueError("Gas electronic energy must be populated.")
@@ -224,12 +223,8 @@ class Adsorption(EventBase):
                 include_vibrations=False,
             )
             return float(self.P.energy) - float(self.R.energy) - g_gas
-        e_p = self.P.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         e_g = _gas_ideal_free_energy(
             self.G,
             temperature=float(temperature),
@@ -332,12 +327,8 @@ class Desorption(EventBase):
                 include_vibrations=False,
             )
             return float(self.P.energy) + g_gas - float(self.R.energy)
-        e_p = self.P.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         e_g = _gas_ideal_free_energy(
             self.G,
             temperature=float(temperature),
@@ -463,12 +454,8 @@ class ActivatedAdsorption(EventBase):
                 include_vibrations=False,
             )
             return float(self.T.energy) - float(self.R.energy) - g_gas
-        e_t = self.T.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_t = free_energy_clamped(self.T, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         e_g = _gas_ideal_free_energy(
             self.G,
             temperature=float(temperature),
@@ -512,12 +499,8 @@ class ActivatedAdsorption(EventBase):
                 include_vibrations=False,
             )
             return float(self.P.energy) - float(self.R.energy) - g_gas
-        e_p = self.P.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         e_g = _gas_ideal_free_energy(
             self.G,
             temperature=float(temperature),

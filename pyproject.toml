@@ -4,8 +4,10 @@ build-backend = "uv_build"
 
 [project.urls]
 Homepage = "https://github.com/LiuGaoyong/RxNetGen"
+Documentation = "https://liugaoyong.github.io/RxNetGen/"
 Repository = "https://github.com/LiuGaoyong/RxNetGen"
 Issues = "https://github.com/LiuGaoyong/RxNetGen/issues/"
+Changelog = "https://github.com/LiuGaoyong/RxNetGen/blob/main/CHANGELOG.md"
 [project.scripts]
 rxnetgen-config = "rxnetgen.config:print_config"
 rxnetgen-network = "rxnetgen.network:main"
@@ -57,6 +59,12 @@ dask-mpi = [
     "distributed>=2024.1",
 ]
 nequip = ["nequip"]
+docs = [
+    "mkdocs>=1.6,<2.0",
+    "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.2",
+    "mkdocstrings[python]>=0.26",
+]
 
 [dependency-groups]
 dev = [

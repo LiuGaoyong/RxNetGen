@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import dataclasses as dc
 from functools import cached_property
+import inspect
 import math
 from typing import Any, Literal, Self, override
 
@@ -61,6 +62,7 @@ __all__ = [
     "compute_tunneling_kappa",
     "count_distinct_graph_matches",
     "count_distinct_reaction_pathways",
+    "free_energy_clamped",
     "graph_isomorphism_match",
     "h",
     "kB",
@@ -81,6 +83,84 @@ DEFAULT_CHECK_FQMIN = 5.0
 
 _GL_NODES_64, _GL_WEIGHTS_64 = np.polynomial.legendre.leggauss(64)
 _LAG_NODES_64, _LAG_WEIGHTS_64 = np.polynomial.laguerre.laggauss(64)
+
+_LOW_FREQ_SUPPORT_CACHE: dict[type[Any], bool] = {}
+
+
+def _supports_low_freq_treatment(cls: type[Any]) -> bool:
+    """Return whether ``cls.get_free_energy`` accepts ``low_freq_treatment``."""
+    cached = _LOW_FREQ_SUPPORT_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    try:
+        params = inspect.signature(cls.get_free_energy).parameters
+        ok = "low_freq_treatment" in params
+    except (AttributeError, TypeError, ValueError):
+        ok = False
+    _LOW_FREQ_SUPPORT_CACHE[cls] = ok
+    return ok
+
+
+def free_energy_clamped(
+    struct: SysGraph,
+    *,
+    fqmin: float = 30.0,
+    temp: float = 300.0,
+    pressure: float | None = None,
+    force_fallback: bool = False,
+) -> float:
+    """Compute Truhlar-clamped free energy compatibly on ``graphatoms>=4.2.0``.
+
+    Delegates directly to ``struct.get_free_energy(..., low_freq_treatment=
+    "clamp")`` when supported (``graphatoms>=4.2.1``). On ``graphatoms 4.2.0``:
+
+    * :class:`graphatoms.system.Gas` already uses Truhlar clamping by default;
+    * surface/cluster :class:`graphatoms.system.SysGraph` structures evaluate
+      the exact clamped ``HarmonicThermo`` expression matching ``4.2.1``.
+    """
+    if not force_fallback and _supports_low_freq_treatment(type(struct)):
+        fn: Any = struct.get_free_energy
+        kwargs: dict[str, Any] = {
+            "fqmin": float(fqmin),
+            "temp": float(temp),
+            "low_freq_treatment": "clamp",
+        }
+        if pressure is not None:
+            kwargs["pressure"] = float(pressure)
+        return float(fn(**kwargs))
+
+    if isinstance(struct, Gas):
+        pres = 101325.0 if pressure is None else float(pressure)
+        return float(
+            struct.get_free_energy(
+                fqmin=float(fqmin),
+                temp=float(temp),
+                pressure=pres,
+            )
+        )
+
+    e_elec = struct.energy
+    if e_elec is None:
+        raise ValueError("Electronic energy must be populated.")
+    e_val = float(e_elec)
+    if struct.frequencies is None:
+        return e_val
+    freqs = np.asarray(struct.frequencies, dtype=float).ravel()
+    pos = freqs[freqs > 0.0]
+    if pos.size == 0:
+        return e_val
+    evib = np.maximum(pos, abs(float(fqmin))) * float(invcm)
+    t_val = float(temp)
+    if t_val == 0.0:
+        return float(e_val + 0.5 * float(np.sum(evib)))
+    from ase.thermochemistry import HarmonicThermo
+
+    thermo = HarmonicThermo(
+        vib_energies=evib,  # type: ignore[arg-type]
+        potentialenergy=e_val,
+        ignore_imag_modes=True,
+    )
+    return float(thermo.get_helmholtz_energy(temperature=t_val, verbose=False))
 
 
 def _eckart_transmission(
@@ -702,12 +782,8 @@ class EventBase(RTGP, MoveABC):
             and (self.T.frequencies is None or self.R.frequencies is None)
         ):
             return self.get_electronic_Ea()
-        e_t = self.T.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_t = free_energy_clamped(self.T, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         return e_t - e_r
 
     def get_dE(
@@ -726,12 +802,8 @@ class EventBase(RTGP, MoveABC):
             and (self.P.frequencies is None or self.R.frequencies is None)
         ):
             return self.get_electronic_dE()
-        e_p = self.P.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
-        e_r = self.R.get_free_energy(
-            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
-        )
+        e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
         return e_p - e_r
 
     def get_rate(

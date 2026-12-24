@@ -2,6 +2,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 import dataclasses as dc
+import inspect
 from pathlib import Path
 from typing import IO, Any
 
@@ -17,15 +18,16 @@ from ase.mep import DimerControl, MinModeAtoms, idpp_interpolate
 from ase.mep import interpolate as interpolate_images
 from ase.mep.dimer import DimerTranslate, MinModeTranslate
 
-try:
-    from ase.mep.neb import NEB, BaseNEB, DyNEB
-except ImportError:  # ASE >= 3.29 removed BaseNEB (DyNEB subclasses NEB)
-    from ase.mep.neb import NEB, DyNEB
-
-    BaseNEB = NEB  # type: ignore[misc,assignment]
+import ase.mep.neb as _ase_neb
+from ase.mep.neb import NEB, DyNEB
 from ase.optimize.optimize import Dynamics, Optimizer
 from ase.units import invcm
 from ase.vibrations import VibrationsData
+
+_BASE_NEB: Any = getattr(_ase_neb, "BaseNEB", None)
+_NEB_TYPES: tuple[type[Any], ...] = (
+    (NEB, DyNEB, _BASE_NEB) if isinstance(_BASE_NEB, type) else (NEB, DyNEB)
+)
 
 _ERR_MSG = "Optimization failed because of infinite position."
 OPTIMIZE_METHODS: dict[str, type[Optimizer]] = {}
@@ -265,7 +267,7 @@ def call_optimization(
 
     res = _arrayff_call_optimization(
         atoms,
-        None if isinstance(atoms, BaseNEB) else calc,
+        None if isinstance(atoms, _NEB_TYPES) else calc,
         method=method,
         max_steps=int(max_steps),
         fmax=float(fmax),
@@ -836,31 +838,32 @@ class _SharedCalculatorProxy(Calculator):
     def calculate(
         self,
         atoms: Atoms | None = None,
-        properties: list[str] = ["energy"],  # noqa: B006
+        properties: Sequence[str] | None = None,
         system_changes: list[str] | None = None,
     ) -> None:
         from ase.calculators.calculator import all_changes
 
+        props = ["energy"] if properties is None else list(properties)
         eff_changes = all_changes if system_changes is None else system_changes
-        super().calculate(atoms, properties, eff_changes)
+        super().calculate(atoms, props, eff_changes)
         if self.atoms is None:
             raise RuntimeError("No atoms attached to _SharedCalculatorProxy.")
         self._shared_calc.reset()
         results: dict[str, Any] = {}
-        if "forces" in properties:
+        if "forces" in props:
             results["forces"] = np.array(
                 self._shared_calc.get_forces(self.atoms), copy=True
             )
             e_val = self._shared_calc.get_potential_energy(self.atoms)
             results["energy"] = float(0.0 if e_val is None else e_val)
-        elif "energy" in properties:
+        elif "energy" in props:
             e_val = self._shared_calc.get_potential_energy(self.atoms)
             results["energy"] = float(0.0 if e_val is None else e_val)
             if "forces" in getattr(self._shared_calc, "results", {}):
                 results["forces"] = np.array(
                     self._shared_calc.results["forces"], copy=True
                 )
-        if "stress" in properties:
+        if "stress" in props:
             results["stress"] = np.array(
                 self._shared_calc.get_stress(self.atoms), copy=True
             )
@@ -947,30 +950,32 @@ def run_neb(
         getattr(arrayff_pot, "total_energy", None)
     ):
         try:
-            from arrayff.optimize import BatchedNEB
+            import arrayff.optimize as _aff_opt
 
-            for at in (images[0], images[-1]):
-                at.calc = _SharedCalculatorProxy(calc)
-                at.calc.reset()
-                at.get_potential_energy()
-            neb_batched = BatchedNEB(
-                images,
-                arrayff_pot,
-                k=k4spring,
-                climb=climb,
-                method=method4spring,
-            )
-            return call_optimization(
-                neb_batched,  # type: ignore
-                calc,
-                method=method4opt,
-                max_steps=max_steps,
-                trajectory=trajectory,
-                append_trajectory=append_trajectory,
-                logfile=logfile,
-                fmax=fmax,
-                record_trajectory=record_trajectory,
-            )
+            batched_neb_cls: Any = getattr(_aff_opt, "BatchedNEB", None)
+            if batched_neb_cls is not None:
+                for at in (images[0], images[-1]):
+                    at.calc = _SharedCalculatorProxy(calc)
+                    at.calc.reset()
+                    at.get_potential_energy()
+                neb_batched = batched_neb_cls(
+                    images,
+                    arrayff_pot,
+                    k=k4spring,
+                    climb=climb,
+                    method=method4spring,
+                )
+                return call_optimization(
+                    neb_batched,  # type: ignore
+                    calc,
+                    method=method4opt,
+                    max_steps=max_steps,
+                    trajectory=trajectory,
+                    append_trajectory=append_trajectory,
+                    logfile=logfile,
+                    fmax=fmax,
+                    record_trajectory=record_trajectory,
+                )
         except Exception:
             pass
 
@@ -984,16 +989,26 @@ def run_neb(
             at.calc = _SharedCalculatorProxy(calc)
         at.calc.reset()
         at.get_potential_energy()
-    neb = DyNEB(
-        images,
-        method=method4spring,
-        dynamic_relaxation=dynamic_relaxation,
-        climb=climb,
-        k=k4spring,
-        # Note: the `fmax` of `DyNEB` must be identical to the one of the
-        # optimizer, otherwise the dynamic relaxation skips the wrong images.
-        fmax=fmax,
-    )
+    if dynamic_relaxation:
+        neb_sig = inspect.signature(DyNEB.__init__).parameters
+        neb_kwargs: dict[str, Any] = {
+            "method": method4spring,
+            "climb": climb,
+            "k": k4spring,
+            # Note: the `fmax` of `DyNEB` must be identical to the one of the
+            # optimizer, otherwise the dynamic relaxation skips wrong images.
+            "fmax": fmax,
+        }
+        if "dynamic_relaxation" in neb_sig:
+            neb_kwargs["dynamic_relaxation"] = True
+        neb: Any = DyNEB(images, **neb_kwargs)
+    else:
+        neb = NEB(
+            images,
+            method=method4spring,
+            climb=climb,
+            k=k4spring,
+        )
     return call_optimization(
         neb,  # type: ignore
         calc,
@@ -1155,8 +1170,9 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
         target.info["dimer_curvature"] = d_atoms.get_curvature()
         container.append(target)
     elif isinstance(object, Dynamics):
-        if isinstance(object.atoms, (NEB, DyNEB, BaseNEB)):
-            for atoms in object.atoms.images:
+        if isinstance(object.atoms, _NEB_TYPES):
+            neb_obj: Any = object.atoms
+            for atoms in neb_obj.images:
                 target = atoms.copy()
                 assert isinstance(atoms.calc, Calculator)
                 target.calc = SPC(target, **atoms.calc.results)

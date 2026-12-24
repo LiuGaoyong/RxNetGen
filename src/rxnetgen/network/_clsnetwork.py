@@ -1766,7 +1766,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
 
         Raises:
             ValueError: If the type is unknown (i.e. not
-            "minima", "ts", "gas", "cluster", "system").
+                "minima", "ts", "gas", "cluster", "system").
         """
         db = self.__get_database(type)
         return db.__contains__(key)

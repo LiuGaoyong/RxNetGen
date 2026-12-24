@@ -30,6 +30,7 @@ from rxnetgen.reaction import (
     partition_reaction_pathway_cosets,
     reaction_automorphism_order,
 )
+from rxnetgen.reaction._event import free_energy_clamped
 from rxnetgen.reaction._graph_ops import _select_match_row
 from rxnetgen.reaction.xxsorption import (
     STANDARD_PRESSURE_PA,
@@ -447,12 +448,8 @@ def test_truhlar_clamping_continuity_and_conformer_multipathway_retention(
     g_hi = r.update_energetics(
         energy=float(r.energy), fmax=0.0, frequencies=above_f, deep=True
     )
-    fe_lo = g_lo.get_free_energy(
-        fqmin=50.0, temp=500.0, low_freq_treatment="clamp"
-    )
-    fe_hi = g_hi.get_free_energy(
-        fqmin=50.0, temp=500.0, low_freq_treatment="clamp"
-    )
+    fe_lo = free_energy_clamped(g_lo, fqmin=50.0, temp=500.0)
+    fe_hi = free_energy_clamped(g_hi, fqmin=50.0, temp=500.0)
     assert abs(fe_hi - fe_lo) < 1e-4
 
     # 2) Conformer retention (#p1) for same topology with distinct Ea

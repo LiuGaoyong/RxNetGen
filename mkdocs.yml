@@ -1,0 +1,163 @@
+site_name: RxNetGen
+site_url: https://liugaoyong.github.io/RxNetGen/
+site_description: Automated reaction network exploration and off-lattice kinetic Monte Carlo (OTF-KMC) simulation for heterogeneous catalysis.
+site_author: LiuGaoyong
+repo_url: https://github.com/LiuGaoyong/RxNetGen
+repo_name: LiuGaoyong/RxNetGen
+copyright: "Copyright &copy; 2025-2026 LiuGaoyong — GPL-3.0-or-later"
+
+docs_dir: docs
+site_dir: site
+exclude_docs: |
+  review-2026-12.md
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - autorefs:
+      resolve_closest: true
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          site_name: RxNetGen 中文文档
+          site_description: 面向多相催化的反应网络自动探索与非晶格动力学蒙特卡洛（OTF-KMC）模拟框架。
+          nav_translations:
+            Home: 首页
+            Getting Started: 快速开始
+            Installation: 安装指南
+            Quick Start: 快速上手
+            CLI & Hydra Configuration: 命令行与 Hydra 配置
+            User Guide: 用户指南
+            Events, Rates & Thermodynamics: 基元事件、速率模型与热力学
+            Exploration, Saddles & Stopping: 探索策略、鞍点搜索与停止准则
+            Fixed Substrates, Recycling & Superbasins: 固定底物、鞍点回收与超势阱加速
+            Parallelism & Multi-Node HPC: 自动并行与多节点 HPC 扩展
+            Analysis, UQ & Dynamic Evolution: 后处理分析、不确定度量化与动态演化
+            Examples: 使用示例
+            Overview: 示例总览
+            Catalytic Workflows: 催化体系工作流
+            API Reference: API 参考
+            API Overview: API 总览
+            Reaction & Network: 反应事件与网络存储（reaction / network）
+            Runners, Saddles & Parallel: 运行器、鞍点与并行（runner / utils / parallel）
+            Analysis & Configuration: 科学分析与配置（analysis / config）
+            Developer & Release: 开发者与发布
+            Release & GitHub Pages: 发布与 GitHub Pages 指南
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: false
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/LiuGaoyong/RxNetGen
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/rxnetgen/
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+      - CLI & Hydra Configuration: getting-started/cli-and-config.md
+  - User Guide:
+      - Events, Rates & Thermodynamics: user-guide/events-and-kinetics.md
+      - Exploration, Saddles & Stopping: user-guide/exploration-and-saddles.md
+      - Fixed Substrates, Recycling & Superbasins: user-guide/fixed-substrate-and-recycling.md
+      - Parallelism & Multi-Node HPC: user-guide/parallel-and-hpc.md
+      - Analysis, UQ & Dynamic Evolution: user-guide/analysis-and-uq.md
+  - Examples:
+      - Overview: examples/index.md
+      - Catalytic Workflows: examples/catalytic-workflows.md
+  - API Reference:
+      - API Overview: api/index.md
+      - Reaction & Network: api/reaction-and-network.md
+      - Runners, Saddles & Parallel: api/runner-and-parallel.md
+      - Analysis & Configuration: api/analysis-and-config.md
+  - Developer & Release:
+      - Release & GitHub Pages: developer/release-and-pages.md

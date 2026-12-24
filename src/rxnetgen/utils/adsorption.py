@@ -17,25 +17,59 @@ Directly bridges :mod:`adsorption` primitives:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import inspect
+import math
 from pathlib import Path
 from typing import Any, Literal
 
+import adsorption.filters as _ads_filters
+import adsorption.geometry as _ads_geometry
 import numpy as np
 from adsorption.base.pipeline import AdsorptionConfigurationPipeline
 from adsorption.dedup import TrialDeduplicator, bliss_key, local_bliss_key
-from adsorption.filters import AdsorbateStrainFilter, GeometryFilter
+from adsorption.filters import GeometryFilter
 from adsorption.generate import AdsorptionConfigurationGenerator, Sampling
 from adsorption.generate.adsorbate import RotamerEnsemble
-from adsorption.geometry import (
-    ExplicitSites,
-    GraphAtomsSites,
-    compute_site_frame,
-    generate_adsorption_poses,
-)
+from adsorption.geometry import ExplicitSites, GraphAtomsSites
 from ase import Atom, Atoms
 from ase.build import molecule
+from graphatoms.geometry.adsorption import (
+    compute_site_frame as _ga_compute_site_frame,
+    generate_adsorption_poses as _ga_generate_adsorption_poses,
+)
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from numpy.typing import ArrayLike
+
+AdsorbateStrainFilter: Any = getattr(
+    _ads_filters, "AdsorbateStrainFilter", None
+)
+compute_site_frame: Any = (
+    getattr(_ads_geometry, "compute_site_frame", None) or _ga_compute_site_frame
+)
+generate_adsorption_poses: Any = (
+    getattr(_ads_geometry, "generate_adsorption_poses", None)
+    or _ga_generate_adsorption_poses
+)
+
+
+def _init_params(obj: Any) -> frozenset[str]:
+    try:
+        return frozenset(inspect.signature(obj).parameters.keys())
+    except (TypeError, ValueError):
+        return frozenset()
+
+
+_ROTAMER_PARAMS = _init_params(RotamerEnsemble)
+_GEN_PARAMS = _init_params(AdsorptionConfigurationGenerator.__init__)
+_GEOM_FILTER_PARAMS = _init_params(GeometryFilter.__init__)
+_GA_SITES_PARAMS = _init_params(GraphAtomsSites)
+_LADDER_PRESETS: dict[str, tuple[float, float]] = {
+    "L1": (45.0, 0.50),
+    "L2": (32.0, 0.35),
+    "L3": (24.0, 0.25),
+    "L4": (18.0, 0.20),
+    "L5": (14.0, 0.15),
+}
 
 __all__ = [
     "AdsorbateStrainFilter",
@@ -137,13 +171,16 @@ def _build_adsorbate_spec(
     if not smiles:
         return gas_atoms
     try:
-        ens = RotamerEnsemble(
-            str(smiles),
-            dihedrals="auto",
-            max_rotamers=max(1, int(max_rotamers)),
-            filter_clashes=True,
-            anchor=anchor,  # type: ignore[arg-type]
-        )
+        rot_kwargs: dict[str, Any] = {
+            "max_rotamers": max(1, int(max_rotamers)),
+            "anchor": anchor,
+        }
+        if "filter_clashes" in _ROTAMER_PARAMS:
+            rot_kwargs["dihedrals"] = "auto"
+            rot_kwargs["filter_clashes"] = True
+        else:
+            rot_kwargs["dihedrals"] = 3
+        ens = RotamerEnsemble(str(smiles), **rot_kwargs)
         # Ensure exact atomic-number parity with ``gas`` before adopting.
         resolved = ens.resolve()
         sample = resolved[0].atoms if resolved else None
@@ -183,6 +220,40 @@ def _build_dedup_stage(
     return TrialDeduplicator()
 
 
+def _sampling_from_ladder_compat(level: str | float) -> Sampling:
+    """Resolve ``L1``..``L5`` or angle ladder compatibly on ``0.3.3+``."""
+    from_ladder: Any = getattr(Sampling, "from_ladder", None)
+    if from_ladder is not None:
+        return from_ladder(
+            level,
+            hemisphere=True,
+            d_mode="adaptive",
+        )
+    if isinstance(level, int | float) and not isinstance(level, bool):
+        theta_deg = float(level)
+        d_step = round(max(0.05, min(0.75, 0.25 * (theta_deg / 20.0))), 4)
+    else:
+        key = str(level).strip().upper()
+        if key not in _LADDER_PRESETS:
+            raise ValueError(f"Unknown ladder level {level!r}.")
+        theta_deg, d_step = _LADDER_PRESETS[key]
+    theta = math.radians(theta_deg)
+    cap_area = 2.0 * math.pi * (1.0 - math.cos(theta))
+    n_oa = max(4, int(math.ceil(1.25 * (4.0 * math.pi) / max(cap_area, 1e-12))))
+    half_angle = 0.5 * theta
+    ball_vol = (4.0 / 3.0) * math.pi * (half_angle**3)
+    n_rot = max(4, int(math.ceil(1.5 * (math.pi**2) / max(ball_vol, 1e-12))))
+    n_d = max(2, int(round(3.0 / d_step)) + 1)
+    return Sampling(
+        n_oa=n_oa,
+        n_rot=n_rot,
+        n_d=n_d,
+        hemisphere=True,
+        include_normal=True,
+        d_mode="adaptive",
+    )
+
+
 def _build_sampling(
     *,
     ladder: str | None,
@@ -191,11 +262,7 @@ def _build_sampling(
 ) -> Sampling | None:
     if ladder:
         try:
-            return Sampling.from_ladder(
-                ladder,
-                hemisphere=True,
-                d_mode="adaptive",
-            )
+            return _sampling_from_ladder_compat(ladder)
         except Exception:
             pass
     n_oa = max(2, min(24, int(nfibonacci)))
@@ -226,13 +293,17 @@ def _run_adsorption_pipeline_poses(
     reference_substrate: Any,
 ) -> list[np.ndarray]:
     n_host = len(host_atoms)
+    gen_kwargs: dict[str, Any] = {
+        "sampling": sampling,
+        "anchor": anchor,
+    }
+    if "n_clean_substrate" in _GEN_PARAMS:
+        gen_kwargs["n_clean_substrate"] = n_sub_clean
     gen = AdsorptionConfigurationGenerator(
         host_atoms,
         site_src,
         ads_spec,
-        sampling=sampling,
-        anchor=anchor,  # type: ignore[arg-type]
-        n_clean_substrate=n_sub_clean,
+        **gen_kwargs,
     )
     gen_sites = getattr(gen, "_sites", None)
     n_sites_est = (
@@ -248,8 +319,15 @@ def _run_adsorption_pipeline_poses(
     )
     poses: list[np.ndarray] = []
     for scale in (float(filter_scale), 0.55):
-        stages: list[Any] = [GeometryFilter(scale=scale, floor_check="off")]
-        if max_strain is not None and float(max_strain) > 0.0:
+        geom_kwargs: dict[str, Any] = {"scale": scale}
+        if "floor_check" in _GEOM_FILTER_PARAMS:
+            geom_kwargs["floor_check"] = "off"
+        stages: list[Any] = [GeometryFilter(**geom_kwargs)]
+        if (
+            max_strain is not None
+            and float(max_strain) > 0.0
+            and AdsorbateStrainFilter is not None
+        ):
             stages.append(
                 AdsorbateStrainFilter(
                     max_strain=float(max_strain),
@@ -389,13 +467,19 @@ def generate_adsorption_candidates(
             if is_ads_raw is not None
             else None
         )
-        site_src = GraphAtomsSites(
-            max_ncore=max(1, int(max_ncore)),
-            unique=True,
-            reduce_method=reduce_method,
-            exclude_adsorbate_atoms=bool(exclude_adsorbate_atoms),
-            is_adsorbate=is_ads_tuple,
-        )
+        site_kwargs: dict[str, Any] = {
+            "max_ncore": max(1, int(max_ncore)),
+            "unique": True,
+            "reduce_method": reduce_method,
+        }
+        if "exclude_adsorbate_atoms" in _GA_SITES_PARAMS:
+            site_kwargs["exclude_adsorbate_atoms"] = bool(
+                exclude_adsorbate_atoms
+            )
+            site_kwargs["is_adsorbate"] = is_ads_tuple
+        elif bool(exclude_adsorbate_atoms) and is_ads_tuple is not None:
+            site_kwargs["active"] = tuple(not x for x in is_ads_tuple)
+        site_src = GraphAtomsSites(**site_kwargs)
 
     sampling = _build_sampling(
         ladder=ladder,

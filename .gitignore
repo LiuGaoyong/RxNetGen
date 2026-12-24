@@ -2,7 +2,7 @@ test.**
 **/.DS_Store
 .roundtable/**
 roundtable**
-docs/**
+docs/review-2026-12.md
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -15890,6 +15890,10 @@ packages:
   - dask>=2024.1 ; extra == 'dask-mpi'
   - distributed>=2024.1 ; extra == 'dask-mpi'
   - nequip ; extra == 'nequip'
+  - mkdocs>=1.6,<2.0 ; extra == 'docs'
+  - mkdocs-material>=9.5 ; extra == 'docs'
+  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
+  - mkdocstrings[python]>=0.26 ; extra == 'docs'
   requires_python: '>=3.12,<3.14'
 - pypi: https://files.pythonhosted.org/packages/2d/6a/8a9ac7d5e2f7cf53c459bfef90ebc17a2f8cd54b665af96799d4c534840e/nodeenv-1.12.0-py3-none-any.whl
   name: nodeenv

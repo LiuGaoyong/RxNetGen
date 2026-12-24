@@ -1,0 +1,116 @@
+name: Docs
+
+on:
+  # Refresh GitHub Pages on main whenever docs or public Python API docstrings
+  # change, and on every v* tag push (GitHub Actions ignores `paths` for tags,
+  # so every tag push refreshes the live site directly under Docs).
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "src/rxnetgen/**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/docs.yml"
+  # Validate docs build strictly on PRs (build only, no deployment).
+  pull_request:
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "src/rxnetgen/**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/docs.yml"
+  # Also trigger when a GitHub Release is published manually in the UI.
+  release:
+    types: [published]
+  # Allow manual deployment anytime (e.g. initial publish before a release).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
+jobs:
+  build:
+    name: Build bilingual docs (EN / ZH)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install documentation toolchain
+        run: uv sync --extra docs --no-dev --no-install-project
+
+      - name: Build static site
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: uv run --no-sync mkdocs build --strict
+
+      - name: Verify rendered HTML has no raw icons or broken math
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path("site")
+          errors = []
+          for html in sorted(root.rglob("*.html")):
+              body = re.sub(
+                  r"<(script|style|code|pre)\b[^>]*>.*?</\1>",
+                  "",
+                  html.read_text(encoding="utf-8"),
+                  flags=re.S,
+              )
+              body = re.sub(
+                  r'<(span|div) class="arithmatex">.*?</\1>',
+                  "",
+                  body,
+                  flags=re.S,
+              )
+              for pat in (
+                  r":(?:material|octicons|fontawesome)-[a-z0-9-]+:",
+                  r"\{\s*\.(?:lg|middle)\b",
+                  r"(?<!\\)\$\$",
+                  r":::\s+rxnetgen\.",
+              ):
+                  hits = re.findall(pat, body)
+                  if hits:
+                      errors.append(f"{html.relative_to(root)}: {hits[:5]}")
+          if errors:
+              print("Unrendered Markdown/icon/math syntax found:\n" + "\n".join(errors))
+              sys.exit(1)
+          PY
+
+      - name: Configure GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

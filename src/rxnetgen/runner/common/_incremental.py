@@ -440,11 +440,14 @@ class IncrementalKMCState:
         pattern_store: Mapping[str, SysGraph],
         pat_keys: Sequence[str],
     ) -> Any:
-        """Maintain a ``graphatoms.system.CatalogMatcher`` for exact matches."""
-        from graphatoms.system import CatalogMatcher
+        """Maintain a ``graphatoms.system.CatalogMatcher`` when available."""
+        import graphatoms.system as _ga_sys
 
+        catalog_cls: Any = getattr(_ga_sys, "CatalogMatcher", None)
+        if catalog_cls is None:
+            return None
         if self._catalog_matcher is None:
-            self._catalog_matcher = CatalogMatcher()
+            self._catalog_matcher = catalog_cls()
             self._catalog_keys.clear()
         for pk in pat_keys:
             if pk not in self._catalog_keys and pk in pattern_store:
@@ -529,6 +532,8 @@ class IncrementalKMCState:
         if len(exact_keys) < 4:
             return {}
         matcher = self._sync_catalog_matcher(pattern_store, exact_keys)
+        if matcher is None:
+            return {}
         cat_out = matcher.match_target(
             system,
             must_intersect=core_changed,
