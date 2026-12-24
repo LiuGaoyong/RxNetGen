@@ -11,7 +11,7 @@ from ase.calculators.calculator import Calculator
 from graphatoms.utils.parser import hydra_parse
 
 from rxnetgen.config import Config
-from rxnetgen.parallel._base import pin_worker_threads
+from rxnetgen.parallel import pin_worker_threads
 
 __all__ = [
     "_CALCULATOR_CACHE",

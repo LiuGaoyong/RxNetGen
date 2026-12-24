@@ -6,7 +6,6 @@ from ase.constraints import FixAtoms
 from rxnetgen.utils.asetools import (
     build_neb_images,
     call_dimer,
-    call_dimer_displace,
     call_neb,
     run_neb,
 )
@@ -20,8 +19,12 @@ def test_dimer_method() -> None:
     atoms.calc = EMT()
     atoms.get_potential_energy()
 
-    disp = call_dimer_displace(atoms, calc=atoms.calc)
-    print(disp)
+    rng = np.random.default_rng(42)
+    disp = np.zeros((len(atoms), 3), dtype=float)
+    free_mask = np.array([atom.tag == 0 for atom in atoms], dtype=bool)
+    disp[free_mask] = rng.normal(
+        0.0, 0.1, size=(int(np.count_nonzero(free_mask)), 3)
+    )
     lst, _ = call_dimer(
         atoms.copy(),
         calc=atoms.calc,

@@ -17,9 +17,12 @@ from rxnetgen.network import ReactionNetwork
 from rxnetgen.reaction import (
     ApplyPayload,
     EventBase,
-    count_distinct_graph_matches,
+    count_distinct_reaction_pathways,
     graph_isomorphism_match,
-    moved_reactant_atoms,
+)
+from rxnetgen.reaction._graph_ops import (
+    _pattern_spanning_edges,
+    _unwrap_coords_along_tree,
 )
 
 from ._calc_cache import resolve_worker_config
@@ -79,8 +82,17 @@ def record_reconstruction(
     n_atoms: int,
     *,
     persist: bool = True,
+    max_false_reuse_rate: float = 0.25,
+    min_window_samples: int = 4,
 ) -> tuple[bool, float, float]:
-    """Record an L3a reconstruction check and optionally halve delta."""
+    """Record L3a reconstruction check via per-atom RMSD & windowing.
+
+    Compares the per-atom Kabsch RMSD directly against ``delta`` (preventing
+    ``1/sqrt(N)`` shrinkage for larger local clusters) and gates
+    ``delta_halving`` on the sliding-window false-reuse rate so isolated noisy
+    reconstructions do not collapse ``delta`` monotonically.
+    """
+    del n_atoms
     geometry = config.geometry
     if not bool(geometry.reconstruction_check):
         return True, 0.0, float("inf")
@@ -91,11 +103,15 @@ def record_reconstruction(
         tolerance,
         network.equivalence.get_delta(for_cluster, default=tolerance),
     )
-    limit = delta / float(np.sqrt(max(int(n_atoms), 1)))
-    if rmsd > limit:
+    limit = float(delta)
+    if float(rmsd) > limit:
         network.equivalence.record_failure(for_cluster, default=tolerance)
         if bool(geometry.delta_halving):
-            network.equivalence.halve(for_cluster, default=tolerance)
+            win_rate = network.equivalence.recent_false_reuse_rate(
+                for_cluster, min_samples=min_window_samples
+            )
+            if win_rate is not None and win_rate > float(max_false_reuse_rate):
+                network.equivalence.halve(for_cluster, default=tolerance)
         if persist:
             network.persistence_equivalence()
         return False, delta, limit
@@ -296,23 +312,30 @@ def _match_graph_isomorphism(
 
     exact = graph_isomorphism_match(system, pattern)
     if exact is not None:
-        if system.is_periodic or pattern.is_periodic:
-            return exact
-        pos_pat = pattern.positions
-        pos_sys = system.positions
-        n_atoms = len(pattern)
-        valid_rows = [
-            row
-            for row in exact
-            if float(kabsch(A=pos_pat, B=pos_sys[row])[2])
-            * float(np.sqrt(n_atoms))
-            <= float(tolerance) + 1e-12
-        ]
+        tree = _pattern_spanning_edges(pattern)
+        pos_pat = (
+            _unwrap_coords_along_tree(
+                pattern.positions, tree, pattern.ase_cell, pattern.ase_pbc
+            )
+            if pattern.is_periodic
+            else np.asarray(pattern.positions, dtype=float)
+        )
+        pos_sys = np.asarray(system.positions, dtype=float)
+        use_sys_pbc = bool(system.is_periodic)
+        valid_rows: list[np.ndarray] = []
+        for row in exact:
+            b_pos = (
+                _unwrap_coords_along_tree(
+                    pos_sys[row], tree, system.ase_cell, system.ase_pbc
+                )
+                if use_sys_pbc
+                else pos_sys[row]
+            )
+            if float(kabsch(A=pos_pat, B=b_pos)[2]) <= float(tolerance) + 1e-12:
+                valid_rows.append(row)
         if valid_rows:
             return np.asarray(valid_rows, dtype=np.int32)
 
-    if system.is_periodic or pattern.is_periodic:
-        return None
     itlee_res = pattern.get_itlee_equiv(
         system,
         tolerance=float(tolerance),
@@ -413,23 +436,42 @@ def _match_pattern(
         )
     if isinstance(result, int):
         raise TypeError("Expected match-mode array or None, got integer count.")
-    return result
+    if result is None or isinstance(result, np.ndarray):
+        return result
+    return np.asarray(result, dtype=np.int32)
 
 
 def compute_bkl_nmatched_override(
     network: ReactionNetwork,
     matching_dct: Mapping[tuple[str, bool], np.ndarray],
     reuse_mode: str = "subgraph",
-) -> dict[tuple[str, bool], int] | None:
-    """Compute per-event site multiplicity overrides for ``reuse_mode``."""
-    if str(reuse_mode).lower() != "graph":
-        return None
+) -> dict[tuple[str, bool], int]:
+    """Compute exact distinct reaction-pathway counts via ``Aut(R -> T -> P)``.
+
+    Uses right-coset partitioning of ``Aut_R(R -> T -> P)`` for both
+    ``"subgraph"`` and ``"graph"`` reuse modes so pathway degeneracies (such as
+    fcc(111) top <-> bridge 6x vs 2x) obey exact microscopic reversibility.
+    """
+    del reuse_mode
     out: dict[tuple[str, bool], int] = {}
     for (rxn_key, is_forward), mm in matching_dct.items():
-        _, payload = network.read_event_for_apply(rxn_key)
+        if isinstance(mm, int | np.integer):
+            out[(rxn_key, is_forward)] = int(mm)
+            continue
+        info, payload = network.read_event_for_apply(rxn_key)
         eff = payload if is_forward else payload.reversed
-        moved = moved_reactant_atoms(r=eff.R, p=eff.P, g=eff.G)
-        out[(rxn_key, is_forward)] = count_distinct_graph_matches(mm, moved)
+        t_graph: SysGraph | None = None
+        if info.key_t is not None and network.contain_sysgraph(
+            info.key_t, "ts"
+        ):
+            t_graph = network.read_sysgraph(info.key_t, "ts", True)
+        out[(rxn_key, is_forward)] = count_distinct_reaction_pathways(
+            mm,
+            r=eff.R,
+            p=eff.P,
+            t=t_graph,
+            g=eff.G,
+        )
     return out
 
 

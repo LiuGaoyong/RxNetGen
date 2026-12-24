@@ -6,11 +6,13 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 from ase.geometry import find_mic
 from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import Gas, SysGraph
 
 from ._graph_ops import (
+    _orthogonal_rmsd,
     _pattern_spanning_edges,
     _unwrap_coords_along_tree,
     normalize_match_row,
@@ -28,8 +30,17 @@ def _align_pattern_to_atoms(
     r_graph: SysGraph,
     atoms: Atoms,
     matched_indxs: list[int] | np.ndarray,
-) -> tuple[np.ndarray, Any, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Kabsch-align ``r_graph`` onto ``atoms`` with periodic MIC unwrapping."""
+    *,
+    allow_reflection: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Align ``r_graph`` onto ``atoms`` with periodic MIC unwrapping.
+
+    Returns orthogonal ``3x3`` matrix ``rot_mat`` satisfying
+    ``(pos_r - centroid_r) ~= (pos_sys - centroid_sys) @ rot_mat.T`` so the
+    inverse mapping back to ``atoms`` frame is simply ``vec @ rot_mat``.
+    Allows ``O(3)`` reflections by default for parity-invariant PESs (e.g.
+    ``C_3v`` mirror planes on fcc(111)).
+    """
     if not isinstance(atoms, Atoms):
         raise TypeError(f"Expected ase.Atoms, got {type(atoms)}.")
     n_r = len(r_graph)
@@ -45,10 +56,43 @@ def _align_pattern_to_atoms(
     pos_sys = _unwrap_coords_along_tree(
         atoms.positions[sys_idx], tree, atoms.cell, atoms.pbc
     )
-    rot, _, rmsd = kabsch(A=pos_r, B=pos_sys)
+    if allow_reflection:
+        rot_mat, rmsd = _orthogonal_rmsd(pos_r, pos_sys, allow_reflection=True)
+    else:
+        rot, _, rmsd = kabsch(A=pos_r, B=pos_sys)
+        rot_mat = np.asarray(rot.as_matrix(), dtype=float)
     centroid_r = np.mean(pos_r, axis=0)
     centroid_sys = np.mean(pos_sys, axis=0)
-    return sys_idx, rot, pos_r, centroid_r, centroid_sys, float(rmsd)
+    return sys_idx, rot_mat, pos_r, centroid_r, centroid_sys, float(rmsd)
+
+
+def _fixed_indices_from_atoms(atoms: Atoms) -> np.ndarray:
+    """Return sorted fixed indices from ``FixAtoms`` or ``is_fix``."""
+    n = len(atoms)
+    if n == 0:
+        return np.empty(0, dtype=int)
+    fixed = np.zeros(n, dtype=bool)
+    for con in atoms.constraints or ():
+        if isinstance(con, FixAtoms):
+            idx = np.asarray(con.get_indices(), dtype=int)
+            fixed[idx[(idx >= 0) & (idx < n)]] = True
+    if not np.any(fixed) and "is_fix" in atoms.info:
+        arr = np.asarray(atoms.info["is_fix"], dtype=bool)
+        if len(arr) == n:
+            fixed = arr
+    return np.flatnonzero(fixed)
+
+
+def _apply_fixed_constraint(atoms_out: Atoms, fixed_idx: np.ndarray) -> Atoms:
+    """Attach ``FixAtoms`` and ``info['is_fix']`` to ``atoms_out``."""
+    n = len(atoms_out)
+    valid = fixed_idx[(fixed_idx >= 0) & (fixed_idx < n)]
+    if valid.size > 0:
+        atoms_out.set_constraint(FixAtoms(indices=valid.tolist()))
+        mask = np.zeros(n, dtype=bool)
+        mask[valid] = True
+        atoms_out.info["is_fix"] = mask
+    return atoms_out
 
 
 def apply_reaction_once(
@@ -61,10 +105,10 @@ def apply_reaction_once(
     """Apply an atom-conserving (or common-prefix) displacement once."""
     out_info = dict(atoms.info) if info is None else dict(info)
     out_info.pop("is_outer", None)
-    sys_idx, rot, _, _, _, rmsd = _align_pattern_to_atoms(
+    fixed_idx = _fixed_indices_from_atoms(atoms)
+    sys_idx, rot_mat, _, _, _, rmsd = _align_pattern_to_atoms(
         r_graph, atoms, matched_indxs
     )
-    rot_inv = rot.inv()
     n = min(len(r_graph), len(p_graph), len(sys_idx))
     raw_diff = np.asarray(p_graph.positions[:n], dtype=float) - np.asarray(
         r_graph.positions[:n], dtype=float
@@ -76,17 +120,19 @@ def apply_reaction_once(
             pbc=r_graph.ase_pbc,  # type: ignore[arg-type]
         )
     geom = atoms.positions.copy()
-    geom[sys_idx[:n], :] += rot_inv.apply(raw_diff)
-    return (
-        Atoms(
-            numbers=atoms.numbers,
-            positions=geom,
-            cell=atoms.cell,
-            pbc=atoms.pbc,
-            info=out_info,
-        ),
-        rmsd,
+    geom[sys_idx[:n], :] += raw_diff @ rot_mat
+    if fixed_idx.size > 0:
+        # Enforce strict 0.0 A drift on fixed substrate atoms.
+        geom[fixed_idx] = atoms.positions[fixed_idx]
+    out_atoms = Atoms(
+        numbers=atoms.numbers,
+        positions=geom,
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+        info=out_info,
     )
+    _apply_fixed_constraint(out_atoms, fixed_idx)
+    return out_atoms, rmsd
 
 
 def apply_adsorption_once(
@@ -100,10 +146,10 @@ def apply_adsorption_once(
     out_info = dict(atoms.info) if info is None else dict(info)
     out_info.pop("is_outer", None)
     out_info.pop("is_core", None)
-    sys_idx, rot, pos_r, centroid_r, centroid_sys, rmsd = (
+    fixed_idx = _fixed_indices_from_atoms(atoms)
+    sys_idx, rot_mat, pos_r, centroid_r, centroid_sys, rmsd = (
         _align_pattern_to_atoms(r_graph, atoms, matched_indxs)
     )
-    rot_inv = rot.inv()
     n_r = len(r_graph)
     n_ads = len(p_graph) - n_r
     if n_ads <= 0:
@@ -129,8 +175,10 @@ def apply_adsorption_once(
         ads_pos_p = (pos_r[0] + raw_diff[0]) + ads_delta
 
     geom_host = atoms.positions.copy()
-    geom_host[sys_idx, :] += rot_inv.apply(raw_diff)
-    ads_pos_sys = rot_inv.apply(ads_pos_p - centroid_r) + centroid_sys
+    geom_host[sys_idx, :] += raw_diff @ rot_mat
+    if fixed_idx.size > 0:
+        geom_host[fixed_idx] = atoms.positions[fixed_idx]
+    ads_pos_sys = (ads_pos_p - centroid_r) @ rot_mat + centroid_sys
 
     if "is_fix" in out_info and out_info["is_fix"] is not None:
         out_info["is_fix"] = np.append(
@@ -149,16 +197,15 @@ def apply_adsorption_once(
         [atoms.numbers, np.asarray(p_graph.numbers[n_r:], dtype=int)]
     )
     new_positions = np.vstack([geom_host, ads_pos_sys])
-    return (
-        Atoms(
-            numbers=new_numbers,
-            positions=new_positions,
-            cell=atoms.cell,
-            pbc=atoms.pbc,
-            info=out_info,
-        ),
-        rmsd,
+    out_atoms = Atoms(
+        numbers=new_numbers,
+        positions=new_positions,
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+        info=out_info,
     )
+    _apply_fixed_constraint(out_atoms, fixed_idx)
+    return out_atoms, rmsd
 
 
 def apply_desorption_once(

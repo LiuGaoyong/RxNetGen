@@ -21,8 +21,12 @@ from rxnetgen.config import (
 )
 from rxnetgen.network._attempt import KnownEventFingerprint, compute_vib_indices
 from rxnetgen.reaction import Adsorption, Reaction
+from rxnetgen.runner.common._substrate import (
+    bond_change_violates_fixed_policy,
+    resolve_substrate_policy,
+)
 from rxnetgen.utils import asetools
-from rxnetgen.utils.adsorption import Helper
+from rxnetgen.utils.adsorption import generate_adsorption_candidates
 
 from ._calc_cache import _extract_cached_energy_and_fmax
 from ._dimer_search import _matches_known_fingerprint, _provisional_event_hash
@@ -182,7 +186,7 @@ def helper_neb(
         graph_label = graph.get_key_for_metadata()
     calc: Calculator = _helper.get_calculator(config)
     initial_atoms: Atoms = graph.to_ase(
-        exclude_bond_attibutes=True,
+        exclude_bond_attributes=True,
         exclude_energetics=True,
     ).copy()
     neb_lst: list[Atoms] = []
@@ -217,8 +221,9 @@ def helper_neb(
             nimages=int(nimages),
             max_steps=int(config.optimizer.steps),
             fmax=float(config.event.max_force),
-            calc_factory=lambda: hydra_parse(  # type: ignore[arg-type]
-                config.calculator, Calculator
+            calc_factory=lambda: hydra_parse(
+                config.calculator,  # type: ignore[arg-type]
+                Calculator,
             ),
             calculators=_helper.get_neb_calculators(config, int(nimages)),
             initial_optimized=initial_opt,
@@ -308,23 +313,61 @@ def _prepare_adsorbate_atoms(
         )
         if len(eff_core) == 0:
             raise ValueError("graph must have core")
-        adsorption_helper = Helper(
-            atoms=graph.to_ase(
-                exclude_bond_attibutes=True,
-                exclude_energetics=True,
-            ).copy(),
-            adsorbate=gas,
-            core=eff_core,
+        ads_cfg = getattr(config, "adsorption", None)
+        poses = generate_adsorption_candidates(
+            graph,
+            [eff_core],
+            gas,
+            max_per_core=max(
+                4,
+                int(getattr(ads_cfg, "max_per_core", 8))
+                if ads_cfg is not None
+                else 8,
+            ),
             nfibonacci=int(config.exploration.nfibonacci),
-            use_direct=True,
-            use_raw=True,
+            filter_scale=(
+                float(getattr(ads_cfg, "filter_scale", 0.85))
+                if ads_cfg is not None
+                else 0.85
+            ),
+            ladder=(
+                str(getattr(ads_cfg, "ladder", "L2"))
+                if ads_cfg is not None
+                else None
+            ),
+            use_rotamers=(
+                bool(getattr(ads_cfg, "use_rotamers", True))
+                if ads_cfg is not None
+                else False
+            ),
+            max_strain=(
+                getattr(ads_cfg, "max_strain", None)
+                if ads_cfg is not None
+                else None
+            ),
+            dedup_method=(
+                str(getattr(ads_cfg, "dedup_method", "local_bliss"))
+                if ads_cfg is not None
+                else "local_bliss"
+            ),
+            exclude_adsorbate_atoms=(
+                bool(getattr(ads_cfg, "exclude_adsorbate_atoms", True))
+                if ads_cfg is not None
+                else True
+            ),
+            parse_bonds=config.bonds,  # type: ignore[arg-type]
         )
+        if not poses:
+            raise ValueError("No valid adsorption poses generated.")
         eff_irun = (
-            int(np.random.randint(0, adsorption_helper.nrun))
+            int(np.random.randint(0, len(poses)))
             if irun is None
-            else int(irun)
+            else (int(irun) % len(poses))
         )
-        initial_atoms = adsorption_helper(irun=eff_irun)
+        return Atoms(
+            numbers=np.asarray(gas.numbers, dtype=int),
+            positions=np.asarray(poses[eff_irun], dtype=float),
+        )
     if not isinstance(initial_atoms, Atoms):
         raise TypeError("Adsorption helper did not return an ASE Atoms object.")
     return Atoms(
@@ -419,10 +462,31 @@ def helper_adsorption_detailed(
             HelperException(msg=product_result, label=graph_label), lst
         )
 
+    sub_policy = resolve_substrate_policy(config)
     if not allow_fixed_atoms_adsorption:
-        break_bonds, make_bonds = graph.bond_difference(product_result)
-        diff_bonds = np.asarray(break_bonds + make_bonds)
-        if np.any(np.isin(diff_bonds, product_result.idx_fix)):
+        # Check substrate–substrate fixed bonds; allow new adsorbate–substrate
+        # bonds when substrate policy permits fixed-slab catalysis.
+        allow_ads_sub = (
+            sub_policy.allow_adsorbate_substrate_bond_changes
+            and sub_policy.fix_mode != "from_atoms"
+        )
+        if bond_change_violates_fixed_policy(
+            init_graph,
+            product_result,
+            allow_fixed_bonds_change=False,
+            allow_adsorbate_substrate_bond_changes=allow_ads_sub,
+        ) or (
+            not allow_ads_sub
+            and np.any(
+                np.isin(
+                    np.asarray(
+                        list(graph.bond_difference(product_result)[0])
+                        + list(graph.bond_difference(product_result)[1])
+                    ),
+                    product_result.idx_fix,
+                )
+            )
+        ):
             kp = product_result.get_key_for_metadata()
             return _fail(
                 HelperException(

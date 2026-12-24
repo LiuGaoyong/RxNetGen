@@ -15,10 +15,13 @@ __all__ = [
     "BatchPlateauRule",
     "CoverageStats",
     "FixedBudgetRule",
+    "GoodTuringStoppingRule",
     "LegacyXuWilliamsRule",
+    "RateWeightedCoverageRule",
     "StoppingRule",
     "build_stopping_rule",
     "compute_coverage_stats",
+    "compute_rate_weighted_unseen_bound",
 ]
 
 
@@ -90,6 +93,54 @@ def compute_coverage_stats(
     )
 
 
+def compute_rate_weighted_unseen_bound(
+    hits: Mapping[str, int],
+    barriers_ev: Mapping[str, float] | None = None,
+    *,
+    temperature: float = 300.0,
+) -> float:
+    """Return Boltzmann rate-weighted unseen-flux bound ``eps_rate^dagger``.
+
+    Weights each channel ``e`` by ``w_e = exp(-(Ea_e - Ea_min)/(kB T))``
+    so low-barrier dominant pathways dominate the completeness requirement while
+    rare high-barrier singletons do not stall convergence. Reduces to the
+    unweighted Good-Turing upper bound when all barriers are equal.
+    """
+    from ase.units import kB
+
+    active = {k: int(v) for k, v in hits.items() if int(v) > 0}
+    if not active:
+        return 1.0
+    kbt = max(1e-6, float(kB) * float(temperature))
+    b_map = barriers_ev or {}
+    known_b = [
+        float(b_map[k])
+        for k in active
+        if k in b_map and math.isfinite(float(b_map[k]))
+    ]
+    e_min = min(known_b) if known_b else 0.0
+
+    w_tot = 0.0
+    w_single = 0.0
+    w_single_sq = 0.0
+    w_max = 0.0
+    for k, cnt in active.items():
+        ea = b_map.get(k)
+        if ea is not None and math.isfinite(float(ea)) and known_b:
+            w = math.exp(max(-700.0, -(float(ea) - e_min) / kbt))
+        else:
+            w = 1.0
+        w_max = max(w_max, w)
+        w_tot += float(cnt) * w
+        if cnt == 1:
+            w_single += w
+            w_single_sq += w * w
+    if w_tot <= 0.0:
+        return 1.0
+    bound = (w_single + 2.0 * math.sqrt(w_single_sq + w_max * w_max)) / w_tot
+    return float(min(1.0, max(0.0, bound)))
+
+
 class StoppingRule(Protocol):
     """Protocol for cluster exploration stopping criteria."""
 
@@ -102,12 +153,14 @@ class StoppingRule(Protocol):
         min_found: int | None = None,
     ) -> bool:
         """Return whether exploration of the cluster should stop."""
+        ...
 
     def coverage(
         self,
         recorder: OldNewRecorder4Confidence,
     ) -> CoverageStats:
         """Return Good-Turing / Chao1 diagnostics for the cluster."""
+        ...
 
 
 class LegacyXuWilliamsRule:
@@ -255,11 +308,122 @@ class FixedBudgetRule:
         )
 
 
+class GoodTuringStoppingRule:
+    """Stop once Good-Turing unseen-mass upper bound falls below ``delta``."""
+
+    name: str = "good_turing"
+
+    def __init__(
+        self,
+        *,
+        delta: float = 0.05,
+        min_samples: int = 12,
+        min_dir_id: int = 0,
+        max_attempts: int = 1000,
+        taw_ev: float | None = None,
+    ) -> None:
+        if not (0.0 < float(delta) < 1.0):
+            raise ValueError(f"delta must lie in (0, 1), got {delta!r}.")
+        self.delta = float(delta)
+        self.min_samples = max(1, int(min_samples))
+        self.min_dir_id = max(0, int(min_dir_id))
+        self.max_attempts = max(1, int(max_attempts))
+        self.taw_ev = taw_ev
+
+    def should_stop(
+        self,
+        recorder: OldNewRecorder4Confidence,
+        *,
+        min_found: int | None = None,
+    ) -> bool:
+        del min_found
+        if recorder.total >= self.max_attempts:
+            return True
+        if self.min_dir_id > 0 and recorder.next_dir_id < self.min_dir_id:
+            return False
+        stats = self.coverage(recorder)
+        if stats.n_success < self.min_samples:
+            return False
+        return stats.good_turing_upper <= self.delta
+
+    def coverage(
+        self,
+        recorder: OldNewRecorder4Confidence,
+    ) -> CoverageStats:
+        return compute_coverage_stats(
+            recorder.active_hits(self.taw_ev),
+            n_fail=recorder.fail,
+        )
+
+
+class RateWeightedCoverageRule:
+    """Stop once Boltzmann rate-weighted unseen flux bound <= ``delta``."""
+
+    name: str = "rate_weighted"
+
+    def __init__(
+        self,
+        *,
+        delta: float = 0.05,
+        temperature: float = 300.0,
+        min_samples: int = 12,
+        min_dir_id: int = 0,
+        max_attempts: int = 1000,
+        taw_ev: float | None = None,
+    ) -> None:
+        if not (0.0 < float(delta) < 1.0):
+            raise ValueError(f"delta must lie in (0, 1), got {delta!r}.")
+        if float(temperature) <= 0.0:
+            raise ValueError("temperature must be positive.")
+        self.delta = float(delta)
+        self.temperature = float(temperature)
+        self.min_samples = max(1, int(min_samples))
+        self.min_dir_id = max(0, int(min_dir_id))
+        self.max_attempts = max(1, int(max_attempts))
+        self.taw_ev = taw_ev
+
+    def unseen_flux_bound(
+        self,
+        recorder: OldNewRecorder4Confidence,
+    ) -> float:
+        return compute_rate_weighted_unseen_bound(
+            recorder.active_hits(self.taw_ev),
+            recorder.hit_barriers,
+            temperature=self.temperature,
+        )
+
+    def should_stop(
+        self,
+        recorder: OldNewRecorder4Confidence,
+        *,
+        min_found: int | None = None,
+    ) -> bool:
+        del min_found
+        if recorder.total >= self.max_attempts:
+            return True
+        if self.min_dir_id > 0 and recorder.next_dir_id < self.min_dir_id:
+            return False
+        stats = self.coverage(recorder)
+        if stats.n_success < self.min_samples:
+            return False
+        return self.unseen_flux_bound(recorder) <= self.delta
+
+    def coverage(
+        self,
+        recorder: OldNewRecorder4Confidence,
+    ) -> CoverageStats:
+        return compute_coverage_stats(
+            recorder.active_hits(self.taw_ev),
+            n_fail=recorder.fail,
+        )
+
+
 def build_stopping_rule(
     config: ExplConfig,
     *,
     confidence_override: float | None = None,
     temperature: float | None = None,
+    min_dir_id: int = 0,
 ) -> StoppingRule:
     """Build the configured :class:`StoppingRule` from ``ExplConfig``."""
     from rxnetgen.config import effective_taw_ev
@@ -269,6 +433,11 @@ def build_stopping_rule(
     taw_ev: float | None = None
     if temperature is not None:
         taw_ev, _ = effective_taw_ev(config, float(temperature))
+    eff_min_dir = (
+        int(min_dir_id)
+        if bool(getattr(config, "min_l0_l1_complete", False))
+        else 0
+    )
     if rule_name == "legacy":
         conf = (
             float(confidence_override)
@@ -289,7 +458,25 @@ def build_stopping_rule(
         )
     if rule_name == "fixed_budget":
         return FixedBudgetRule(max_attempts=max_attempts, taw_ev=taw_ev)
+    if rule_name == "good_turing":
+        return GoodTuringStoppingRule(
+            delta=float(getattr(config, "good_turing_delta", 0.05)),
+            min_dir_id=eff_min_dir,
+            max_attempts=max_attempts,
+            taw_ev=taw_ev,
+        )
+    if rule_name == "rate_weighted":
+        return RateWeightedCoverageRule(
+            delta=float(getattr(config, "good_turing_delta", 0.05)),
+            temperature=float(temperature)
+            if temperature is not None
+            else 300.0,
+            min_dir_id=eff_min_dir,
+            max_attempts=max_attempts,
+            taw_ev=taw_ev,
+        )
     raise ValueError(
         f"Unknown stopping_rule {rule_name!r}. "
-        "Choose from 'legacy', 'batch_plateau', or 'fixed_budget'."
+        "Choose from 'legacy', 'batch_plateau', 'fixed_budget', "
+        "'good_turing', or 'rate_weighted'."
     )

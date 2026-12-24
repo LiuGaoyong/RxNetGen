@@ -126,7 +126,7 @@ def test_filter_steric_clashes_removes_blocked_sites() -> None:
     # Apply kept_clean[0] to find where the adatom lands, then place a spectator
     # Pt atom directly on top of that landing site to force a steric clash.
     base_at = sys_opt.to_ase(
-        exclude_energetics=True, exclude_bond_attibutes=True
+        exclude_energetics=True, exclude_bond_attributes=True
     )
     cand0, _ = rxn.apply_once(base_at.copy(), kept_clean[0])
     disp0 = np.linalg.norm(cand0.positions - base_at.positions, axis=1)
@@ -254,7 +254,7 @@ def test_recycle_event_method_a_and_b_under_strain() -> None:
     # Apply 2.5% lateral tensile strain to perturb the local barrier while
     # preserving the exact bond graph topology.
     strained_at = sys_opt.to_ase(
-        exclude_energetics=True, exclude_bond_attibutes=True
+        exclude_energetics=True, exclude_bond_attributes=True
     ).copy()
     strained_at.info.clear()
     if sys_opt.idx_fix is not None and len(sys_opt.idx_fix) > 0:

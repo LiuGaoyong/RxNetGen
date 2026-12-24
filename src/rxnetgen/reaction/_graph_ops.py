@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -24,10 +25,14 @@ __all__ = [
     "_unwrap_coords_along_tree",
     "compute_event_hash",
     "count_distinct_graph_matches",
+    "count_distinct_reaction_pathways",
     "graph_isomorphism_match",
     "moved_reactant_atoms",
     "normalize_match_row",
     "normalize_match_rows",
+    "partition_reaction_pathway_cosets",
+    "reaction_automorphism_generators",
+    "reaction_automorphism_order",
     "select_match_row_for_apply",
     "simplify_rtgp_graphs",
 ]
@@ -109,11 +114,334 @@ def moved_reactant_atoms(
     if not moved:
         n_common = min(n_r, n_p)
         if n_common > 0:
-            disp = np.linalg.norm(
-                p.positions[:n_common] - r.positions[:n_common], axis=1
-            )
+            diff = p.positions[:n_common] - r.positions[:n_common]
+            if r.is_periodic:
+                _, disp = find_mic(
+                    diff,
+                    r.ase_cell,
+                    pbc=r.ase_pbc,  # type: ignore[arg-type]
+                )
+            else:
+                disp = np.linalg.norm(diff, axis=1)
             moved = {int(i) for i in np.flatnonzero(disp >= min_distance)}
     return moved if moved else set(range(n_r))
+
+
+_AUT_GENS_CACHE: OrderedDict[
+    tuple[str, str, str, str], tuple[tuple[int, ...], ...]
+] = OrderedDict()
+_AUT_GENS_CACHE_MAX = 2048
+
+
+def _build_joint_reaction_graph(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+) -> tuple[Any, list[int], int]:
+    """Build edge-subdivided joint ``(R, T, P)`` graph and vertex colors."""
+    import igraph
+
+    n_r = len(r)
+    n_p = len(p)
+    n_tot = max(n_r, n_p)
+    if t is not None:
+        n_tot = max(n_tot, len(t))
+
+    r_cols = np.asarray(r.node_colors, dtype=int)
+    p_cols = np.asarray(p.node_colors, dtype=int)
+    t_cols = np.asarray(t.node_colors, dtype=int) if t is not None else None
+    r_nums = np.asarray(r.numbers, dtype=int)
+    p_nums = np.asarray(p.numbers, dtype=int)
+    t_nums = np.asarray(t.numbers, dtype=int) if t is not None else None
+
+    # If no bond changes exist (purely geometric rearrangement / distortion),
+    # distinguish geometrically moved atoms in vertex coloring so Aut(R->T->P)
+    # breaks symmetry along the displaced coordinates.
+    geom_moved: set[int] = set()
+    if len(_moved_atoms_by_graph(r=r, p=p, t=t)) == 0:
+        n_common = min(n_r, n_p)
+        if n_common > 0:
+            diff_rp = np.asarray(p.positions[:n_common], dtype=float) - (
+                np.asarray(r.positions[:n_common], dtype=float)
+            )
+            if r.is_periodic:
+                _, d_rp = find_mic(
+                    diff_rp,
+                    r.ase_cell,
+                    pbc=r.ase_pbc,  # type: ignore[arg-type]
+                )
+            else:
+                d_rp = np.linalg.norm(diff_rp, axis=1)
+            geom_moved.update(int(i) for i in np.flatnonzero(d_rp >= 0.05))
+        if t is not None and min(n_r, len(t)) > 0:
+            nc_t = min(n_r, len(t))
+            diff_rt = np.asarray(t.positions[:nc_t], dtype=float) - (
+                np.asarray(r.positions[:nc_t], dtype=float)
+            )
+            if r.is_periodic:
+                _, d_rt = find_mic(
+                    diff_rt,
+                    r.ase_cell,
+                    pbc=r.ase_pbc,  # type: ignore[arg-type]
+                )
+            else:
+                d_rt = np.linalg.norm(diff_rt, axis=1)
+            geom_moved.update(int(i) for i in np.flatnonzero(d_rt >= 0.05))
+
+    atom_palette: dict[tuple[int, int, int, int, int], int] = {}
+    atom_colors: list[int] = []
+    for i in range(n_tot):
+        z_i = (
+            int(r_nums[i])
+            if i < n_r
+            else (
+                int(p_nums[i])
+                if i < n_p
+                else (int(t_nums[i]) if t_nums is not None else 0)
+            )
+        )
+        cr = int(r_cols[i]) if i < n_r else -1
+        cp = int(p_cols[i]) if i < n_p else -1
+        ct = int(t_cols[i]) if t_cols is not None and i < len(t_cols) else -1
+        gm = 1 if i in geom_moved else 0
+        key = (z_i, cr, cp, ct, gm)
+        cid = atom_palette.get(key)
+        if cid is None:
+            cid = len(atom_palette)
+            atom_palette[key] = cid
+        atom_colors.append(cid)
+
+    edge_masks: dict[tuple[int, int], int] = {}
+    for bit, graph in ((1, r), (2, p), (4, t)):
+        if graph is None:
+            continue
+        pair = getattr(graph, "pair", None)
+        if pair is None or len(pair) == 0:
+            continue
+        for raw_u, raw_v in np.asarray(pair, dtype=int):
+            u, v = int(raw_u), int(raw_v)
+            if u == v:
+                continue
+            e = (u, v) if u < v else (v, u)
+            edge_masks[e] = edge_masks.get(e, 0) | bit
+
+    base_edge_color = len(atom_palette) + 1
+    edges_sub: list[tuple[int, int]] = []
+    colors = list(atom_colors)
+    next_vid = n_tot
+    for (u, v), mask in sorted(edge_masks.items()):
+        edges_sub.append((u, next_vid))
+        edges_sub.append((next_vid, v))
+        colors.append(base_edge_color + mask)
+        next_vid += 1
+
+    g_joint = igraph.Graph(n=next_vid, edges=edges_sub, directed=False)
+    return g_joint, colors, n_r
+
+
+def reaction_automorphism_generators(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+) -> list[np.ndarray]:
+    """Return BLISS generators of ``Aut(R->T->P)`` on ``V(R)``."""
+    cache_key = (
+        str(r.hash),
+        str(p.hash),
+        str(t.hash) if t is not None else "",
+        str(g.hash) if g is not None else "",
+    )
+    cached = _AUT_GENS_CACHE.get(cache_key)
+    if cached is not None:
+        _AUT_GENS_CACHE.move_to_end(cache_key)
+        return [np.asarray(perm, dtype=np.int32) for perm in cached]
+
+    g_joint, colors, n_r = _build_joint_reaction_graph(r, p, t)
+    raw_gens = g_joint.automorphism_group(color=colors, sh="fl")
+    ident = tuple(range(n_r))
+    seen: set[tuple[int, ...]] = set()
+    kept: list[tuple[int, ...]] = []
+    for gen in raw_gens:
+        proj = tuple(int(gen[i]) for i in range(n_r))
+        if proj != ident and proj not in seen:
+            seen.add(proj)
+            kept.append(proj)
+
+    kept_tup = tuple(kept)
+    _AUT_GENS_CACHE[cache_key] = kept_tup
+    while len(_AUT_GENS_CACHE) > _AUT_GENS_CACHE_MAX:
+        _AUT_GENS_CACHE.popitem(last=False)
+    return [np.asarray(perm, dtype=np.int32) for perm in kept_tup]
+
+
+def _compose_perm(p1: tuple[int, ...], p2: tuple[int, ...]) -> tuple[int, ...]:
+    """Return composition ``p1 o p2`` (i.e. ``i -> p1[p2[i]]``)."""
+    return tuple(p1[p2[i]] for i in range(len(p1)))
+
+
+def _invert_perm(p: tuple[int, ...]) -> tuple[int, ...]:
+    """Return inverse permutation of ``p``."""
+    inv = [0] * len(p)
+    for i, target in enumerate(p):
+        inv[target] = i
+    return tuple(inv)
+
+
+def _schreier_sims_order(gens: list[tuple[int, ...]], n: int) -> int:
+    """Compute exact order of a finite permutation group via Schreier-Sims."""
+    if not gens or n <= 1:
+        return 1
+    ident = tuple(range(n))
+    cur_gens = [g for g in gens if g != ident]
+    if not cur_gens:
+        return 1
+
+    # Pick first moved point as base point.
+    base = next(
+        (i for i in range(n) if any(g[i] != i for g in cur_gens)),
+        None,
+    )
+    if base is None:
+        return 1
+
+    # BFS orbit of ``base`` with Schreier transversals u[pt] mapping base -> pt.
+    transversal: dict[int, tuple[int, ...]] = {base: ident}
+    queue = [base]
+    while queue:
+        pt = queue.pop()
+        u_pt = transversal[pt]
+        for g in cur_gens:
+            nxt = g[pt]
+            if nxt not in transversal:
+                transversal[nxt] = _compose_perm(g, u_pt)
+                queue.append(nxt)
+
+    # Schreier generators for the point stabilizer of ``base``.
+    stab_set: set[tuple[int, ...]] = set()
+    for pt, u_pt in transversal.items():
+        for g in cur_gens:
+            g_u = _compose_perm(g, u_pt)
+            u_nxt = transversal[g[pt]]
+            sch = _compose_perm(_invert_perm(u_nxt), g_u)
+            if sch != ident:
+                stab_set.add(sch)
+
+    # Prune redundant Schreier generators via Sims filter (at most n*(n-1)/2).
+    table: dict[tuple[int, int], tuple[int, ...]] = {}
+    pruned: list[tuple[int, ...]] = []
+    for perm in stab_set:
+        cur = perm
+        for idx in range(n):
+            img = cur[idx]
+            if img != idx:
+                key = (idx, img)
+                existing = table.get(key)
+                if existing is None:
+                    table[key] = cur
+                    pruned.append(cur)
+                    break
+                cur = _compose_perm(_invert_perm(existing), cur)
+
+    return len(transversal) * _schreier_sims_order(pruned, n)
+
+
+def reaction_automorphism_order(
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+) -> int:
+    """Return exact order ``|Aut(R -> T -> P)|`` projected onto ``V(R)``."""
+    gens = reaction_automorphism_generators(r, p, t=t, g=g)
+    if not gens:
+        return 1
+    return _schreier_sims_order(
+        [tuple(int(v) for v in perm.tolist()) for perm in gens],
+        len(r),
+    )
+
+
+def partition_reaction_pathway_cosets(
+    rows: np.ndarray,
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+) -> list[list[int]]:
+    """Partition match rows into right cosets of ``Aut_R(R -> T -> P)``."""
+    m = len(rows)
+    if m == 0:
+        return []
+    if m == 1:
+        return [[0]]
+
+    gens = reaction_automorphism_generators(r, p, t=t, g=g)
+    if not gens:
+        # Deduplicate exact identical rows if any.
+        seen_rows: dict[tuple[int, ...], list[int]] = {}
+        for i in range(m):
+            key = tuple(int(v) for v in rows[i].tolist())
+            seen_rows.setdefault(key, []).append(i)
+        return list(seen_rows.values())
+
+    # Right cosets preserve the unordered set of matched system atoms.
+    buckets: dict[bytes, list[int]] = {}
+    sorted_rows = np.sort(rows, axis=1)
+    for i in range(m):
+        buckets.setdefault(sorted_rows[i].tobytes(), []).append(i)
+
+    cosets: list[list[int]] = []
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            cosets.append(bucket)
+            continue
+        tuple_to_idxs: dict[tuple[int, ...], list[int]] = {}
+        for i in bucket:
+            key = tuple(int(v) for v in rows[i].tolist())
+            tuple_to_idxs.setdefault(key, []).append(i)
+        visited: set[tuple[int, ...]] = set()
+        for start_key in tuple_to_idxs:
+            if start_key in visited:
+                continue
+            orbit_keys: list[tuple[int, ...]] = [start_key]
+            visited.add(start_key)
+            q_idx = 0
+            while q_idx < len(orbit_keys):
+                cur_key = orbit_keys[q_idx]
+                q_idx += 1
+                for gen in gens:
+                    nxt_key = tuple(cur_key[int(j)] for j in gen)
+                    if nxt_key not in visited and nxt_key in tuple_to_idxs:
+                        visited.add(nxt_key)
+                        orbit_keys.append(nxt_key)
+            comp: list[int] = []
+            for k in orbit_keys:
+                comp.extend(tuple_to_idxs[k])
+            cosets.append(comp)
+    return cosets
+
+
+def count_distinct_reaction_pathways(
+    match_mode: np.ndarray,
+    r: SysGraph,
+    p: SysGraph,
+    t: SysGraph | None = None,
+    g: Gas | None = None,
+) -> int:
+    """Count distinct reaction pathways ``M_R / |Aut_R(R -> T -> P)|``."""
+    arr = np.asarray(match_mode)
+    if arr.ndim == 1:
+        return 1 if arr.size > 0 else 0
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return 0
+    rows, _ = normalize_match_rows(arr, n_r=len(r))
+    if len(rows) == 0:
+        return 0
+    return max(
+        1,
+        len(partition_reaction_pathway_cosets(rows, r=r, p=p, t=t, g=g)),
+    )
 
 
 def _convert_legacy_target_rows(rows: np.ndarray, n_r: int) -> np.ndarray:
@@ -234,6 +562,34 @@ def _unwrap_coords_along_tree(
     return out
 
 
+def _orthogonal_rmsd(
+    pos_r: np.ndarray,
+    pos_sys: np.ndarray,
+    *,
+    allow_reflection: bool = True,
+) -> tuple[np.ndarray, float]:
+    """Return optimal ``R`` (``O(3)`` or ``SO(3)``) and RMSD aligning B -> A.
+
+    Because every Born-Oppenheimer / MLIP PES is parity-invariant (``O(3)``),
+    allowing improper orthogonal reflections (e.g. ``C_3v`` mirror planes on
+    fcc(111)) aligns mirror-equivalent reaction pathways with zero RMSD and
+    preserves exact 2D isotropy and microscopic reversibility.
+    """
+    if len(pos_r) == 0:
+        return np.eye(3, dtype=float), 0.0
+    a_c = pos_r - np.mean(pos_r, axis=0)
+    b_c = pos_sys - np.mean(pos_sys, axis=0)
+    u, _, vt = np.linalg.svd(b_c.T @ a_c)
+    rot_mat = vt.T @ u.T
+    if (not allow_reflection) and np.linalg.det(rot_mat) < 0.0:
+        vt_adj = vt.copy()
+        vt_adj[-1, :] *= -1.0
+        rot_mat = vt_adj.T @ u.T
+    residual = a_c - b_c @ rot_mat.T
+    rmsd = float(np.sqrt(np.mean(np.einsum("ij,ij->i", residual, residual))))
+    return rot_mat, rmsd
+
+
 def _select_match_row(
     r_graph: SysGraph,
     atoms: Atoms | SysGraph,
@@ -241,8 +597,18 @@ def _select_match_row(
     *,
     select_mode: Literal["min_rmsd", "random", "first"] = "min_rmsd",
     rng: np.random.Generator | int | None = None,
+    p_graph: SysGraph | None = None,
+    t_graph: SysGraph | None = None,
+    g_graph: Gas | None = None,
+    allow_reflection: bool = True,
 ) -> np.ndarray:
-    """Select one match row in O(M * n_r) without cloning ``Atoms``."""
+    """Select one match row in O(M * n_r) without cloning ``Atoms``.
+
+    When ``p_graph`` is supplied and ``select_mode='random'``, samples
+    uniformly across distinct reaction-pathway right cosets of
+    ``Aut_R(R -> T -> P)`` rather than collapsing all orientations on the same
+    unordered atom set, preserving 2D isotropy and microscopic reversibility.
+    """
     if len(rows) == 1:
         return rows[0]
     tree = _pattern_spanning_edges(r_graph)
@@ -270,7 +636,12 @@ def _select_match_row(
             if use_pbc
             else pos_all[row]
         )
-        _, _, rmsd_val = kabsch(A=pos_r, B=pos_sys)
+        if allow_reflection:
+            _, rmsd_val = _orthogonal_rmsd(
+                pos_r, pos_sys, allow_reflection=True
+            )
+        else:
+            _, _, rmsd_val = kabsch(A=pos_r, B=pos_sys)
         rmsds[i] = float(rmsd_val)
 
     eff_mode = (
@@ -281,16 +652,25 @@ def _select_match_row(
     if eff_mode == "min_rmsd":
         return rows[int(np.argmin(rmsds))]
 
-    site_best: dict[bytes, tuple[float, int]] = {}
-    sorted_rows = np.sort(rows, axis=1)
-    for i in range(len(rows)):
-        key = sorted_rows[i].tobytes()
-        cur = site_best.get(key)
-        r_i = float(rmsds[i])
-        if cur is None or r_i < cur[0]:
-            site_best[key] = (r_i, i)
+    site_entries: list[tuple[float, int]] = []
+    if p_graph is not None:
+        cosets = partition_reaction_pathway_cosets(
+            rows, r=r_graph, p=p_graph, t=t_graph, g=g_graph
+        )
+        for comp in cosets:
+            best_i = min(comp, key=lambda idx: float(rmsds[idx]))
+            site_entries.append((float(rmsds[best_i]), best_i))
+    else:
+        site_best: dict[bytes, tuple[float, int]] = {}
+        sorted_rows = np.sort(rows, axis=1)
+        for i in range(len(rows)):
+            key = sorted_rows[i].tobytes()
+            cur = site_best.get(key)
+            r_i = float(rmsds[i])
+            if cur is None or r_i < cur[0]:
+                site_best[key] = (r_i, i)
+        site_entries = list(site_best.values())
 
-    site_entries = list(site_best.values())
     if eff_mode == "first" or len(site_entries) == 1:
         return rows[site_entries[0][1]]
 
@@ -316,13 +696,23 @@ def select_match_row_for_apply(
     *,
     select_mode: Literal["min_rmsd", "random", "first"] = "random",
     rng: np.random.Generator | int | None = None,
+    p_graph: SysGraph | None = None,
+    t_graph: SysGraph | None = None,
+    g_graph: Gas | None = None,
 ) -> np.ndarray:
     """Normalize ``match_mode`` and return selected 1D ``int32`` row."""
     rows, _ = normalize_match_rows(
         match_mode, n_r=len(r_graph), n_sys=len(host)
     )
     return _select_match_row(
-        r_graph, host, rows, select_mode=select_mode, rng=rng
+        r_graph,
+        host,
+        rows,
+        select_mode=select_mode,
+        rng=rng,
+        p_graph=p_graph,
+        t_graph=t_graph,
+        g_graph=g_graph,
     )
 
 

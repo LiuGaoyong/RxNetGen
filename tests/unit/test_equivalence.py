@@ -130,30 +130,44 @@ def test_record_reconstruction() -> None:
         )
 
     network = _StubNetwork()
+    # Per-atom RMSD is compared directly against delta (no 1/sqrt(N) collapse).
     ok, delta, limit = record_reconstruction(
         config=_Config(),
         network=network,
         for_cluster="c1",
-        rmsd=0.001,
+        rmsd=0.05,
         n_atoms=100,
     )
     assert ok
     assert delta == pytest.approx(0.1)
-    assert limit == pytest.approx(0.01)
+    assert limit == pytest.approx(0.1)
     assert network.equivalence.clusters["c1"].attempts == 1
     assert network.equivalence.clusters["c1"].failures == 0
 
+    # A single outlier failure does not immediately collapse delta.
     ok, _, _ = record_reconstruction(
         config=_Config(),
         network=network,
         for_cluster="c1",
-        rmsd=0.02,
+        rmsd=0.2,
         n_atoms=100,
     )
     assert not ok
     assert network.equivalence.clusters["c1"].failures == 1
+    assert network.equivalence.get_delta("c1", 0.1) == pytest.approx(0.1)
+
+    # Sustained failures (>25% over >=4 recent outcomes) trigger halving.
+    for _ in range(2):
+        record_reconstruction(
+            config=_Config(),
+            network=network,
+            for_cluster="c1",
+            rmsd=0.2,
+            n_atoms=100,
+        )
+    assert network.equivalence.clusters["c1"].failures == 3
     assert network.equivalence.get_delta("c1", 0.0) == pytest.approx(0.05)
-    assert network.persisted == 2
+    assert network.persisted == 4
 
 
 def test_geometry_config_defaults() -> None:

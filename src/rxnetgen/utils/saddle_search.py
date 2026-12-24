@@ -24,6 +24,7 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
+from ase.geometry import find_mic
 from scipy.linalg import cho_factor, cho_solve, eigh_tridiagonal
 
 from rxnetgen.config import SaddleConfig
@@ -44,6 +45,25 @@ __all__ = [
 ]
 
 
+def _mic_diff(
+    cur_pos: np.ndarray,
+    init_pos: np.ndarray,
+    atoms: Atoms | None = None,
+) -> np.ndarray:
+    """Return ``cur_pos - init_pos`` respecting periodic minimum image."""
+    diff = np.asarray(cur_pos, dtype=float) - np.asarray(init_pos, dtype=float)
+    if atoms is not None:
+        pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+        if bool(np.any(pbc)):
+            diff_mic, _ = find_mic(
+                diff,
+                atoms.get_cell(),
+                pbc=pbc,  # type: ignore[arg-type]
+            )
+            return np.asarray(diff_mic, dtype=float)
+    return diff
+
+
 def _check_ip_sps_match(
     cur_pos: np.ndarray,
     init_pos: np.ndarray,
@@ -54,9 +74,10 @@ def _check_ip_sps_match(
     cos_thresh: float,
     ip_sps_min_disp: float,
     ip_sps_mode_cos_min: float,
+    atoms: Atoms | None = None,
 ) -> tuple[str | None, float | None]:
     """Return ``(matched_hash, angle_deg)`` if path matches a known SP."""
-    dR_free = (cur_pos - init_pos)[mask_arr].reshape(-1)
+    dR_free = _mic_diff(cur_pos, init_pos, atoms)[mask_arr].reshape(-1)
     norm_dR = float(np.linalg.norm(dR_free))
     if norm_dR < float(ip_sps_min_disp):
         return None, None
@@ -494,6 +515,134 @@ class _FIRETranslator:
         return dx
 
 
+class _RFOTranslator:
+    """Trust-radius Rational Function Optimization (RFO) with Bofill Hessian.
+
+    Performs mode-following uphill maximization along the lowest-curvature
+    eigenmode and downhill minimization along all orthogonal directions.
+    Automatically delegates to :class:`_LBFGSTranslator` for large active
+    subspaces (``d > 240``) to keep per-step linear algebra O(d).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_step: float = 0.2,
+        initial_curvature: float = 20.0,
+        max_dense_dim: int = 240,
+    ) -> None:
+        self._max_step = float(max_step)
+        self._init_curv = max(1.0, float(initial_curvature))
+        self._max_dense_dim = int(max_dense_dim)
+        self._fallback = _LBFGSTranslator(max_step=max_step)
+        self._hess: np.ndarray | None = None
+        self._prev_x: np.ndarray | None = None
+        self._prev_g: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self._hess = None
+        self._prev_x = None
+        self._prev_g = None
+        self._fallback.reset()
+
+    def step(
+        self,
+        x: np.ndarray,
+        f_eff: np.ndarray,
+        *,
+        f_raw: np.ndarray | None = None,
+        v_free: np.ndarray | None = None,
+        curvature: float | None = None,
+    ) -> np.ndarray:
+        """Compute a trust-radius RFO saddle-point step."""
+        d = x.size
+        if (
+            d > self._max_dense_dim
+            or f_raw is None
+            or v_free is None
+            or curvature is None
+        ):
+            return self._fallback.step(x, f_eff)
+
+        g = -np.asarray(f_raw, dtype=float)
+        v_norm = float(np.linalg.norm(v_free))
+        v = v_free / v_norm if v_norm > 1e-12 else np.zeros_like(x)
+
+        if self._hess is None or self._hess.shape != (d, d):
+            h_mat = np.eye(d, dtype=float) * self._init_curv
+            if v_norm > 1e-12:
+                h_mat += (float(curvature) - self._init_curv) * np.outer(v, v)
+            self._hess = 0.5 * (h_mat + h_mat.T)
+        elif self._prev_x is not None and self._prev_g is not None:
+            s = x - self._prev_x
+            y = g - self._prev_g
+            ss = float(np.dot(s, s))
+            if ss > 1e-12:
+                r_vec = y - self._hess @ s
+                sr = float(np.dot(s, r_vec))
+                rr = float(np.dot(r_vec, r_vec))
+                d_psb = (np.outer(r_vec, s) + np.outer(s, r_vec)) / ss - (
+                    sr / (ss * ss)
+                ) * np.outer(s, s)
+                if abs(sr) > 1e-10 and rr > 1e-14:
+                    phi = min(1.0, (sr * sr) / (ss * rr))
+                    d_sr1 = np.outer(r_vec, r_vec) / sr
+                    self._hess = self._hess + phi * d_sr1 + (1.0 - phi) * d_psb
+                else:
+                    self._hess = self._hess + d_psb
+                self._hess = 0.5 * (self._hess + self._hess.T)
+
+        evals, evecs = np.linalg.eigh(self._hess)
+        g_proj = evecs.T @ g
+
+        # Pick mode most aligned with the Lanczos minimum mode.
+        if v_norm > 1e-12:
+            overlaps = np.abs(evecs.T @ v)
+            k_up = int(np.argmax(overlaps))
+        else:
+            k_up = 0
+
+        dx_proj = np.zeros(d, dtype=float)
+        # 1D RFO uphill maximization along k_up:
+        lam_up = float(evals[k_up])
+        g_up = float(g_proj[k_up])
+        shift_p = 0.5 * (lam_up + float(np.hypot(lam_up, 2.0 * g_up)))
+        denom_p = lam_up - shift_p
+        if abs(denom_p) > 1e-12:
+            dx_proj[k_up] = -g_up / denom_p
+        elif abs(g_up) > 1e-12:
+            dx_proj[k_up] = np.sign(g_up) * self._max_step
+
+        # Orthogonal subspace RFO minimization:
+        orth = np.arange(d) != k_up
+        if np.any(orth):
+            lam_o = evals[orth]
+            g_o = g_proj[orth]
+            m_o = int(lam_o.size)
+            aug = np.zeros((m_o + 1, m_o + 1), dtype=float)
+            aug[:m_o, :m_o] = np.diag(lam_o)
+            aug[:m_o, m_o] = g_o
+            aug[m_o, :m_o] = g_o
+            aug_evals = np.linalg.eigvalsh(aug)
+            shift_n = min(float(aug_evals[0]), float(np.min(lam_o)) - 1e-6)
+            denom_o = np.maximum(lam_o - shift_n, 1e-6)
+            dx_proj[orth] = -g_o / denom_o
+
+        dx = evecs @ dx_proj
+        # Ensure descent along the effective saddle force.
+        if float(np.dot(dx, f_eff)) <= 0.0:
+            dx = self._fallback.step(x, f_eff)
+        else:
+            dx_3d = dx.reshape(-1, 3)
+            max_atom = float(np.max(np.linalg.norm(dx_3d, axis=1)))
+            if max_atom > self._max_step and max_atom > 1e-12:
+                dx = dx * (self._max_step / max_atom)
+
+        self._prev_x = x.copy()
+        self._prev_g = g.copy()
+        return dx
+
+
 def _effective_saddle_force(
     f_free: np.ndarray,
     v_free: np.ndarray,
@@ -582,6 +731,108 @@ def _prepare_lanczos_initial_state(
     return data, cur_mode
 
 
+def _select_lanczos_translator(
+    name: str,
+    max_step: float,
+) -> _LBFGSTranslator | _FIRETranslator | _RFOTranslator:
+    trans_name = str(name).lower()
+    if trans_name == "fire":
+        return _FIRETranslator(max_step=max_step)
+    if trans_name == "rfo":
+        return _RFOTranslator(max_step=max_step)
+    return _LBFGSTranslator(max_step=max_step)
+
+
+def _compute_translator_step(
+    translator: _LBFGSTranslator | _FIRETranslator | _RFOTranslator,
+    x_free: np.ndarray,
+    f_eff: np.ndarray,
+    *,
+    f_raw: np.ndarray,
+    v_free: np.ndarray,
+    curvature: float,
+) -> np.ndarray:
+    if isinstance(translator, _RFOTranslator):
+        return translator.step(
+            x_free, f_eff, f_raw=f_raw, v_free=v_free, curvature=curvature
+        )
+    return translator.step(x_free, f_eff)
+
+
+def _probe_real_directional_curvature(
+    work: Atoms,
+    calc: Calculator,
+    free_idx: np.ndarray,
+    cur_mode: np.ndarray | None,
+    f_true: np.ndarray,
+    fd_step: float,
+) -> bool:
+    """Return True if a 1-call directional FD probe confirms curvature < 0."""
+    if cur_mode is None:
+        return True
+    mv = cur_mode[free_idx].reshape(-1)
+    mn = float(np.linalg.norm(mv))
+    if mn <= 1e-12:
+        return True
+    m_hat = mv / mn
+    probe_atoms = work.copy()
+    probe_atoms.positions[free_idx] += float(fd_step) * m_hat.reshape(-1, 3)
+    _, f_probe = _eval_energy_forces(probe_atoms, calc)
+    real_curv = -float(
+        np.dot((f_probe[free_idx] - f_true[free_idx]).reshape(-1), m_hat)
+    ) / float(fd_step)
+    return real_curv < 0.0
+
+
+def _evaluate_ip_sps_gate(
+    cur_pos: np.ndarray,
+    init_pos: np.ndarray,
+    disp_mask: np.ndarray,
+    cur_mode: np.ndarray | None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
+    *,
+    thetacutoff: float,
+    ip_sps_interval: int,
+    n_steps: int,
+    neg_curv_streak: int,
+    ip_sps_min_neg_steps: int,
+    cos_thresh: float,
+    ip_sps_min_disp: float,
+    ip_sps_mode_cos_min: float,
+    audit_no_ip_sps: bool,
+    audit_candidate_hash: str | None,
+    early_angle_deg: float | None,
+    atoms: Atoms,
+) -> tuple[str | None, float | None, str | None, bool]:
+    """Check IP-SPS early-prune condition and return updated tracking tuple."""
+    if not (
+        thetacutoff > 0
+        and known_sps is not None
+        and ip_sps_interval > 0
+        and (n_steps % ip_sps_interval == 0)
+        and neg_curv_streak >= ip_sps_min_neg_steps
+    ):
+        return None, early_angle_deg, audit_candidate_hash, False
+    m_hash, m_ang = _check_ip_sps_match(
+        cur_pos,
+        init_pos,
+        disp_mask,
+        cur_mode,
+        known_sps,
+        cos_thresh=cos_thresh,
+        ip_sps_min_disp=ip_sps_min_disp,
+        ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+        atoms=atoms,
+    )
+    if m_hash is None:
+        return None, early_angle_deg, audit_candidate_hash, False
+    if audit_no_ip_sps:
+        if audit_candidate_hash is None:
+            return None, m_ang, m_hash, False
+        return None, early_angle_deg, audit_candidate_hash, False
+    return m_hash, m_ang, audit_candidate_hash, True
+
+
 def call_lanczos_saddle(
     atoms: Atoms,
     calc: Calculator,
@@ -633,10 +884,8 @@ def call_lanczos_saddle(
         if thetacutoff > 0 and known_sps is not None
         else 2.0
     )
-    translator: _LBFGSTranslator | _FIRETranslator = (
-        _FIRETranslator(max_step=lanczos_max_step)
-        if str(lanczos_translator).lower() == "fire"
-        else _LBFGSTranslator(max_step=lanczos_max_step)
+    translator = _select_lanczos_translator(
+        lanczos_translator, lanczos_max_step
     )
 
     with _count_calculator_calls(calc) as force_calls:
@@ -666,10 +915,14 @@ def call_lanczos_saddle(
         for step_idx in range(1, max(1, int(max_steps)) + 1):
             n_steps = step_idx
             cur_pos = work.get_positions()
-            if np.any(np.isinf(cur_pos)) or np.any(np.isnan(cur_pos)):
+            if not np.all(np.isfinite(cur_pos)):
                 raise RuntimeError(asetools._ERR_MSG)
 
             energy, forces = _eval_energy_forces(work, calc)
+            cur_fmax = _free_fmax(forces, mask_arr)
+            # Switch to central-difference Lanczos in the convergence end-phase
+            # for higher-accuracy eigenmode & curvature near the saddle point.
+            use_central = bool(cur_fmax <= 5.0 * float(fmax))
             curv, mode_full, _ = lanczos_min_mode(
                 work,
                 calc,
@@ -679,6 +932,7 @@ def call_lanczos_saddle(
                 fd_step=lanczos_fd_step,
                 max_iter=lanczos_max_iter,
                 tol=lanczos_tol,
+                central_fd=use_central,
             )
             if cur_mode is not None and (
                 float(
@@ -700,7 +954,7 @@ def call_lanczos_saddle(
                 translator.reset()
                 was_neg = is_neg
 
-            if _free_fmax(forces, mask_arr) <= float(fmax) and is_neg:
+            if cur_fmax <= float(fmax) and is_neg:
                 converged = True
                 final_atoms = _snapshot_atoms(
                     work, energy, forces, curv, constraints=snap_constraints
@@ -713,43 +967,51 @@ def call_lanczos_saddle(
                 )
                 data.append(final_atoms)
 
-            if (
-                thetacutoff > 0
-                and known_sps is not None
-                and ip_sps_interval > 0
-                and (n_steps % ip_sps_interval == 0)
-                and neg_curv_streak >= ip_sps_min_neg_steps
-            ):
-                m_hash, m_ang = _check_ip_sps_match(
-                    cur_pos,
-                    init_pos,
-                    disp_mask,
-                    cur_mode,
-                    known_sps,
-                    cos_thresh=cos_thresh,
-                    ip_sps_min_disp=ip_sps_min_disp,
-                    ip_sps_mode_cos_min=ip_sps_mode_cos_min,
-                )
-                if m_hash is not None:
-                    if audit_no_ip_sps:
-                        if audit_candidate_hash is None:
-                            audit_candidate_hash = m_hash
-                            early_angle_deg = m_ang
-                    else:
-                        early_matched_hash = m_hash
-                        early_angle_deg = m_ang
-                        break
+            (
+                early_matched_hash,
+                early_angle_deg,
+                audit_candidate_hash,
+                should_break,
+            ) = _evaluate_ip_sps_gate(
+                cur_pos,
+                init_pos,
+                disp_mask,
+                cur_mode,
+                known_sps,
+                thetacutoff=thetacutoff,
+                ip_sps_interval=ip_sps_interval,
+                n_steps=n_steps,
+                neg_curv_streak=neg_curv_streak,
+                ip_sps_min_neg_steps=ip_sps_min_neg_steps,
+                cos_thresh=cos_thresh,
+                ip_sps_min_disp=ip_sps_min_disp,
+                ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+                audit_no_ip_sps=audit_no_ip_sps,
+                audit_candidate_hash=audit_candidate_hash,
+                early_angle_deg=early_angle_deg,
+                atoms=work,
+            )
+            if should_break:
+                break
 
             x_free = cur_pos[free_idx].reshape(-1)
+            f_free = forces[free_idx].reshape(-1)
+            v_free = mode_full[free_idx].reshape(-1)
             f_eff = _effective_saddle_force(
-                forces[free_idx].reshape(-1),
-                mode_full[free_idx].reshape(-1),
+                f_free,
+                v_free,
                 curv,
-                (cur_pos - init_pos)[free_idx].reshape(-1),
+                _mic_diff(cur_pos, init_pos, work)[free_idx].reshape(-1),
             )
-            work.positions[free_idx] = (
-                x_free + translator.step(x_free, f_eff)
-            ).reshape(-1, 3)
+            step_dx = _compute_translator_step(
+                translator,
+                x_free,
+                f_eff,
+                f_raw=f_free,
+                v_free=v_free,
+                curvature=curv,
+            )
+            work.positions[free_idx] = (x_free + step_dx).reshape(-1, 3)
 
         if not converged and not record_trajectory:
             energy, forces = _eval_energy_forces(work, calc)
@@ -794,9 +1056,10 @@ class DerivativeGP:
         self._xs: list[np.ndarray] = []
         self._es: list[float] = []
         self._fs: list[np.ndarray] = []
+        self._x_mat: np.ndarray | None = None
         self._e_mean: float = 0.0
         self._sigma2: float = 1.0
-        self._cho: tuple[np.ndarray, bool] | None = None
+        self._cho: tuple[Any, bool] | None = None
         self._alpha: np.ndarray | None = None
 
     @property
@@ -813,6 +1076,7 @@ class DerivativeGP:
         self._xs.append(x_arr)
         self._es.append(float(energy))
         self._fs.append(f_arr)
+        self._x_mat = None
         self._cho = None
         self._alpha = None
 
@@ -825,49 +1089,71 @@ class DerivativeGP:
         k0 = self._sigma2 * float(np.exp(-0.5 * r2 * inv_l2))
         block = np.empty((1 + d, 1 + d), dtype=float)
         block[0, 0] = k0
-        # Cov(E(x1), F(x2)) = -dk/dx2 = -(x1 - x2)/l^2 * k0
         e_f = -(diff * inv_l2) * k0
         block[0, 1:] = e_f
-        # Cov(F(x1), E(x2)) = -dk/dx1 = +(x1 - x2)/l^2 * k0
         block[1:, 0] = -e_f
-        # Cov(F(x1), F(x2)) = (I/l^2 - (x1-x2)(x1-x2)^T/l^4) * k0
         block[1:, 1:] = (
             np.eye(d, dtype=float) * inv_l2 - np.outer(diff, diff) * (inv_l2**2)
         ) * k0
         return block
 
+    def _build_kernel_matrix_vectorized(self, X: np.ndarray) -> np.ndarray:
+        """Vectorized ``(n*(1+d), n*(1+d))`` joint ``(E, F)`` RBF kernel."""
+        n, d = X.shape
+        m = 1 + d
+        inv_l2 = 1.0 / (self.length_scale**2)
+        # diff[i, j, :] = X[i] - X[j]
+        diff = X[:, None, :] - X[None, :, :]  # (n, n, d)
+        r2 = np.einsum("ijk,ijk->ij", diff, diff)  # (n, n)
+        k0 = self._sigma2 * np.exp(-0.5 * r2 * inv_l2)  # (n, n)
+        u = diff * inv_l2  # (n, n, d)
+        eye_d = np.eye(d, dtype=float)
+
+        # Build 4D block array (n, m, n, m) then reshape to (n*m, n*m).
+        K4 = np.empty((n, m, n, m), dtype=float)
+        K4[:, 0, :, 0] = k0
+        ef = -u * k0[:, :, None]  # (n, n, d)
+        K4[:, 0, :, 1:] = ef
+        K4[:, 1:, :, 0] = -np.transpose(ef, (0, 2, 1))
+        # Cov(F(x_i), F(x_j)) = (I * inv_l2 - u u^T) * k0
+        ff = (
+            eye_d[None, None, :, :] * inv_l2
+            - u[:, :, :, None] * u[:, :, None, :]
+        ) * k0[:, :, None, None]  # (n, n, d, d)
+        K4[:, 1:, :, 1:] = np.transpose(ff, (0, 2, 1, 3))
+        return K4.reshape(n * m, n * m)
+
     def fit(self) -> bool:
-        """Factorize the joint covariance matrix; return False if singular."""
+        """Factorize the vectorized joint covariance matrix."""
         n = len(self._xs)
         if n == 0:
             return False
-        d = self._xs[0].size
+        X = np.vstack(self._xs)
+        d = X.shape[1]
+        self._x_mat = X
         self._e_mean = float(np.mean(self._es))
         e_centered = np.asarray(self._es, dtype=float) - self._e_mean
-        f_scale = float(np.mean([np.mean(f * f) for f in self._fs]))
+        f_mat = np.vstack(self._fs)
+        f_scale = float(np.mean(f_mat * f_mat))
         e_scale = float(np.mean(e_centered * e_centered)) if n > 1 else 0.0
         est_sigma2 = max(e_scale, f_scale * (self.length_scale**2), 1.0)
         self._sigma2 = float(np.clip(est_sigma2, 1.0, 1e4))
 
         m = 1 + d
-        K = np.empty((n * m, n * m), dtype=float)
-        y = np.empty(n * m, dtype=float)
-        for i in range(n):
-            y[i * m] = e_centered[i]
-            y[i * m + 1 : (i + 1) * m] = self._fs[i]
-            for j in range(i, n):
-                blk = self._kernel_block(self._xs[i], self._xs[j])
-                K[i * m : (i + 1) * m, j * m : (j + 1) * m] = blk
-                if j != i:
-                    K[j * m : (j + 1) * m, i * m : (i + 1) * m] = blk.T
+        K = self._build_kernel_matrix_vectorized(X)
+        y = np.empty((n, m), dtype=float)
+        y[:, 0] = e_centered
+        y[:, 1:] = f_mat
+        y_flat = y.reshape(-1)
 
         jitter = self.noise
+        eye_nm = np.eye(n * m, dtype=float)
         for _ in range(6):
-            K_reg = K + np.eye(n * m, dtype=float) * jitter
+            K_reg = K + eye_nm * jitter
             try:
                 cho = cho_factor(K_reg, lower=True, check_finite=False)
-                self._cho = cho
-                self._alpha = cho_solve(cho, y, check_finite=False)
+                self._cho = (cho[0], bool(cho[1]))
+                self._alpha = cho_solve(cho, y_flat, check_finite=False)
                 return True
             except np.linalg.LinAlgError:
                 jitter *= 10.0
@@ -879,26 +1165,41 @@ class DerivativeGP:
         *,
         with_std: bool = True,
     ) -> tuple[float, np.ndarray, float]:
-        """Predict ``(energy, force, max_force_std)`` at ``x``."""
-        assert self._cho is not None and self._alpha is not None
+        """Vectorized prediction of ``(energy, force, max_force_std)``."""
+        assert (
+            self._cho is not None
+            and self._alpha is not None
+            and self._x_mat is not None
+        )
         x_arr = np.asarray(x, dtype=float).reshape(-1)
-        d = x_arr.size
-        n = len(self._xs)
+        X = self._x_mat
+        n, d = X.shape
         m = 1 + d
-        K_star = np.empty((m, n * m), dtype=float)
-        for j in range(n):
-            K_star[:, j * m : (j + 1) * m] = self._kernel_block(
-                x_arr, self._xs[j]
-            )
+        inv_l2 = 1.0 / (self.length_scale**2)
+        diff = x_arr[None, :] - X  # (n, d)
+        r2 = np.einsum("ij,ij->i", diff, diff)
+        k0 = self._sigma2 * np.exp(-0.5 * r2 * inv_l2)  # (n,)
+        u = diff * inv_l2  # (n, d)
+
+        K_star3 = np.empty((m, n, m), dtype=float)
+        K_star3[0, :, 0] = k0
+        ef = -u * k0[:, None]  # (n, d)
+        K_star3[0, :, 1:] = ef
+        K_star3[1:, :, 0] = -ef.T
+        eye_d = np.eye(d, dtype=float)
+        ff = (eye_d[None, :, :] * inv_l2 - u[:, :, None] * u[:, None, :]) * k0[
+            :, None, None
+        ]  # (n, d, d)
+        K_star3[1:, :, 1:] = np.transpose(ff, (1, 0, 2))
+        K_star = K_star3.reshape(m, n * m)
+
         mean = K_star @ self._alpha
         energy = float(mean[0]) + self._e_mean
         force = mean[1:].copy()
         if not with_std:
             return energy, force, 0.0
-        # Predictive variance of forces: diag(K_FF(x,x) - K_F* K^-1 K_*F)
-        K_f = K_star[1:, :]  # (d, n*m)
+        K_f = K_star[1:, :]
         L = self._cho[0]
-        # Solve L @ V = K_f.T  => V has shape (n*m, d)
         from scipy.linalg import solve_triangular
 
         V = solve_triangular(L, K_f.T, lower=True, check_finite=False)
@@ -906,6 +1207,72 @@ class DerivativeGP:
         pred_var = np.maximum(0.0, prior_var - np.sum(V * V, axis=0))
         max_std = float(np.sqrt(np.max(pred_var))) if pred_var.size else 0.0
         return energy, force, max_std
+
+    def hessian(self, x: np.ndarray) -> np.ndarray:
+        """Return exact analytical GP PES Hessian ``H(x) = -dF_GP(x)/dx``."""
+        assert self._alpha is not None and self._x_mat is not None
+        x_arr = np.asarray(x, dtype=float).reshape(-1)
+        X = self._x_mat
+        n, d = X.shape
+        m = 1 + d
+        inv_l2 = 1.0 / (self.length_scale**2)
+        diff = x_arr[None, :] - X  # (n, d)
+        r2 = np.einsum("ij,ij->i", diff, diff)
+        k0 = self._sigma2 * np.exp(-0.5 * r2 * inv_l2)  # (n,)
+        u = diff * inv_l2  # (n, d)
+
+        alpha_mat = self._alpha.reshape(n, m)
+        a_e = alpha_mat[:, 0]  # (n,)
+        a_f = alpha_mat[:, 1:]  # (n, d)
+        s = np.einsum("ij,ij->i", u, a_f)  # (n,)
+
+        # H = sum_j k_j [ (a_e_j - s_j) u_j u_j^T
+        #                 + inv_l2 (a_f_j u_j^T + u_j a_f_j^T)
+        #                 + inv_l2 (s_j - a_e_j) I ]
+        w_uu = k0 * (a_e - s)  # (n,)
+        H = np.einsum("i,ij,ik->jk", w_uu, u, u)
+        ku = k0[:, None] * u  # (n, d)
+        af_ut = a_f.T @ ku  # (d, d)
+        H += inv_l2 * (af_ut + af_ut.T)
+        diag_coeff = float(inv_l2 * np.sum(k0 * (s - a_e)))
+        H[np.diag_indices(d)] += diag_coeff
+        return 0.5 * (H + H.T)
+
+    def min_eigenpair(
+        self,
+        x: np.ndarray,
+        *,
+        natoms: int,
+        free_idx: np.ndarray,
+    ) -> tuple[float, np.ndarray]:
+        """Compute lowest GP Hessian eigenpair analytically via ``eigh``."""
+        H = self.hessian(x)
+        n_free = len(free_idx)
+        # Project out rigid translations when all atoms are free so the
+        # minimum mode matches ``lanczos_min_mode`` semantics.
+        if n_free == natoms and natoms > 1:
+            d = 3 * n_free
+            proj = np.eye(d, dtype=float)
+            for c in range(3):
+                t_vec = np.zeros(d, dtype=float)
+                t_vec[c::3] = 1.0 / np.sqrt(float(n_free))
+                proj -= np.outer(t_vec, t_vec)
+            H_eff = proj @ H @ proj
+            # Shift pure translational nullspace eigenvalues upward so they do
+            # not masquerade as zero/negative reaction modes.
+            H_eff += 1e6 * (np.eye(d, dtype=float) - proj)
+            evals, evecs = np.linalg.eigh(H_eff)
+        else:
+            evals, evecs = np.linalg.eigh(H)
+        curv = float(evals[0])
+        v = evecs[:, 0]
+        v = _project_lanczos_translations(v, n_free=n_free, natoms=natoms)
+        v_norm = float(np.linalg.norm(v))
+        if v_norm > 1e-12:
+            v = v / v_norm
+        mode_full = np.zeros((natoms, 3), dtype=float)
+        mode_full[free_idx] = v.reshape(-1, 3)
+        return curv, mode_full
 
 
 class _GPSurrogateCalculator(Calculator):
@@ -1007,17 +1374,16 @@ def _run_gpr_inner_surrogate_walk(
     gpr_trust_radius: float,
     gpr_sigma_tol: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float]:
-    """Walk the fitted GP surrogate surface within ``gpr_trust_radius``."""
-    d = 3 * len(free_idx)
-    gp_calc = _GPSurrogateCalculator(gp, mask_arr)
+    """Walk the fitted GP surrogate using its exact analytical Hessian."""
+    del lanczos_fd_step, lanczos_max_iter
     inner = work.copy()
     inner.constraints = []
-    inner.calc = gp_calc
     x_anchor = inner.positions[free_idx].reshape(-1).copy()
     inner_trans = _LBFGSTranslator(max_step=min(lanczos_max_step, 0.1))
     inner_mode = cur_mode
     gp_curv = prev_curv
     was_neg = False
+    natoms = len(inner)
 
     for _ in range(max(1, int(gpr_inner_steps))):
         x_in = inner.positions[free_idx].reshape(-1)
@@ -1026,17 +1392,10 @@ def _run_gpr_inner_surrogate_walk(
             float(np.linalg.norm(x_in - x_anchor)) > 1e-3
         ):
             break
-        f_gp_full = np.zeros((len(inner), 3), dtype=float)
+        f_gp_full = np.zeros((natoms, 3), dtype=float)
         f_gp_full[free_idx] = f_gp_free.reshape(-1, 3)
-        gp_curv, gp_mode, _ = lanczos_min_mode(
-            inner,
-            gp_calc,
-            mask_arr,
-            inner_mode,
-            f0=f_gp_full,
-            fd_step=min(lanczos_fd_step, 1e-3),
-            max_iter=min(lanczos_max_iter, d),
-            tol=1e-3,
+        gp_curv, gp_mode = gp.min_eigenpair(
+            x_in, natoms=natoms, free_idx=free_idx
         )
         if inner_mode is not None and (
             float(
@@ -1060,7 +1419,7 @@ def _run_gpr_inner_surrogate_walk(
             f_gp_free,
             gp_mode[free_idx].reshape(-1),
             gp_curv,
-            (inner.positions - init_pos)[free_idx].reshape(-1),
+            _mic_diff(inner.positions, init_pos, inner)[free_idx].reshape(-1),
         )
         x_next = x_in + inner_trans.step(x_in, f_eff)
         step_from_anchor = x_next - x_anchor
@@ -1326,26 +1685,36 @@ def call_gpr_dimer_saddle(
                 and ip_sps_interval > 0
                 and (n_steps % ip_sps_interval == 0)
                 and neg_curv_streak >= ip_sps_min_neg_steps
+                and _probe_real_directional_curvature(
+                    work, calc, free_idx, cur_mode, f_true, lanczos_fd_step
+                )
             ):
-                m_hash, m_ang = _check_ip_sps_match(
+                (
+                    early_matched_hash,
+                    early_angle_deg,
+                    audit_candidate_hash,
+                    should_break,
+                ) = _evaluate_ip_sps_gate(
                     work.positions,
                     init_pos,
                     disp_mask,
                     cur_mode,
                     known_sps,
+                    thetacutoff=thetacutoff,
+                    ip_sps_interval=ip_sps_interval,
+                    n_steps=n_steps,
+                    neg_curv_streak=neg_curv_streak,
+                    ip_sps_min_neg_steps=ip_sps_min_neg_steps,
                     cos_thresh=cos_thresh,
                     ip_sps_min_disp=ip_sps_min_disp,
                     ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+                    audit_no_ip_sps=audit_no_ip_sps,
+                    audit_candidate_hash=audit_candidate_hash,
+                    early_angle_deg=early_angle_deg,
+                    atoms=work,
                 )
-                if m_hash is not None:
-                    if audit_no_ip_sps:
-                        if audit_candidate_hash is None:
-                            audit_candidate_hash = m_hash
-                            early_angle_deg = m_ang
-                    else:
-                        early_matched_hash = m_hash
-                        early_angle_deg = m_ang
-                        break
+                if should_break:
+                    break
 
         rem_steps = int(max_steps) - n_steps
         if not converged and early_matched_hash is None and rem_steps > 0:
@@ -1714,8 +2083,9 @@ def _artn_check_ip_sps(
     cur_mode: np.ndarray | None,
     known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
     *,
-    n_steps: int,
+    macro_iter: int,
     ip_sps_interval: int,
+    ip_sps_enabled: bool,
     neg_curv_streak: int,
     ip_sps_min_neg_steps: int,
     cos_thresh: float,
@@ -1724,11 +2094,13 @@ def _artn_check_ip_sps(
     audit_no_ip_sps: bool,
     audit_candidate_hash: str | None,
     early_angle_deg: float | None,
+    atoms: Atoms | None = None,
 ) -> tuple[str | None, float | None, str | None, bool]:
     if (
-        known_sps is None
+        not ip_sps_enabled
+        or known_sps is None
         or ip_sps_interval <= 0
-        or (n_steps % ip_sps_interval != 0)
+        or ((macro_iter + 1) % ip_sps_interval != 0)
         or neg_curv_streak < ip_sps_min_neg_steps
     ):
         return None, early_angle_deg, audit_candidate_hash, False
@@ -1741,6 +2113,7 @@ def _artn_check_ip_sps(
         cos_thresh=cos_thresh,
         ip_sps_min_disp=ip_sps_min_disp,
         ip_sps_mode_cos_min=ip_sps_mode_cos_min,
+        atoms=atoms,
     )
     if m_hash is None:
         return None, early_angle_deg, audit_candidate_hash, False
@@ -1794,6 +2167,25 @@ def _finalize_artn_saddle(
     return converged, float(cur_curv), cur_mode, final_atoms, traj
 
 
+def _resolve_artn_ip_sps_gate(
+    thetacutoff: float,
+    ip_sps_angle_deg: float | None,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
+    ip_sps_interval: int,
+) -> tuple[bool, float]:
+    """Return ``(ip_sps_enabled, cos_thresh)`` for ARTn."""
+    if float(thetacutoff) > 0.0:
+        eff_angle = float(thetacutoff)
+        enabled = known_sps is not None and int(ip_sps_interval) > 0
+    elif ip_sps_angle_deg is not None and float(ip_sps_angle_deg) > 0.0:
+        eff_angle = float(ip_sps_angle_deg)
+        enabled = known_sps is not None and int(ip_sps_interval) > 0
+    else:
+        eff_angle = 5.0
+        enabled = False
+    return enabled, float(np.cos(np.deg2rad(eff_angle)))
+
+
 def call_artn_saddle(
     atoms: Atoms,
     calc: Calculator,
@@ -1808,6 +2200,7 @@ def call_artn_saddle(
     init_mode: np.ndarray | None = None,
     push_cone: tuple[np.ndarray, float] | None = None,
     seed: int | None = None,
+    random_seed: int | None = None,
     lanczos_max_iter: int = 16,
     lanczos_tol: float = 1e-2,
     lanczos_fd_step: float = 1e-2,
@@ -1822,9 +2215,10 @@ def call_artn_saddle(
     artn_etot_diff_limit: float = 0.0,
     record_trajectory: bool = True,
     known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None = None,
+    thetacutoff: float = -1.0,
     ip_sps_interval: int = 0,
     ip_sps_min_disp: float = 0.2,
-    ip_sps_angle_deg: float = 5.0,
+    ip_sps_angle_deg: float | None = None,
     ip_sps_min_neg_steps: int = 2,
     ip_sps_mode_cos_min: float = 0.9,
     audit_no_ip_sps: bool = False,
@@ -1843,7 +2237,7 @@ def call_artn_saddle(
     if free_idx.size == 0:
         raise ValueError("ARTn saddle search requires at least one free atom.")
 
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed if seed is not None else random_seed)
     push_step = (
         float(step_distance)
         if artn_push_step_size is None
@@ -1853,11 +2247,7 @@ def call_artn_saddle(
     eigval_thr = float(artn_eigval_thr)
     nsmooth = max(0, int(artn_nsmooth))
     neigen = max(1, int(artn_neigen))
-    nperp_seq = (
-        [int(v) for v in artn_nperp_limitation]
-        if artn_nperp_limitation
-        else [4, 8, 12, 16, -1]
-    )
+    nperp_seq = [int(v) for v in (artn_nperp_limitation or (4, 8, 12, 16, -1))]
     nnewchance = max(0, int(artn_nnewchance))
     etot_limit = float(artn_etot_diff_limit)
     effective_ninit = 0 if not apply_displacement else max(0, int(artn_ninit))
@@ -1876,8 +2266,9 @@ def call_artn_saddle(
     work.constraints = []
     init_pos = work.get_positions().copy()
     cur_mode = _artn_normalize_init_mode(init_mode, free_idx, natoms)
-
-    cos_thresh = float(np.cos(np.deg2rad(float(ip_sps_angle_deg))))
+    ip_sps_enabled, cos_thresh = _resolve_artn_ip_sps_gate(
+        thetacutoff, ip_sps_angle_deg, known_sps, ip_sps_interval
+    )
     n_steps = 0
     converged = False
     cur_curv = 0.0
@@ -1963,7 +2354,10 @@ def call_artn_saddle(
             )
             if d_hat is None:
                 break
-            if in_eigen_phase:
+            # Preserve pure Lanczos eigenmode ``cur_mode`` separately during
+            # smooth reorientation (ismooth <= nsmooth) so Lanczos stays warm-
+            # started on ``e_m`` rather than the mixed push direction ``d_hat``.
+            if in_eigen_phase and ismooth > nsmooth:
                 cur_mode = np.zeros((natoms, 3), dtype=float)
                 cur_mode[free_idx] = d_hat.reshape(-1, 3)
 
@@ -2022,8 +2416,9 @@ def call_artn_saddle(
                     disp_mask,
                     cur_mode,
                     known_sps,
-                    n_steps=n_steps,
+                    macro_iter=macro_iter,
                     ip_sps_interval=ip_sps_interval,
+                    ip_sps_enabled=ip_sps_enabled,
                     neg_curv_streak=neg_curv_streak,
                     ip_sps_min_neg_steps=ip_sps_min_neg_steps,
                     cos_thresh=cos_thresh,
@@ -2032,6 +2427,7 @@ def call_artn_saddle(
                     audit_no_ip_sps=audit_no_ip_sps,
                     audit_candidate_hash=audit_candidate_hash,
                     early_angle_deg=early_angle_deg,
+                    atoms=work,
                 )
                 if should_stop:
                     break

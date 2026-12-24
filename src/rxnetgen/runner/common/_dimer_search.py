@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import contextlib
 import dataclasses as dc
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.geometry import find_mic
+from ase.io import write as ase_write
 from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.system.atoms import Structure
 
@@ -34,6 +37,11 @@ from rxnetgen.reaction import (
     Reaction,
     compute_event_hash,
     simplify_rtgp_graphs,
+)
+from rxnetgen.runner.common._substrate import (
+    bond_change_violates_fixed_policy,
+    is_fully_fixed_clean_substrate,
+    resolve_substrate_policy,
 )
 from rxnetgen.utils import asetools
 from rxnetgen.utils.asetools import DimerRunResult
@@ -196,6 +204,8 @@ def _orient_downhill_mode(
     r_positions: np.ndarray,
     idx_fix: np.ndarray,
     kick_step: float,
+    cell: Any = None,
+    pbc: Any = None,
 ) -> np.ndarray | None:
     """Normalize ``raw_mode`` and orient it away from ``R`` toward ``P``."""
     mode = np.asarray(raw_mode, dtype=float).copy()
@@ -207,6 +217,17 @@ def _orient_downhill_mode(
     disp_ts = np.asarray(ts_positions, dtype=float) - np.asarray(
         r_positions, dtype=float
     )
+    if (
+        cell is not None
+        and pbc is not None
+        and bool(np.any(np.asarray(pbc, dtype=bool)))
+    ):
+        disp_ts, _ = find_mic(
+            disp_ts,
+            cell,
+            pbc=np.asarray(pbc, dtype=bool),  # type: ignore[arg-type]
+        )
+        disp_ts = np.asarray(disp_ts, dtype=float)
     if len(idx_fix) > 0:
         disp_ts[idx_fix] = 0.0
     if float(np.dot(mode.ravel(), disp_ts.ravel())) < 0.0:
@@ -244,6 +265,50 @@ def _check_taw_high_barrier(
     return ea_pes if ea_pes > limit else None
 
 
+def _endpoint_matches_reactant(
+    graph: SysGraph,
+    cand: SysGraph,
+    cand_atoms: Atoms,
+    *,
+    energy_tol: float = 0.05,
+    max_disp_tol: float = 0.35,
+) -> bool:
+    """Return True if quenched endpoint ``cand`` reconnects to reactant ``R``.
+
+    Checks graph hash, electronic energy (when available), AND maximum atomic
+    MIC displacement from ``R`` so symmetry-equivalent self-diffusion hops
+    (where ``P.hash == R.hash`` and ``E(P) == E(R)`` but an atom hopped by
+    ~2.5 A to an adjacent equivalent site) are properly recognized as distinct
+    products rather than identical to ``R``.
+    """
+    if cand.hash != graph.hash:
+        return False
+    diff = np.asarray(cand.positions, dtype=float) - np.asarray(
+        graph.positions, dtype=float
+    )
+    if graph.is_periodic:
+        _, norms = find_mic(
+            diff,
+            graph.ase_cell,
+            pbc=graph.ase_pbc,  # type: ignore[arg-type]
+        )
+        max_disp = float(np.max(norms)) if len(norms) > 0 else 0.0
+    else:
+        max_disp = (
+            float(np.max(np.linalg.norm(diff, axis=1)))
+            if len(diff) > 0
+            else 0.0
+        )
+    if max_disp > float(max_disp_tol):
+        return False
+    if graph.energy is not None and cand_atoms.calc is not None:
+        with contextlib.suppress(Exception):
+            e_cand = float(cand_atoms.get_potential_energy())
+            if abs(e_cand - float(graph.energy)) > max(0.05, float(energy_tol)):
+                return False
+    return True
+
+
 def _quench_downhill_product(
     config: Config,
     graph: SysGraph,
@@ -254,19 +319,33 @@ def _quench_downhill_product(
     deep_copy: bool,
     record_trajectory: bool,
 ) -> tuple[SysGraph | None, Atoms | None, list[Atoms], int]:
-    """Relax +/- kicks along ``mode`` until reaching a non-reactant graph."""
+    """Mandatory bidirectional quench along ``+/- mode`` from saddle point.
+
+    Relaxes BOTH ``+mode`` and ``-mode`` kicks and verifies that one endpoint
+    reconnects to reactant ``graph`` (eliminating phantom/disconnected saddles)
+    while the opposite endpoint lands in a distinct product basin ``P != R``.
+    """
     opt_lst: list[Atoms] = []
     extra_calls = 0
+    endpoints: list[tuple[SysGraph, Atoms, list[Atoms], bool]] = []
+    e_tol = float(getattr(config.exploration, "pre_vib_energy_tol", 0.05))
+    e_ts_ref: float | None = None
+    if ts_final_atoms.calc is not None:
+        with contextlib.suppress(Exception):
+            e_ts_ref = float(ts_final_atoms.get_potential_energy())
+
     for sign in (1, -1):
         atoms_try = ts_final_atoms.copy()
         atoms_try.info.pop("hashes", None)
         atoms_try.positions += sign * mode
+        cur_lst: list[Atoms] = []
+        opt_method = str(config.optimizer.method).upper()
         try:
             with asetools._count_calculator_calls(calc) as fc:
-                opt_lst, converged = asetools.call_optimization(
+                cur_lst, converged = asetools.call_optimization(
                     atoms=atoms_try,
                     calc=calc,
-                    method=str(config.optimizer.method).upper(),
+                    method=opt_method,
                     max_steps=int(config.optimizer.steps),
                     fmax=float(config.optimizer.fmax),
                     record_trajectory=record_trajectory,
@@ -274,15 +353,67 @@ def _quench_downhill_product(
             extra_calls += fc[0]
         except Exception:
             converged = False
-        if not converged:
-            continue
-        cand_p = graph.update_geometry(
-            opt_lst[-1].positions,
+
+        # Quasi-Newton optimizers (LBFGS/BFGS) without line search can oscillate
+        # or climb back uphill onto the saddle crest when launched inside the
+        # negative-curvature region. Detect non-convergence or energy stagnation
+        # near E(TS) and re-quench strictly downhill with FIRE.
+        if cur_lst and opt_method != "FIRE" and cur_lst[-1].calc is not None:
+            e_end: float | None = None
+            with contextlib.suppress(Exception):
+                e_end = float(cur_lst[-1].get_potential_energy())
+            stuck_on_saddle = (
+                e_ts_ref is not None
+                and e_end is not None
+                and e_end >= e_ts_ref - 1e-3
+            )
+            if (not converged) or stuck_on_saddle:
+                atoms_fire = ts_final_atoms.copy()
+                atoms_fire.info.pop("hashes", None)
+                atoms_fire.positions += sign * mode
+                try:
+                    with asetools._count_calculator_calls(calc) as fc_f:
+                        fire_lst, fire_conv = asetools.call_optimization(
+                            atoms=atoms_fire,
+                            calc=calc,
+                            method="FIRE",
+                            max_steps=int(config.optimizer.steps),
+                            fmax=float(config.optimizer.fmax),
+                            record_trajectory=record_trajectory,
+                        )
+                    extra_calls += fc_f[0]
+                    if fire_conv and fire_lst:
+                        cur_lst, converged = fire_lst, fire_conv
+                except Exception:
+                    pass
+
+        if cur_lst:
+            opt_lst = cur_lst
+        if not converged or not cur_lst:
+            return None, None, opt_lst, extra_calls
+        cand = graph.update_geometry(
+            cur_lst[-1].positions,
             parse_bonds=config.bonds,  # type: ignore[arg-type]
             deep=deep_copy,
         )
-        if cand_p.hash != graph.hash:
-            return cand_p, opt_lst[-1], opt_lst, extra_calls
+        is_r = _endpoint_matches_reactant(
+            graph, cand, cur_lst[-1], energy_tol=e_tol
+        )
+        endpoints.append((cand, cur_lst[-1], cur_lst, is_r))
+
+    if len(endpoints) != 2:
+        return None, None, opt_lst, extra_calls
+
+    (cand_a, atoms_a, lst_a, is_r_a), (cand_b, atoms_b, lst_b, is_r_b) = (
+        endpoints[0],
+        endpoints[1],
+    )
+    # Require exactly one endpoint returning to R and the other reaching P != R
+    # (or same hash with a distinct product geometry/energy).
+    if is_r_a and not is_r_b:
+        return cand_b, atoms_b, lst_b, extra_calls
+    if is_r_b and not is_r_a:
+        return cand_a, atoms_a, lst_a, extra_calls
     return None, None, opt_lst, extra_calls
 
 
@@ -366,6 +497,8 @@ def _try_pre_ts_vib_dedup(
         r_positions=graph.positions,
         idx_fix=graph.idx_fix,
         kick_step=float(config.exploration.downhill_kick_step),
+        cell=graph.ase_cell if graph.is_periodic else None,
+        pbc=graph.ase_pbc if graph.is_periodic else None,
     )
     if fast_mode is None:
         return None, None, 0
@@ -411,14 +544,18 @@ def _try_pre_ts_vib_dedup(
         g=None,
         simplified_threshold=effective_simplified_threshold(config.event),
     )
-    if prov_h != cand_sp_hash or not _matches_known_fingerprint(
-        prov_h,
-        known_events,
-        r=graph,
-        p=fast_p,
-        t=ts_for_fp,
-        g=None,
-        energy_tol=float(config.exploration.pre_vib_energy_tol),
+    if (
+        prov_h is None
+        or prov_h != cand_sp_hash
+        or not _matches_known_fingerprint(
+            prov_h,
+            known_events,
+            r=graph,
+            p=fast_p,
+            t=ts_for_fp,
+            g=None,
+            energy_tol=float(config.exploration.pre_vib_energy_tol),
+        )
     ):
         return None, None, extra_calls
 
@@ -683,6 +820,7 @@ def _validate_product_against_reactant(
     *,
     allow_fixed_bonds_change: bool,
     graph_label: Any,
+    allow_adsorbate_substrate_bond_changes: bool = True,
 ) -> None:
     """Reject identical-UUID products or forbidden fixed-bond changes."""
     if product_result.hash == graph.hash:
@@ -693,15 +831,62 @@ def _validate_product_against_reactant(
                 msg="product uuid is same as reactant",
                 label=graph_label,
             )
-    if not allow_fixed_bonds_change:
-        break_bonds, make_bonds = graph.bond_difference(product_result)
-        diff_bonds = np.asarray(break_bonds + make_bonds)
-        if np.any(np.isin(diff_bonds, product_result.idx_fix)):
-            kp = product_result.get_key_for_metadata()
-            raise HelperException(
-                msg="fixed bonds modified for product",
-                label=f"{graph_label}, P={kp}",
-            )
+    if bond_change_violates_fixed_policy(
+        graph,
+        product_result,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        allow_adsorbate_substrate_bond_changes=(
+            allow_adsorbate_substrate_bond_changes
+        ),
+    ):
+        kp = product_result.get_key_for_metadata()
+        raise HelperException(
+            msg="fixed bonds modified for product",
+            label=f"{graph_label}, P={kp}",
+        )
+
+
+def _check_uncertainty_quarantine(
+    config: Config,
+    atoms: Atoms,
+    *,
+    label: Any,
+    calc: Calculator | None = None,
+) -> str | None:
+    """Quarantine OOD frames whose CommitteePotential UQ exceeds thresholds."""
+    uq_cfg = getattr(config, "uncertainty", None)
+    if uq_cfg is None or not bool(getattr(uq_cfg, "enabled", False)):
+        return None
+    results = getattr(atoms.calc, "results", None) or {}
+    if not results and calc is not None:
+        results = getattr(calc, "results", None) or {}
+    e_std = results.get("energy_std")
+    f_std = results.get("forces_std")
+    max_e = float(getattr(uq_cfg, "energy_std_max_ev", 0.15))
+    max_f = float(getattr(uq_cfg, "force_std_max_ev_a", 0.35))
+    f_std_max = (
+        float(np.max(np.linalg.norm(np.asarray(f_std, dtype=float), axis=-1)))
+        if f_std is not None and np.asarray(f_std).size > 0
+        else 0.0
+    )
+    e_std_val = float(e_std) if e_std is not None else 0.0
+    if e_std_val <= max_e and f_std_max <= max_f:
+        return None
+    out_dir = Path(str(getattr(config, "outputs", ".")))
+    q_name = str(getattr(uq_cfg, "quarantine_path", "ood_active_learning.xyz"))
+    q_path = Path(q_name) if Path(q_name).is_absolute() else (out_dir / q_name)
+    q_path.parent.mkdir(parents=True, exist_ok=True)
+    snap = atoms.copy()
+    snap.info["uq_label"] = str(label)
+    snap.info["energy_std"] = e_std_val
+    snap.info["force_std_max"] = f_std_max
+    with contextlib.suppress(Exception):
+        ase_write(q_path.as_posix(), snap, format="extxyz", append=True)
+    return (
+        f"uncertainty quarantine triggered for {label} "
+        f"(e_std={e_std_val:.4f} > {max_e:.4f} or "
+        f"f_std={f_std_max:.4f} > {max_f:.4f})"
+    )
 
 
 def _map_product_vib_indices(
@@ -794,6 +979,23 @@ def _finalize_dimer_event_and_vibrations(
             deep=deep_copy,
         )
 
+    if (
+        gas is None
+        and ts.energy is not None
+        and graph.energy is not None
+        and product_result.energy is not None
+    ):
+        max_end = max(float(graph.energy), float(product_result.energy))
+        if float(ts.energy) < max_end - 0.02:
+            raise HelperException(
+                msg=(
+                    "negative electronic barrier rejected: "
+                    f"E(T)={float(ts.energy):.4f} < "
+                    f"max(E(R), E(P))={max_end:.4f} eV"
+                ),
+                label=graph_label,
+            )
+
     rxn: Reaction | Desorption = (
         Reaction(
             R=graph,
@@ -810,10 +1012,15 @@ def _finalize_dimer_event_and_vibrations(
         )
     )
     pmode = str(getattr(config.event, "prefactor_mode", "harmonic_tst"))
+    fqmin_val = float(getattr(config.event, "min_frequency", 30.0))
     outward_ea: float | None = None
     with contextlib.suppress(Exception):
         ea_val = float(
-            rxn.get_Ea(float(config.event.temperature), prefactor_mode=pmode)
+            rxn.get_Ea(
+                float(config.event.temperature),
+                fqmin=fqmin_val,
+                prefactor_mode=pmode,
+            )
         )
         if np.isfinite(ea_val):
             outward_ea = ea_val
@@ -927,16 +1134,193 @@ def _validate_converged_ts_graph(
         parse_bonds=config.bonds,  # type: ignore[arg-type]
         deep=deep_copy,
     )
-    if not allow_fixed_bonds_change:
-        break_bonds, make_bonds = graph.bond_difference(ts)
-        diff_bonds = np.asarray(break_bonds + make_bonds)
-        if np.any(np.isin(diff_bonds, graph.idx_fix)):
-            k = ts.get_key_for_metadata()
-            raise HelperException(
-                msg="fixed bonds modified after dimer",
-                label=f"{graph_label}, TS={k}",
-            )
+    sub_policy = resolve_substrate_policy(config)
+    if bond_change_violates_fixed_policy(
+        graph,
+        ts,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        allow_adsorbate_substrate_bond_changes=(
+            sub_policy.allow_adsorbate_substrate_bond_changes
+        ),
+    ):
+        k = ts.get_key_for_metadata()
+        raise HelperException(
+            msg="fixed bonds modified after dimer",
+            label=f"{graph_label}, TS={k}",
+        )
     return ts
+
+
+def _screen_converged_ts_early(
+    config: Config,
+    graph: SysGraph,
+    dimer_res: DimerRunResult,
+    *,
+    attempt_spec: AttemptSpec | None,
+    ts_e_cached: float | None,
+    calc: Calculator,
+    graph_label: Any,
+    start: float,
+    n_force_calls: int,
+    fail_fn: Callable[..., DimerComputeDetail],
+) -> DimerComputeDetail | None:
+    """Apply UQ quarantine and TAW high-barrier pruning after TS convergence."""
+    uq_msg = _check_uncertainty_quarantine(
+        config, dimer_res.final_atoms, label=graph_label, calc=calc
+    )
+    if uq_msg is not None:
+        return fail_fn(
+            HelperException(msg=uq_msg, label=graph_label),
+            dimer_res.trajectory,
+            audit_cand=dimer_res.audit_candidate_hash,
+        )
+    taw_pruned_ea = _check_taw_high_barrier(
+        config, graph, attempt_spec, ts_e_cached
+    )
+    if taw_pruned_ea is not None:
+        return DimerComputeDetail(
+            event_or_msg=None,
+            graph_label=graph_label,
+            trajectory=dimer_res.trajectory,
+            cost_time=perf_counter() - start,
+            is_high_barrier=True,
+            ea_ev=taw_pruned_ea,
+            early_angle_deg=dimer_res.early_angle_deg,
+            audit_candidate_hash=dimer_res.audit_candidate_hash,
+            n_force_calls=n_force_calls,
+        )
+    return None
+
+
+def _quench_and_validate_product(
+    config: Config,
+    graph: SysGraph,
+    final_atoms: Atoms,
+    mode: np.ndarray,
+    calc: Calculator,
+    *,
+    allow_fixed_bonds_change: bool,
+    allow_desorption: bool | Literal["all", "input"],
+    allow_metal_element_in_gas: bool,
+    gas_lookup: Callable[[str], Gas | None] | None,
+    allow_network_read: bool,
+    deep_copy: bool,
+    record_trajectory: bool,
+    run_gas_vib: bool,
+    graph_label: Any,
+    extra_kwargs: dict[str, Any],
+) -> tuple[SysGraph, Atoms, Gas | None, list[np.ndarray], int]:
+    """Quench downhill product, split desorbed gas, and validate bonds."""
+    product_result, product_atoms, opt_lst, quench_calls = (
+        _quench_downhill_product(
+            config,
+            graph,
+            final_atoms,
+            mode,
+            calc,
+            deep_copy=deep_copy,
+            record_trajectory=record_trajectory,
+        )
+    )
+    if product_result is None or product_atoms is None:
+        raise OptimizationFailed(
+            type="product",
+            label=graph_label,
+            max_steps=max(int(config.optimizer.steps), len(opt_lst)),
+        )
+    product_result, product_atoms, gas, conn_comp = _split_disconnected_product(
+        config,
+        product_result,
+        product_atoms,
+        allow_desorption=allow_desorption,
+        allow_metal_element_in_gas=allow_metal_element_in_gas,
+        gas_lookup=gas_lookup,
+        allow_network_read=allow_network_read,
+        deep_copy=deep_copy,
+        run_gas_vib=run_gas_vib,
+        graph_label=graph_label,
+        extra_kwargs=extra_kwargs,
+    )
+    _validate_product_against_reactant(
+        graph,
+        product_result,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        graph_label=graph_label,
+    )
+    return product_result, product_atoms, gas, conn_comp, quench_calls
+
+
+def _has_free_dimer_atoms(
+    config: Config,
+    graph: SysGraph,
+) -> tuple[np.ndarray, bool]:
+    """Return ``(mask, has_free_atoms)`` honoring ``SubstratePolicy``."""
+    sub_policy = resolve_substrate_policy(config)
+    mask = compute_dimer_mask(graph)
+    has_free = (
+        not is_fully_fixed_clean_substrate(graph, policy=sub_policy)
+        and int(np.count_nonzero(mask)) > 0
+    )
+    return mask, has_free
+
+
+def _compute_masked_ts_displacement(
+    ts: SysGraph,
+    graph: SysGraph,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Return flattened MIC-aware TS displacement on ``mask``."""
+    raw_ts_diff = np.asarray(ts.positions, dtype=float) - np.asarray(
+        graph.positions, dtype=float
+    )
+    if graph.is_periodic:
+        raw_ts_diff, _ = find_mic(
+            raw_ts_diff,
+            graph.ase_cell,
+            pbc=graph.ase_pbc,  # type: ignore[arg-type]
+        )
+        raw_ts_diff = np.asarray(raw_ts_diff, dtype=float)
+    return raw_ts_diff[mask].reshape(-1).copy()
+
+
+def _make_translator_helper(
+    config: Config,
+    graph: SysGraph,
+    calc: Calculator,
+    mask: np.ndarray,
+    *,
+    displacement: np.ndarray | None,
+    random_seed: int | None,
+    record_trajectory: bool,
+    known_sps: tuple[list[str], np.ndarray, np.ndarray | None] | None,
+    thetacutoff: float,
+    audit_no_ip_sps: bool,
+    kwargs: Mapping[str, Any],
+) -> DimerRunResult:
+    """Invoke ``call_saddle_search`` using ``config`` parameters."""
+    return call_saddle_search(
+        atoms=graph.to_ase(
+            exclude_bond_attributes=True,
+            exclude_energetics=True,
+        ).copy(),
+        calc=calc,
+        saddle_cfg=getattr(config, "saddle", None),
+        append_trajectory=False,
+        parse_mask_from_atoms=True,
+        max_steps=int(config.optimizer.steps * 1.5),
+        fmax=float(config.event.max_force) * 0.5,
+        displacement=displacement,
+        mask=mask,
+        random_seed=random_seed,
+        record_trajectory=record_trajectory,
+        known_sps=known_sps,
+        thetacutoff=thetacutoff,
+        ip_sps_interval=int(config.exploration.ip_sps_interval),
+        ip_sps_min_disp=float(config.exploration.ip_sps_min_disp),
+        ip_sps_min_neg_steps=int(config.exploration.ip_sps_min_neg_steps),
+        audit_no_ip_sps=audit_no_ip_sps,
+        **kwargs,
+    )
 
 
 def helper_dimer_detailed(
@@ -967,7 +1351,17 @@ def helper_dimer_detailed(
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
     calc: Calculator = _helper.get_calculator(config)
-    mask = compute_dimer_mask(graph)
+    mask, has_free = _has_free_dimer_atoms(config, graph)
+    if not has_free:
+        return DimerComputeDetail(
+            event_or_msg=(
+                f"no free atoms available for dimer search ({graph_label})"
+            ),
+            graph_label=graph_label,
+            trajectory=[],
+            cost_time=perf_counter() - start,
+            n_force_calls=0,
+        )
     (
         displacement,
         thetacutoff,
@@ -1004,28 +1398,18 @@ def helper_dimer_detailed(
         )
 
     try:
-        dimer_res = call_saddle_search(
-            atoms=graph.to_ase(
-                exclude_bond_attibutes=True,
-                exclude_energetics=True,
-            ).copy(),
-            calc=calc,
-            saddle_cfg=getattr(config, "saddle", None),
-            append_trajectory=False,
-            parse_mask_from_atoms=True,
-            max_steps=int(config.optimizer.steps * 1.5),
-            fmax=float(config.event.max_force) * 0.5,
+        dimer_res = _make_translator_helper(
+            config,
+            graph,
+            calc,
+            mask,
             displacement=displacement,
-            mask=mask,
             random_seed=random_seed,
             record_trajectory=record_trajectory,
             known_sps=known_sps,
             thetacutoff=thetacutoff,
-            ip_sps_interval=int(config.exploration.ip_sps_interval),
-            ip_sps_min_disp=float(config.exploration.ip_sps_min_disp),
-            ip_sps_min_neg_steps=int(config.exploration.ip_sps_min_neg_steps),
             audit_no_ip_sps=audit_no_ip_sps,
-            **kwargs,
+            kwargs=kwargs,
         )
     except Exception as exc:
         return _fail(exc, [])
@@ -1063,23 +1447,22 @@ def helper_dimer_detailed(
             dimer_res.final_atoms, calc
         )
 
-    taw_pruned_ea = _check_taw_high_barrier(
-        config, graph, attempt_spec, ts_e_cached
+    screen_res = _screen_converged_ts_early(
+        config,
+        graph,
+        dimer_res,
+        attempt_spec=attempt_spec,
+        ts_e_cached=ts_e_cached,
+        calc=calc,
+        graph_label=graph_label,
+        start=start,
+        n_force_calls=n_force_calls,
+        fail_fn=_fail,
     )
-    if taw_pruned_ea is not None:
-        return DimerComputeDetail(
-            event_or_msg=None,
-            graph_label=graph_label,
-            trajectory=dimer_lst,
-            cost_time=perf_counter() - start,
-            is_high_barrier=True,
-            ea_ev=taw_pruned_ea,
-            early_angle_deg=dimer_res.early_angle_deg,
-            audit_candidate_hash=dimer_res.audit_candidate_hash,
-            n_force_calls=n_force_calls,
-        )
+    if screen_res is not None:
+        return screen_res
 
-    pre_ts_disp_flat = (ts.positions - graph.positions)[mask].reshape(-1).copy()
+    pre_ts_disp_flat = _compute_masked_ts_displacement(ts, graph, mask)
     pre_ts_hit, pre_ts_vib_audit_cand, pre_ts_calls = _try_pre_ts_vib_dedup(
         config,
         graph,
@@ -1135,6 +1518,8 @@ def helper_dimer_detailed(
         r_positions=graph.positions,
         idx_fix=graph.idx_fix,
         kick_step=float(config.exploration.downhill_kick_step),
+        cell=graph.ase_cell if graph.is_periodic else None,
+        pbc=graph.ase_pbc if graph.is_periodic else None,
     )
     if mode is None:
         return _fail(
@@ -1146,53 +1531,29 @@ def helper_dimer_detailed(
             audit_cand=dimer_res.audit_candidate_hash,
         )
 
-    product_result, product_atoms, opt_lst, quench_calls = (
-        _quench_downhill_product(
-            config,
-            graph,
-            dimer_res.final_atoms,
-            mode,
-            calc,
-            deep_copy=deep_copy,
-            record_trajectory=record_trajectory,
-        )
-    )
-    n_force_calls += quench_calls
-    if product_result is None or product_atoms is None:
-        return _fail(
-            OptimizationFailed(
-                type="product",
-                label=graph_label,
-                max_steps=max(int(config.optimizer.steps), len(opt_lst)),
-            ),
-            dimer_lst,
-            audit_cand=dimer_res.audit_candidate_hash,
-        )
-
     try:
-        product_result, product_atoms, gas, conn_comp = (
-            _split_disconnected_product(
+        product_result, product_atoms, gas, conn_comp, quench_calls = (
+            _quench_and_validate_product(
                 config,
-                product_result,
-                product_atoms,
+                graph,
+                dimer_res.final_atoms,
+                mode,
+                calc,
+                allow_fixed_bonds_change=allow_fixed_bonds_change,
                 allow_desorption=allow_desorption,
                 allow_metal_element_in_gas=allow_metal_element_in_gas,
                 gas_lookup=gas_lookup,
                 allow_network_read=allow_network_read,
                 deep_copy=deep_copy,
+                record_trajectory=record_trajectory,
                 run_gas_vib=eager_vib or lazy_vib,
                 graph_label=graph_label,
                 extra_kwargs=kwargs,
             )
         )
-        _validate_product_against_reactant(
-            graph,
-            product_result,
-            allow_fixed_bonds_change=allow_fixed_bonds_change,
-            graph_label=graph_label,
-        )
     except Exception as exc:
         return _fail(exc, dimer_lst, audit_cand=dimer_res.audit_candidate_hash)
+    n_force_calls += quench_calls
 
     product_result, prov_hash = _try_pre_product_vib_dedup(
         config,

@@ -5,11 +5,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import dataclasses as dc
 from functools import cached_property
+import math
 from typing import Any, Literal, Self, override
 
 import numpy as np
 from ase import Atoms
-from ase.units import _e, _hplanck, kB as _ase_kB
+from ase.geometry import find_mic
+from ase.units import _e, _hplanck, invcm, kB as _ase_kB
 from ase.visualize import view as _ase_view
 from graphatoms.base import OurFrozenModel
 from graphatoms.system import Gas, SysGraph, System
@@ -28,10 +30,14 @@ from ._graph_ops import (
     _unwrap_coords_along_tree,
     compute_event_hash,
     count_distinct_graph_matches,
+    count_distinct_reaction_pathways,
     graph_isomorphism_match,
     moved_reactant_atoms,
     normalize_match_row,
     normalize_match_rows,
+    partition_reaction_pathway_cosets,
+    reaction_automorphism_generators,
+    reaction_automorphism_order,
     select_match_row_for_apply,
     simplify_rtgp_graphs,
 )
@@ -52,13 +58,18 @@ __all__ = [
     "apply_desorption_once",
     "apply_reaction_once",
     "compute_event_hash",
+    "compute_tunneling_kappa",
     "count_distinct_graph_matches",
+    "count_distinct_reaction_pathways",
     "graph_isomorphism_match",
     "h",
     "kB",
     "moved_reactant_atoms",
     "normalize_match_row",
     "normalize_match_rows",
+    "partition_reaction_pathway_cosets",
+    "reaction_automorphism_generators",
+    "reaction_automorphism_order",
     "select_match_row_for_apply",
     "simplify_rtgp_graphs",
 ]
@@ -67,6 +78,129 @@ h = _hplanck / _e  # Planck constant in eV*s
 kB = _ase_kB  # Boltzmann constant in eV/K
 DEFAULT_CHECK_FMAX = 0.1
 DEFAULT_CHECK_FQMIN = 5.0
+
+_GL_NODES_64, _GL_WEIGHTS_64 = np.polynomial.legendre.leggauss(64)
+_LAG_NODES_64, _LAG_WEIGHTS_64 = np.polynomial.laguerre.laggauss(64)
+
+
+def _eckart_transmission(
+    e1: np.ndarray,
+    e2: np.ndarray,
+    alpha1: float,
+    alpha2: float,
+    hw_ev: float,
+) -> np.ndarray:
+    """Overflow-free 1D asymmetric Eckart transmission probability ``T(E)``."""
+    scale = (2.0 * math.sqrt(alpha1 * alpha2)) / (
+        math.sqrt(alpha1) + math.sqrt(alpha2)
+    )
+    pref = 2.0 * math.pi / hw_ev
+    p = scale * np.sqrt(np.maximum(0.0, pref * e1))
+    q = scale * np.sqrt(np.maximum(0.0, pref * e2))
+    z = p + q
+    x = np.abs(p - q)
+    disc = 4.0 * alpha1 * alpha2 - (math.pi**2)
+    if disc >= 0.0:
+        d2pi = math.sqrt(disc)
+        m = np.maximum(z, d2pi)
+        ez = np.exp(z - m) * (1.0 + np.exp(-2.0 * z))
+        ex = np.exp(x - m) * (1.0 + np.exp(-2.0 * x))
+        ed = np.exp(d2pi - m) * (1.0 + math.exp(-2.0 * d2pi))
+        return np.clip((ez - ex) / np.maximum(ez + ed, 1e-300), 0.0, 1.0)
+    cd = math.cos(math.sqrt(-disc))
+    cz = np.cosh(np.minimum(z, 700.0))
+    cx = np.cosh(np.minimum(x, 700.0))
+    return np.clip((cz - cx) / np.maximum(cz + cd, 1e-300), 0.0, 1.0)
+
+
+def compute_tunneling_kappa(
+    nu_imag_cm1: float,
+    temperature: float,
+    *,
+    mode: str = "none",
+    ea_fwd_ev: float | None = None,
+    ea_rev_ev: float | None = None,
+) -> float:
+    """Compute a microscopic-reversibility-preserving tunneling factor kappa.
+
+    All supported modes (``"none"``, ``"wigner"``, ``"bell"``, ``"eckart"``)
+    are strictly symmetric under ``ea_fwd_ev <-> ea_rev_ev`` so
+    ``kappa_fwd == kappa_rev`` identically.
+    """
+    m = str(mode).lower()
+    if m == "none":
+        return 1.0
+    if m not in ("wigner", "bell", "eckart"):
+        raise ValueError(
+            f"Unsupported tunneling_mode={mode!r}. "
+            "Choose 'none', 'wigner', 'bell', or 'eckart'."
+        )
+    nu = abs(float(nu_imag_cm1))
+    temp = float(temperature)
+    if nu <= 1e-6 or temp <= 0.0:
+        return 1.0
+    kbt = float(kB) * temp
+    hw_ev = nu * float(invcm)
+    u = hw_ev / kbt
+
+    if m == "wigner":
+        return float(1.0 + (u * u) / 24.0)
+
+    if ea_fwd_ev is None or ea_rev_ev is None:
+        return float(1.0 + (u * u) / 24.0)
+    v1 = float(ea_fwd_ev)
+    v2 = float(ea_rev_ev)
+    if not (math.isfinite(v1) and math.isfinite(v2)) or min(v1, v2) <= 1e-6:
+        return 1.0
+
+    v0 = min(v1, v2)
+    beta_v0 = v0 / kbt
+    # Integrate t = (E - E_TS) / (kB*T) on [-beta_v0, 0] + [0, inf).
+    t_neg = 0.5 * beta_v0 * (_GL_NODES_64 - 1.0)
+    w_neg = 0.5 * beta_v0 * _GL_WEIGHTS_64
+    t_pos = _LAG_NODES_64
+    w_pos = _LAG_WEIGHTS_64
+
+    if m == "bell":
+        slope = (2.0 * math.pi) / u
+        # Below barrier: P(t) * exp(-t) = exp(-t) / (1 + exp(-slope * t))
+        arg_neg = np.clip(-slope * t_neg, -700.0, 700.0)
+        # Use log-sum-exp form to avoid overflow at very low T.
+        log_int_neg = -t_neg - np.logaddexp(0.0, arg_neg)
+        int_neg = float(np.sum(w_neg * np.exp(np.clip(log_int_neg, -700, 700))))
+        arg_pos = np.clip(-slope * t_pos, -700.0, 700.0)
+        p_pos = 1.0 / (1.0 + np.exp(arg_pos))
+        int_pos = float(np.sum(w_pos * p_pos))
+        return float(max(1.0, int_neg + int_pos))
+
+    # Asymmetric 1D Eckart transmission (symmetric in v1 <-> v2).
+    alpha1 = 2.0 * math.pi * v1 / hw_ev
+    alpha2 = 2.0 * math.pi * v2 / hw_ev
+    e1_neg = v1 + t_neg * kbt
+    e2_neg = v2 + t_neg * kbt
+    trans_neg = _eckart_transmission(e1_neg, e2_neg, alpha1, alpha2, hw_ev)
+    # Integrate exp(-t) * T(t) safely in log domain when -t is large.
+    int_neg = float(
+        np.sum(
+            w_neg
+            * np.where(
+                trans_neg > 0.0,
+                np.exp(
+                    np.clip(
+                        -t_neg + np.log(np.maximum(trans_neg, 1e-300)),
+                        -700.0,
+                        700.0,
+                    )
+                ),
+                0.0,
+            )
+        )
+    )
+    e1_pos = v1 + t_pos * kbt
+    e2_pos = v2 + t_pos * kbt
+    trans_pos = _eckart_transmission(e1_pos, e2_pos, alpha1, alpha2, hw_ev)
+    int_pos = float(np.sum(w_pos * trans_pos))
+    return float(max(1.0, int_neg + int_pos))
 
 
 def _fmt_opt_float(val: float | None) -> str:
@@ -248,11 +382,24 @@ class RTGP(OurFrozenModel):
         """Return atom indices displaced by at least ``min_distance``."""
         n = min(len(i) for i in [self.R, self.P, self.T] if i is not None)
         r_geom, p_geom = self.R.positions[:n, :], self.P.positions[:n, :]
-        rp_var = np.linalg.norm(r_geom - p_geom, axis=1) < min_distance
+        use_pbc = bool(self.R.is_periodic)
+
+        def _dists(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            diff = a - b
+            if use_pbc:
+                _, d = find_mic(
+                    diff,
+                    self.R.ase_cell,
+                    pbc=self.R.ase_pbc,  # type: ignore[arg-type]
+                )
+                return np.asarray(d, dtype=float)
+            return np.linalg.norm(diff, axis=1)
+
+        rp_var = _dists(r_geom, p_geom) < min_distance
         if self.T is not None:
             t_geom = self.T.positions[:n, :]
-            rt_var = np.linalg.norm(r_geom - t_geom, axis=1) < min_distance
-            tp_var = np.linalg.norm(t_geom - p_geom, axis=1) < min_distance
+            rt_var = _dists(r_geom, t_geom) < min_distance
+            tp_var = _dists(t_geom, p_geom) < min_distance
             rp_var = rp_var & rt_var & tp_var
         return {i for i in range(n) if not rp_var[i]}
 
@@ -318,6 +465,9 @@ def _resolve_apply_inputs(
     *,
     select_mode: Literal["min_rmsd", "random", "first"] = "min_rmsd",
     rng: np.random.Generator | int | None = None,
+    p_graph: SysGraph | None = None,
+    t_graph: SysGraph | None = None,
+    g_graph: Gas | None = None,
 ) -> tuple[Atoms, np.ndarray, dict[str, Any]]:
     if matched_indxs is None:
         if not isinstance(atoms, System):
@@ -337,7 +487,7 @@ def _resolve_apply_inputs(
         if isinstance(atoms, Atoms)
         else atoms.to_ase(
             exclude_energetics=True,
-            exclude_bond_attibutes=True,
+            exclude_bond_attributes=True,
         )
     )
     info = work_atoms.info.copy()
@@ -357,6 +507,9 @@ def _resolve_apply_inputs(
             rows,
             select_mode=select_mode,
             rng=rng,
+            p_graph=p_graph,
+            t_graph=t_graph,
+            g_graph=g_graph,
         )
     )
     return work_atoms, chosen, info
@@ -418,6 +571,9 @@ class EventBase(RTGP, MoveABC):
             matched_indxs,
             select_mode=select_mode,
             rng=rng,
+            p_graph=self.P,
+            t_graph=self.T,
+            g_graph=self.G,
         )
         return self.apply_once(
             matched_indxs=chosen,
@@ -439,8 +595,19 @@ class EventBase(RTGP, MoveABC):
             raise ValueError("Electronic energies must be populated on R & P.")
         return float(self.P.energy) - float(self.R.energy)
 
-    def get_vineyard_prefactor(self, fqmin: PositiveFloat = 30.0) -> float:
-        """Compute the classical Vineyard hTST prefactor in ``1/s``."""
+    def get_vineyard_prefactor(
+        self,
+        fqmin: PositiveFloat = 30.0,
+        *,
+        low_freq_treatment: Literal["clamp", "drop"] = "clamp",
+    ) -> float:
+        """Compute the classical Vineyard hTST prefactor in ``1/s``.
+
+        With ``low_freq_treatment='clamp'`` (Truhlar default), genuine low real
+        modes (``> 1.0 cm^-1``) below ``fqmin`` are clamped to ``fqmin`` rather
+        than dropped so reactant and transition-state modes stay paired in
+        exact ``(k, k-1)`` correspondence across the ``fqmin`` boundary.
+        """
         from ase.units import _c
 
         if self.T is None:
@@ -451,8 +618,18 @@ class EventBase(RTGP, MoveABC):
             )
         r_freq = np.asarray(self.R.frequencies, dtype=float)
         t_freq = np.asarray(self.T.frequencies, dtype=float)
-        r_pos = np.sort(r_freq[r_freq >= float(fqmin)])
-        t_pos = np.sort(t_freq[t_freq >= float(fqmin)])
+        floor = float(fqmin)
+        if low_freq_treatment == "drop":
+            r_pos = np.sort(r_freq[r_freq >= floor])
+            t_pos = np.sort(t_freq[t_freq >= floor])
+        else:
+            # Exclude rigid-body/fixed zero modes (<= 1.0 cm^-1) and TS imag
+            # modes (< 0), then Truhlar-clamp genuine soft modes to ``fqmin``.
+            zero_cut = min(1.0, 0.5 * floor)
+            r_real = r_freq[r_freq > zero_cut]
+            t_real = t_freq[t_freq > zero_cut]
+            r_pos = np.sort(np.maximum(r_real, floor))
+            t_pos = np.sort(np.maximum(t_real, floor))
         if r_pos.size == 0:
             raise ValueError(
                 "Reactant has no positive modes above fqmin for Vineyard hTST."
@@ -467,6 +644,45 @@ class EventBase(RTGP, MoveABC):
             - (float(np.sum(np.log(t_sel))) if t_sel.size > 0 else 0.0)
         )
         return float(np.exp(log_nu))
+
+    def get_tunneling_kappa(
+        self,
+        temperature: PositiveFloat = 300.0,
+        *,
+        tunneling_mode: str = "none",
+    ) -> float:
+        """Return symmetric tunneling transmission factor ``kappa(T)``."""
+        mode = str(tunneling_mode).lower()
+        if mode == "none" or self.T is None or self.T.frequencies is None:
+            return 1.0
+        freqs = np.asarray(self.T.frequencies, dtype=float)
+        neg = freqs[freqs < 0.0]
+        if neg.size == 0:
+            return 1.0
+        nu_imag = float(abs(np.min(neg)))
+        ea_f: float | None = None
+        ea_r: float | None = None
+        if (
+            self.T.energy is not None
+            and self.R.energy is not None
+            and self.P.energy is not None
+        ):
+            e_t = float(self.T.energy)
+            ea_f = e_t - float(self.R.energy)
+            ea_r = e_t - float(self.P.energy)
+            if self.G is not None and self.G.energy is not None:
+                e_g = float(self.G.energy)
+                if len(self.P) > len(self.R):
+                    ea_f -= e_g
+                elif len(self.R) > len(self.P):
+                    ea_r -= e_g
+        return compute_tunneling_kappa(
+            nu_imag,
+            float(temperature),
+            mode=mode,
+            ea_fwd_ev=ea_f,
+            ea_rev_ev=ea_r,
+        )
 
     def get_Ea(
         self,
@@ -486,8 +702,12 @@ class EventBase(RTGP, MoveABC):
             and (self.T.frequencies is None or self.R.frequencies is None)
         ):
             return self.get_electronic_Ea()
-        e_t = self.T.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_r = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
+        e_t = self.T.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
         return e_t - e_r
 
     def get_dE(
@@ -506,8 +726,12 @@ class EventBase(RTGP, MoveABC):
             and (self.P.frequencies is None or self.R.frequencies is None)
         ):
             return self.get_electronic_dE()
-        e_p = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_r = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
+        e_p = self.P.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
         return e_p - e_r
 
     def get_rate(
@@ -517,6 +741,7 @@ class EventBase(RTGP, MoveABC):
         fqmin: PositiveFloat = 30.0,
         prefactor_mode: str = "harmonic_tst",
         default_prefactor: PositiveFloat = 1e13,
+        tunneling_mode: str = "none",
         **kwargs: Any,
     ) -> float:
         """Return the forward rate constant (in 1/s) by TST or Vineyard hTST."""
@@ -544,7 +769,10 @@ class EventBase(RTGP, MoveABC):
             prefactor = self.get_vineyard_prefactor(fqmin=fqmin)
         else:
             prefactor = self._get_kBT_h(temperature)
-        return prefactor * float(np.exp(z))
+        kappa = self.get_tunneling_kappa(
+            temperature, tunneling_mode=tunneling_mode
+        )
+        return float(kappa * prefactor * float(np.exp(z)))
 
     @staticmethod
     def _get_kBT_h(temperature: PositiveFloat = 300.0) -> float:
@@ -640,6 +868,7 @@ class EventInfo(BaseModel):
         fqmin: float = 30.0,
         prefactor_mode: str = "harmonic_tst",
         default_prefactor: float = 1e13,
+        tunneling_mode: str = "none",
         **kwargs: Any,
     ) -> Self:
         del kwargs
@@ -649,6 +878,7 @@ class EventInfo(BaseModel):
             fqmin=eff_fqmin,
             prefactor_mode=prefactor_mode,
             default_prefactor=default_prefactor,
+            tunneling_mode=tunneling_mode,
         )
         return cls(
             key_rxn=event.hash,
@@ -740,6 +970,8 @@ class ApplyPayload:
             matched_indxs,
             select_mode=select_mode,
             rng=rng,
+            p_graph=self.P,
+            g_graph=self.G,
         )
         return self.apply_once(
             matched_indxs=chosen,

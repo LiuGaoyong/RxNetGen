@@ -189,7 +189,7 @@ def build_local_recycle_domain(
 
     if not use_method_b:
         sys_atoms = system.to_ase(
-            exclude_bond_attibutes=True,
+            exclude_bond_attributes=True,
             exclude_energetics=True,
         ).copy()
         sys_atoms.constraints = []
@@ -762,6 +762,24 @@ def recycle_event_on_system(
     e_ts_local, _ = _helper._extract_cached_energy_and_fmax(
         saddle_res.final_atoms, calc
     )
+    from ._dimer_search import _check_uncertainty_quarantine
+
+    uq_msg = _check_uncertainty_quarantine(
+        config,
+        saddle_res.final_atoms,
+        label=f"recycle:{rxn_key}",
+        calc=calc,
+    )
+    if uq_msg is not None:
+        return RecycleResult(
+            rxn_key=rxn_key,
+            is_forward=is_forward,
+            success=False,
+            rate_corrected=None,
+            method=domain.method,
+            n_force_calls=total_calls,
+            message=uq_msg,
+        )
     ea_local_pes = float(e_ts_local) - e_r_local
     if (
         eff_event.T is None
@@ -833,6 +851,33 @@ def compute_recycle_event(
     )
 
 
+def _per_site_rmsds(
+    system: System,
+    eff_payload: ApplyPayload | EventBase,
+    match_mode: np.ndarray,
+) -> list[tuple[np.ndarray, float]]:
+    """Compute ``(row, rmsd)`` per distinct site/coset in ``match_mode``."""
+    from rxnetgen.reaction._graph_ops import (
+        normalize_match_rows,
+        partition_reaction_pathway_cosets,
+    )
+
+    rows, _ = normalize_match_rows(
+        match_mode, n_r=len(eff_payload.R), n_sys=len(system)
+    )
+    if len(rows) == 0:
+        return []
+    cosets = partition_reaction_pathway_cosets(
+        rows, r=eff_payload.R, p=eff_payload.P, g=eff_payload.G
+    )
+    out: list[tuple[np.ndarray, float]] = []
+    for comp in cosets:
+        sub = rows[comp]
+        b_row, b_rmsd = best_match_rmsd(system, eff_payload, sub)
+        out.append((b_row, float(b_rmsd)))
+    return out
+
+
 def select_recycle_candidates(
     rec_cfg: RecyclingConfig,
     system: System,
@@ -841,7 +886,12 @@ def select_recycle_candidates(
     payload_lookup: Callable[[str], ApplyPayload | EventBase],
     env_pressure: dict[str, float],
 ) -> list[tuple[str, bool, np.ndarray]]:
-    """Select ``(rxn_key, is_forward, best_row)`` candidates to recycle."""
+    """Select ``(rxn_key, is_forward, row)`` candidates to recycle.
+
+    In ``rmsd_triggered`` mode, inspects per-site RMSDs (rather than only the
+    minimum across all sites) so reconstructed high-RMSD defect sites are never
+    masked by a co-existing pristine terrace site of the same ``rxn_key``.
+    """
     mode = str(getattr(rec_cfg, "mode", "off")).lower()
     if mode == "off":
         return []
@@ -859,9 +909,14 @@ def select_recycle_candidates(
                 continue
             payload = payload_lookup(ch.rxn_key)
             eff = payload if ch.is_forward else payload.reversed
-            best_row, rmsd = best_match_rmsd(system, eff, mm)
-            if rmsd > thresh:
-                selected.append((ch.rxn_key, ch.is_forward, best_row))
+            site_rmsds = _per_site_rmsds(system, eff, mm)
+            if not site_rmsds:
+                continue
+            # Trigger whenever ANY distinct site exceeds ``thresh`` and pick
+            # the highest-distortion representative row (bucket worst case).
+            worst_row, worst_rmsd = max(site_rmsds, key=lambda pair: pair[1])
+            if worst_rmsd > thresh:
+                selected.append((ch.rxn_key, ch.is_forward, worst_row))
         return selected
 
     if mode == "top_k":

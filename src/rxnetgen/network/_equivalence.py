@@ -33,6 +33,7 @@ class EquivalenceEntry(BaseModel):
     delta: PositiveFloat
     attempts: NonNegativeInt = 0
     failures: NonNegativeInt = 0
+    recent_failures: list[int] = Field(default_factory=list)
 
 
 class EquivalenceRegistry(BaseModel):
@@ -87,6 +88,7 @@ class EquivalenceRegistry(BaseModel):
                 delta=float(delta),
                 attempts=entry.attempts,
                 failures=entry.failures,
+                recent_failures=list(entry.recent_failures),
             )
             self.clusters[key] = entry
         self._dirty = True
@@ -97,34 +99,71 @@ class EquivalenceRegistry(BaseModel):
         entry = self.clusters.get(key)
         current = float(entry.delta) if entry is not None else float(default)
         new_delta = max(current / 2.0, 1e-6)
-        self.set_delta(key, new_delta)
+        updated = EquivalenceEntry(
+            delta=new_delta,
+            attempts=entry.attempts if entry is not None else 0,
+            failures=entry.failures if entry is not None else 0,
+            recent_failures=[],
+        )
+        self.clusters[key] = updated
+        self._dirty = True
         return new_delta
 
-    def record_attempt(self, key: str, *, default: float = 0.1) -> None:
-        """Record one reuse attempt."""
+    def record_attempt(
+        self,
+        key: str,
+        *,
+        default: float = 0.1,
+        window: int = 16,
+    ) -> None:
+        """Record one reuse attempt into cumulative + sliding window."""
         entry = self.clusters.get(key)
         if entry is None:
             entry = self.set_delta(key, default)
+        recent = (list(entry.recent_failures) + [0])[-max(1, int(window)) :]
         entry = EquivalenceEntry(
             delta=entry.delta,
             attempts=entry.attempts + 1,
             failures=entry.failures,
+            recent_failures=recent,
         )
         self.clusters[key] = entry
         self._dirty = True
 
-    def record_failure(self, key: str, *, default: float = 0.1) -> None:
-        """Record one failed reuse attempt."""
+    def record_failure(
+        self,
+        key: str,
+        *,
+        default: float = 0.1,
+        window: int = 16,
+    ) -> None:
+        """Record one failed reuse attempt into cumulative + sliding window."""
         entry = self.clusters.get(key)
         if entry is None:
             entry = self.set_delta(key, default)
+        recent = (list(entry.recent_failures) + [1])[-max(1, int(window)) :]
         entry = EquivalenceEntry(
             delta=entry.delta,
             attempts=entry.attempts + 1,
             failures=entry.failures + 1,
+            recent_failures=recent,
         )
         self.clusters[key] = entry
         self._dirty = True
+
+    def recent_false_reuse_rate(
+        self,
+        key: str,
+        *,
+        min_samples: int = 4,
+    ) -> float | None:
+        """Return sliding-window failure rate once ``min_samples`` recorded."""
+        entry = self._get(key)
+        if entry is None or len(entry.recent_failures) < int(min_samples):
+            return None
+        return float(sum(entry.recent_failures)) / float(
+            len(entry.recent_failures)
+        )
 
     def false_reuse_rate(self, key: str) -> float:
         """Return ``failures / attempts`` for ``key`` (0 when unknown)."""

@@ -18,6 +18,11 @@ from graphatoms.utils.bytestool import atomic_write
 
 from rxnetgen.config import Config
 from rxnetgen.network._attempt import compute_vib_indices, extract_soft_modes
+from rxnetgen.runner.common._substrate import (
+    apply_substrate_policy_to_atoms,
+    is_fully_fixed_clean_substrate,
+    resolve_substrate_policy,
+)
 from rxnetgen.utils import asetools
 
 from ._calc_cache import _extract_cached_energy_and_fmax
@@ -69,7 +74,7 @@ def __helper_vibration(
         result_label = result.get_key_for_metadata()
     calc: Calculator = _helper.get_calculator(config)
     if result_atoms is None:
-        work_atoms = result.to_ase(exclude_bond_attibutes=True).copy()
+        work_atoms = result.to_ase(exclude_bond_attributes=True).copy()
         energy, fmax = _extract_cached_energy_and_fmax(work_atoms, calc)
     else:
         energy, fmax = _extract_cached_energy_and_fmax(result_atoms, calc)
@@ -78,6 +83,20 @@ def __helper_vibration(
     fqmin = _resolve_vib_fqmin(
         config, check_ts=check_ts, check_minima=check_minima
     )
+    if (not check_ts) and is_fully_fixed_clean_substrate(
+        work_atoms, policy=resolve_substrate_policy(config)
+    ):
+        # 0-DOF rigid clean substrate: F = E_elec with empty vibrational modes.
+        empty_freq = np.empty(0, dtype=float)
+        empty_modes = np.empty((0, len(work_atoms), 3), dtype=float)
+        result = result.update_energetics(
+            energy=energy,
+            fmax=0.0,
+            frequencies=empty_freq,
+            deep=deep_copy,
+        )
+        return result, empty_modes
+
     try:
         freq, modes = asetools.call_vib(
             work_atoms,
@@ -185,9 +204,15 @@ def _prepare_opt_atoms_and_local_mask(
         else np.asarray(graph.is_fix, dtype=bool).copy()
     )
     opt_atoms = graph.to_ase(
-        exclude_bond_attibutes=True,
-        exclude_energy=True,
+        exclude_bond_attributes=True,
+        exclude_energetics=True,
     ).copy()
+    if not isinstance(graph, Gas):
+        opt_atoms = apply_substrate_policy_to_atoms(
+            config,
+            opt_atoms,
+            is_adsorbate=getattr(graph, "is_adsorbate", None),
+        )
     if not isinstance(graph, System) or len(graph) <= 1:
         return opt_atoms, None, base_is_fix
 
@@ -362,6 +387,36 @@ def helper_optimization_detailed(
     opt_atoms, local_free_indices, base_is_fix = (
         _prepare_opt_atoms_and_local_mask(config, graph, active_atoms)
     )
+    # 0-DOF clean rigid substrate: single-point energy directly (F = E_elec).
+    if (not isinstance(graph, Gas)) and is_fully_fixed_clean_substrate(
+        opt_atoms, policy=resolve_substrate_policy(config)
+    ):
+        try:
+            energy_sp, _ = _extract_cached_energy_and_fmax(opt_atoms, calc)
+        except Exception as exc:
+            msg = f"Failed single-point on rigid substrate: {exc}"
+            if raise_when_fail:
+                raise HelperException(msg) from exc
+            return OptimizationComputeDetail(
+                graph_or_msg=msg,
+                graph_label=graph_label,
+                trajectory=[],
+                cost_time=perf_counter() - start,
+            )
+        sp_res = graph.update_energetics(
+            energy=energy_sp,
+            fmax=0.0,
+            frequencies=np.empty(0, dtype=float) if run_vibration else None,
+            deep=deep_copy,
+        )
+        return OptimizationComputeDetail(
+            graph_or_msg=sp_res,
+            graph_label=graph_label,
+            trajectory=[opt_atoms],
+            cost_time=perf_counter() - start,
+            soft_modes=None,
+        )
+
     try:
         lst, converged = asetools.call_optimization(
             atoms=opt_atoms,

@@ -54,7 +54,10 @@ class ExplConfig:
     max_distance: float = 3.0  # the maximum distance for adsorption
     nfibonacci: int = 10  # the number of fibonacci points for adsorption
     # Stopping, deterministic seeding, pre-vib dedup, IP-SPS & persistence
-    stopping_rule: str = "legacy"  # legacy, batch_plateau, fixed_budget
+    # legacy, batch_plateau, fixed_budget, good_turing, rate_weighted
+    stopping_rule: str = "legacy"
+    good_turing_delta: float = 0.05  # unseen mass / flux upper bound target
+    min_l0_l1_complete: bool = False  # floor: finish L0+L1 before stopping
     batch_size: int = 16
     plateau_batches: int = 2
     rng_seed: int | None = 42
@@ -96,6 +99,8 @@ class EventConfig:
     # harmonic_tst, fixed, lazy_harmonic, vineyard
     prefactor_mode: str = "harmonic_tst"
     default_prefactor: float = 1e13  # 1/s when prefactor_mode == "fixed"
+    tunneling_mode: str = "none"  # none, wigner, bell, eckart
+    conformer_energy_tol: float = 0.05  # eV tolerance for multi-pathway #p1
     max_force: float = 0.05  # eV / Angstrom
     min_frequency: float = 10.0  # cm^-1
     min_frequency_for_ts: float = 20.0  # cm^-1
@@ -179,6 +184,7 @@ class SuperbasinConfig:
     mcamc_energy_window_ev: float = 0.3  # eV for grouping="energy_level"
     mcamc_max_basin_size: int = 128
     mcamc_cond_limit: float = 1e12  # fallback to BKL if ill-conditioned
+    require_certified_basin: bool = False  # block accel on uncertified basins
     persist_every_steps: int = 20
 
 
@@ -187,6 +193,57 @@ class OptConfig:
     method: str = "lbfgs"
     fmax: float = 0.05
     steps: int = 200
+
+
+@dataclass
+class AdsorptionSearchConfig:
+    """Configuration for ``adsorption`` (>=0.4) candidate generation."""
+
+    ladder: str = "L2"  # L1..L5 angular coverage ladder or custom angle deg
+    use_rotamers: bool = True  # RDKit hybridization-aware RotamerEnsemble
+    max_rotamers: int = 16
+    filter_scale: float = 0.85  # GeometryFilter contact scale
+    max_strain: float | None = None  # optional AdsorbateStrainFilter cutoff
+    strain_model: str = "power_repulsion"  # power_repulsion, mie
+    dedup_method: str = "local_bliss"  # local_bliss, bliss, bondlist, none
+    exclude_adsorbate_atoms: bool = True
+    max_per_core: int = 8
+    reduce_method: str = "bliss"  # bliss, wl
+
+
+@dataclass
+class SubstrateConfig:
+    """Fixed / rigid substrate policy for RxnGen and OTF-KMC."""
+
+    # from_atoms, none, all, z_below, indices
+    fix_mode: str = "from_atoms"
+    fix_z_below: float | None = None
+    fix_indices: list[int] = field(default_factory=list)
+    n_clean_substrate: int | None = None
+    use_rigid_substrate_key: bool = False
+    allow_adsorbate_substrate_bond_changes: bool = True
+
+
+@dataclass
+class RxnGenConfig:
+    """Multi-state frontier scheduling and pruning guardrails for ``rxngen``."""
+
+    frontier_mode: str = "wave"  # wave, streaming
+    max_adsorbate_molecules: int = -1  # <= 0 disables
+    max_adsorbate_atoms: int = -1  # <= 0 disables
+    max_systems: int = -1  # <= 0 disables
+    max_energy_above_min_ev: float = -1.0  # <= 0 disables
+    max_element_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class UncertaintyConfig:
+    """Committee-MLIP uncertainty quarantine for active-learning OOD safety."""
+
+    enabled: bool = False
+    force_std_max_ev_a: float = 0.35
+    energy_std_max_ev: float = 0.15
+    quarantine_path: str = "ood_active_learning.xyz"
 
 
 @dataclass
@@ -219,7 +276,12 @@ class Config:
         -1
     )  # -1=auto (reserve 1 CPU when >=4 CPUs & auto-sized), 0=none, >0=exact
     pin_worker_threads: bool = True  # pin OMP/BLAS/PyTorch threads per worker
-    parallel: str = "serial"  # serial, multiprocessing, ray
+    parallel: str = (
+        "auto"  # auto, serial, multiprocessing, ray, dask, dask-mpi, mpi
+    )
+    parallel_address: str | None = None  # Dask scheduler address (tcp://...)
+    parallel_scheduler_file: str | None = None  # Dask scheduler JSON file
+    parallel_interface: str | None = None  # Network interface for Dask/MPI
     loglevel: str = "info"  # Literal["debug", "info", "warning", "error"]
     logfile: str = "log.txt"
     restart: bool = True
@@ -233,6 +295,12 @@ class Config:
     recycling: RecyclingConfig = field(default_factory=RecyclingConfig)
     superbasin: SuperbasinConfig = field(default_factory=SuperbasinConfig)
     optimizer: OptConfig = field(default_factory=OptConfig)
+    adsorption: AdsorptionSearchConfig = field(
+        default_factory=AdsorptionSearchConfig
+    )
+    substrate: SubstrateConfig = field(default_factory=SubstrateConfig)
+    rxngen: RxnGenConfig = field(default_factory=RxnGenConfig)
+    uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
 
 
 def _validate_event_and_geometry_config(config: Config) -> None:
@@ -245,6 +313,12 @@ def _validate_event_and_geometry_config(config: Config) -> None:
                 f"Invalid event.prefactor_mode={pmode!r}. "
                 "Choose 'harmonic_tst', 'fixed', 'lazy_harmonic', or "
                 "'vineyard'."
+            )
+        tmode = str(getattr(ev_cfg, "tunneling_mode", "none")).lower()
+        if tmode not in ("none", "wigner", "bell", "eckart"):
+            raise ValueError(
+                f"Invalid event.tunneling_mode={tmode!r}. "
+                "Choose 'none', 'wigner', 'bell', or 'eckart'."
             )
         if pmode == "vineyard" and not bool(
             getattr(ev_cfg, "check_frequency", True)
@@ -331,10 +405,10 @@ def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
                 "Choose 'ase_dimer', 'lanczos', 'gpr_dimer', or 'artn'."
             )
         trans = str(getattr(saddle_cfg, "lanczos_translator", "lbfgs")).lower()
-        if trans not in ("lbfgs", "fire"):
+        if trans not in ("lbfgs", "fire", "rfo"):
             raise ValueError(
                 f"Invalid saddle.lanczos_translator={trans!r}. "
-                "Choose 'lbfgs' or 'fire'."
+                "Choose 'lbfgs', 'fire', or 'rfo'."
             )
         _validate_artn_config(saddle_cfg)
 
@@ -372,11 +446,53 @@ def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
             )
 
 
+def _validate_modern_sections(config: Config) -> None:
+    """Validate ``substrate``, ``rxngen``, ``adsorption``, ``uncertainty``."""
+    sub_cfg = getattr(config, "substrate", None)
+    if sub_cfg is not None:
+        fmode = str(getattr(sub_cfg, "fix_mode", "from_atoms")).lower()
+        if fmode not in ("from_atoms", "none", "all", "z_below", "indices"):
+            raise ValueError(
+                f"Invalid substrate.fix_mode={fmode!r}. "
+                "Choose 'from_atoms', 'none', 'all', 'z_below', or 'indices'."
+            )
+        if fmode == "z_below" and getattr(sub_cfg, "fix_z_below", None) is None:
+            raise ValueError(
+                "substrate.fix_mode='z_below' requires substrate.fix_z_below."
+            )
+
+    rg_cfg = getattr(config, "rxngen", None)
+    if rg_cfg is not None:
+        fm = str(getattr(rg_cfg, "frontier_mode", "wave")).lower()
+        if fm not in ("wave", "streaming"):
+            raise ValueError(
+                f"Invalid rxngen.frontier_mode={fm!r}. "
+                "Choose 'wave' or 'streaming'."
+            )
+
+    ads_cfg = getattr(config, "adsorption", None)
+    if ads_cfg is not None:
+        dm = str(getattr(ads_cfg, "dedup_method", "local_bliss")).lower()
+        if dm not in ("local_bliss", "bliss", "bondlist", "none"):
+            raise ValueError(
+                f"Invalid adsorption.dedup_method={dm!r}. "
+                "Choose 'local_bliss', 'bliss', 'bondlist', or 'none'."
+            )
+
+    uq_cfg = getattr(config, "uncertainty", None)
+    if uq_cfg is not None:
+        if float(getattr(uq_cfg, "force_std_max_ev_a", 0.35)) <= 0.0:
+            raise ValueError("uncertainty.force_std_max_ev_a must be positive.")
+        if float(getattr(uq_cfg, "energy_std_max_ev", 0.15)) <= 0.0:
+            raise ValueError("uncertainty.energy_std_max_ev must be positive.")
+
+
 def validate_config_options(config: Config) -> None:
     """Validate saddle, prefactor, recycling, TAW, and superbasin options."""
     _validate_event_and_geometry_config(config)
     _validate_exploration_and_opt_config(config)
     _validate_saddle_recycling_superbasin_config(config)
+    _validate_modern_sections(config)
 
 
 def validate_search_reuse_modes(config: Config) -> tuple[str, str]:

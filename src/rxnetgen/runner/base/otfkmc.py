@@ -20,6 +20,7 @@ from rxnetgen.network._superbasin import (
     ChannelRate,
     SuperbasinDecision,
     SuperbasinManager,
+    state_key_for_superbasin,
 )
 from rxnetgen.runner.common._helper import (
     _tolerance_for_cluster,
@@ -106,7 +107,9 @@ class OTFKMC(ExplorationBase):
     def __init__(self, *, config: Config) -> None:
         super().__init__(config=config)
         self._pattern_cache: dict[str, Any] = {}
+        self._pattern_cache_ver: int = 0
         self._payload_cache: dict[str, ApplyPayload] = {}
+        self._explored_rigid_keys: dict[str, float] = {}
         self._inc_state = IncrementalKMCState()
         rec_cfg = getattr(self.config, "recycling", None) or RecyclingConfig()
         self._recycle_cache = RecycleCache(
@@ -164,6 +167,66 @@ class OTFKMC(ExplorationBase):
             self._payload_cache[rxn_key] = payload
         return payload
 
+    def _execute_recycle_misses_pool(
+        self,
+        system: System,
+        misses: list[tuple[str, bool, np.ndarray]],
+    ) -> list[RecycleResult]:
+        """Run uncached local saddle recycling on ``self.worker_pool``."""
+        pool = self.worker_pool
+        sys_key = f"sys:{fast_state_key(system)}"
+        sys_arg: Any = system
+        handles: list[Any] = []
+        if getattr(pool.capabilities, "is_distributed", False):
+            scatter_fn = getattr(pool, "scatter", None)
+            if callable(scatter_fn):
+                sys_arg = scatter_fn(system, broadcast=True)
+                handles.append(sys_arg)
+        results: list[RecycleResult] = []
+        next_idx = 0
+        try:
+            while next_idx < len(misses) or pool.inflight_count > 0:
+                while next_idx < len(misses) and pool.has_idle:
+                    rxn_key, is_forward, best_row = misses[next_idx]
+                    next_idx += 1
+                    info, ev = self.network.read_event(rxn_key)
+                    pool.submit(
+                        "run_recycle_event",
+                        sys_arg,
+                        ev,
+                        best_row,
+                        info,
+                        meta=(rxn_key, is_forward),
+                        cache_keys={0: sys_key},
+                        is_forward=is_forward,
+                    )
+                if pool.inflight_count == 0:
+                    break
+                cap = max(16, int(pool.size) // 2)
+                for res, meta_pair, exc in pool.wait_batch(
+                    max_returns=min(cap, pool.inflight_count), timeout=None
+                ):
+                    if exc is not None:
+                        rk, fwd = meta_pair
+                        results.append(
+                            RecycleResult(
+                                rxn_key=rk,
+                                is_forward=fwd,
+                                success=False,
+                                rate_corrected=None,
+                                message=f"Recycle worker error: {exc}",
+                            )
+                        )
+                    else:
+                        results.append(res)
+        finally:
+            for h in handles:
+                rel = getattr(h, "release", None)
+                if callable(rel):
+                    with contextlib.suppress(Exception):
+                        rel()
+        return results
+
     def _execute_recycle_misses(
         self,
         system: System,
@@ -188,6 +251,9 @@ class OTFKMC(ExplorationBase):
                     )
                 )
             return out
+
+        if getattr(self, "worker_pool", None) is not None:
+            return self._execute_recycle_misses_pool(system, misses)
 
         from rxnetgen.parallel._shm import SharedSystemHandle
 
@@ -315,6 +381,11 @@ class OTFKMC(ExplorationBase):
             self.__skip_restart_traj_dup = False
         else:
             self.__traj.write(system.to_ase())
+            backend = getattr(self.__traj, "backend", None)
+            fd = getattr(backend, "fd", None)
+            if fd is not None and hasattr(fd, "flush"):
+                with contextlib.suppress(Exception):
+                    fd.flush()
 
         if df_data[-1].time > float(self.config.max_times):
             self.logger.info(
@@ -338,8 +409,44 @@ class OTFKMC(ExplorationBase):
     def _run_step_exploration(
         self, system: System, otfkmc_info: OTFKMCInfo
     ) -> tuple[bool, float]:
-        """Run incremental or full exploration for ``system``."""
+        """Run incremental, rigid-substrate O(1), or full exploration."""
         start = perf_counter()
+        sub_policy = getattr(self, "_substrate_policy", None)
+        rigid_key: str | None = None
+        if (
+            sub_policy is not None
+            and sub_policy.use_rigid_substrate_key
+            and sub_policy.n_clean_substrate is not None
+        ):
+            from rxnetgen.runner.common._substrate import (
+                build_substrate_reference,
+                canonical_rigid_substrate_key,
+            )
+
+            if self._substrate_reference is None:
+                self._substrate_reference = build_substrate_reference(
+                    system,
+                    n_clean_substrate=sub_policy.n_clean_substrate,
+                    parse_bonds=self.config.bonds,
+                )
+            rigid_key = canonical_rigid_substrate_key(
+                system,
+                n_clean_substrate=sub_policy.n_clean_substrate,
+                reference_substrate=self._substrate_reference,
+                bonds=self.config.bonds,
+            )
+            if rigid_key in self._explored_rigid_keys:
+                cached_e = self._explored_rigid_keys[rigid_key]
+                otfkmc_info.energy_real = cached_e
+                otfkmc_info.cost_exploration = perf_counter() - start
+                self.logger.info(
+                    self._reformat_message(
+                        f"O(1) rigid-substrate cache hit for {rigid_key}; "
+                        "skipping redundant exploration."
+                    )
+                )
+                return True, cached_e
+
         local_mask = self._inc_state.local_active_mask_for_exploration(
             self.config, system
         )
@@ -352,6 +459,8 @@ class OTFKMC(ExplorationBase):
                 expl_success, energy_real = self.explore(system)
         else:
             expl_success, energy_real = self.explore(system)
+        if expl_success and rigid_key is not None:
+            self._explored_rigid_keys[rigid_key] = float(energy_real)
         otfkmc_info.energy_real = energy_real
         elapsed = perf_counter() - start
         otfkmc_info.cost_exploration = elapsed
@@ -374,6 +483,59 @@ class OTFKMC(ExplorationBase):
             )
         return expl_success, energy_real
 
+    def _run_global_match_chunks_pool(
+        self,
+        system: System,
+        slices: list[list[tuple[str, float]]],
+        pattern_store: dict[str, Any],
+    ) -> list[tuple[str, float, np.ndarray | None]]:
+        """Dispatch deduplicated pattern-match chunks onto ``worker_pool``."""
+        pool = self.worker_pool
+        sys_key = f"sys:{fast_state_key(system)}"
+        pat_key = f"pat:{self._pattern_cache_ver}"
+        sys_arg: Any = system
+        pat_arg: Any = dict(pattern_store)
+        handles: list[Any] = []
+        if getattr(pool.capabilities, "is_distributed", False):
+            scatter_fn = getattr(pool, "scatter", None)
+            if callable(scatter_fn):
+                sys_arg = scatter_fn(system, broadcast=True)
+                pat_arg = scatter_fn(pat_arg, broadcast=True)
+                handles.extend((sys_arg, pat_arg))
+        out_flat: list[tuple[str, float, np.ndarray | None]] = []
+        n_i = 0
+        try:
+            while n_i < len(slices) or pool.inflight_count > 0:
+                while n_i < len(slices) and pool.has_idle:
+                    sub_sp = slices[n_i]
+                    n_i += 1
+                    pool.submit(
+                        "run_match_unique_chunk",
+                        sys_arg,
+                        sub_sp,
+                        pat_arg,
+                        meta=sub_sp,
+                        cache_keys={0: sys_key, 2: pat_key},
+                    )
+                if pool.inflight_count == 0:
+                    break
+                cap = max(16, int(pool.size) // 2)
+                for c_res, _, exc in pool.wait_batch(
+                    max_returns=min(cap, pool.inflight_count), timeout=None
+                ):
+                    if exc is not None:
+                        raise RuntimeError(
+                            f"Pattern matching worker failed: {exc}"
+                        ) from exc
+                    out_flat.extend(c_res)
+        finally:
+            for h in handles:
+                rel = getattr(h, "release", None)
+                if callable(rel):
+                    with contextlib.suppress(Exception):
+                        rel()
+        return out_flat
+
     def _run_global_match_chunks(
         self,
         system: System,
@@ -383,7 +545,7 @@ class OTFKMC(ExplorationBase):
         eff_workers: int,
         min_chunk: int,
     ) -> list[tuple[str, float, np.ndarray | None]]:
-        """Execute global pattern matching serially or across shared memory."""
+        """Execute global pattern matching serially or across worker pool."""
         if not specs_to_run:
             return []
         pattern_store = self._pattern_cache
@@ -391,8 +553,6 @@ class OTFKMC(ExplorationBase):
             return compute_match_unique_chunk(
                 self.config, system, specs_to_run, pattern_store
             )
-        from rxnetgen.parallel._shm import SharedSystemHandle
-
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
@@ -403,15 +563,21 @@ class OTFKMC(ExplorationBase):
                 math.ceil(len(specs_to_run) / max(1, eff_workers * 2)),
             ),
         )
+        slices = [
+            specs_to_run[i : i + eff_c]
+            for i in range(0, len(specs_to_run), eff_c)
+        ]
+        if getattr(self, "worker_pool", None) is not None:
+            return self._run_global_match_chunks_pool(
+                system, slices, pattern_store
+            )
+        from rxnetgen.parallel._shm import SharedSystemHandle
+
         w_cfg = (
             None
             if getattr(self.executor, "has_worker_config", False)
             else self.config
         )
-        slices = [
-            specs_to_run[i : i + eff_c]
-            for i in range(0, len(specs_to_run), eff_c)
-        ]
         max_inf = max(2, eff_workers * 2)
         n_i = 0
         futs: list[Any] = []
@@ -481,6 +647,7 @@ class OTFKMC(ExplorationBase):
                     pattern_store[pat_key] = self.network.read_sysgraph(
                         pat_key, "minima", True
                     )
+                    self._pattern_cache_ver += 1
                 if pattern_can_match_system(
                     sys_sig,
                     pattern_store[pat_key],
@@ -490,7 +657,7 @@ class OTFKMC(ExplorationBase):
                     pat_to_rxns[(pat_key, tol)].append((rxn_key, is_forward))
 
         unique_specs = list(pat_to_rxns.keys())
-        is_serial = str(self.config.parallel).lower() == "serial"
+        is_serial = self._is_serial_backend()
         eff_workers = (
             self._window_size()
             if hasattr(self, "_window_size")
@@ -647,6 +814,8 @@ class OTFKMC(ExplorationBase):
                     apply_base,
                     match_mode,
                     select_mode="random",
+                    p_graph=eff_payload.P,
+                    g_graph=eff_payload.G,
                 )
                 if match_mode is not None
                 else None
@@ -816,15 +985,31 @@ class OTFKMC(ExplorationBase):
             )
         next_sys = self._inc_state.record_step_transition(cand_transition)
         if self._superbasin.enabled:
+            site_sig = ""
+            if match_mode is not None:
+                mm_arr = np.asarray(match_mode, dtype=int)
+                if mm_arr.ndim == 1 and mm_arr.size > 0:
+                    site_sig = ",".join(str(i) for i in sorted(mm_arr.tolist()))
+            sb_next_key = state_key_for_superbasin(
+                next_sys,
+                tolerance=float(
+                    getattr(self.config.geometry, "tolerance", 0.0)
+                ),
+                include_geometry=(
+                    str(getattr(self.config.recycling, "mode", "off")).lower()
+                    != "off"
+                ),
+            )
             self._superbasin.record_transition(
                 prev_state=prev_state_for_sb,
-                next_state=fast_state_key(next_sys),
+                next_state=sb_next_key,
                 rxn_key=selected_rxn_key,
                 is_forward=rxn_is_forward,
                 has_gas=eff_payload.G is not None,
                 prev_channels=channels,
                 env_pressure=self.gas_pressure_dct,
                 was_mcamc_jump=was_mcamc_jump,
+                site_signature=site_sig,
             )
             sb_every = max(
                 1,
@@ -837,7 +1022,14 @@ class OTFKMC(ExplorationBase):
             f"Successfully, RMSD: {rmsd:.4f}.\n {selected_info}"
         )
         otfkmc_info.cost_other = perf_counter() - step_start
-        otfkmc_info.energy = df_data[-1].energy + selected_info.dE
+        base_energy = df_data[-1].energy
+        if (
+            was_mcamc_jump
+            and sb_decision.mcamc_jump is not None
+            and np.isfinite(sb_decision.mcamc_jump.exit_state_energy)
+        ):
+            base_energy = float(sb_decision.mcamc_jump.exit_state_energy)
+        otfkmc_info.energy = base_energy + selected_info.dE
         otfkmc_info.env_pressure_dct = json.dumps(self.gas_pressure_dct)
         df_data.append(otfkmc_info)
         self.logger.info(f"Step {self.istep} End")
@@ -889,7 +1081,20 @@ class OTFKMC(ExplorationBase):
                 rec_cfg = (
                     getattr(self.config, "recycling", None) or RecyclingConfig()
                 )
-                sys_key = fast_state_key(system)
+                sys_key = (
+                    state_key_for_superbasin(
+                        system,
+                        tolerance=float(
+                            getattr(self.config.geometry, "tolerance", 0.0)
+                        ),
+                        include_geometry=(
+                            str(getattr(rec_cfg, "mode", "off")).lower()
+                            != "off"
+                        ),
+                    )
+                    if self._superbasin.enabled
+                    else fast_state_key(system)
+                )
                 need_channels = (
                     self._superbasin.enabled
                     or str(getattr(rec_cfg, "mode", "off")).lower() != "off"

@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, override
 
+import numpy as np
 from ase import Atoms
 
 from graphatoms.base import OurBaseModel
@@ -44,6 +45,7 @@ class ReactionNetworkGenerator(ExplorationBase):
     def __init__(self, *, config: Config) -> None:
         super().__init__(config=config)
         self._apply_payload_cache: dict[str, Any] = {}
+        self._apply_store_ver: int = 0
         self._failed_systems: set[str] = set()
         fname = "match_apply_recorder.json"
         self.__path = self.path.joinpath(fname)
@@ -81,10 +83,81 @@ class ReactionNetworkGenerator(ExplorationBase):
             for k in self.network.db_system
         }
 
+    def _passes_rxngen_pruning(
+        self,
+        system: System,
+        current_count: int,
+        min_energy_ev: float | None = None,
+    ) -> tuple[bool, str]:
+        """Apply ``config.rxngen`` combinatorial pruning guardrails."""
+        rg_cfg = getattr(self.config, "rxngen", None)
+        if rg_cfg is None:
+            return True, ""
+        max_sys = int(getattr(rg_cfg, "max_systems", -1))
+        if max_sys > 0 and current_count >= max_sys:
+            return False, f"max_systems={max_sys} reached"
+
+        is_ads = getattr(system, "is_adsorbate", None)
+        ads_idx = (
+            np.flatnonzero(np.asarray(is_ads, dtype=bool))
+            if is_ads is not None
+            else np.empty(0, dtype=int)
+        )
+        max_ads_atoms = int(getattr(rg_cfg, "max_adsorbate_atoms", -1))
+        if max_ads_atoms >= 0 and int(ads_idx.size) > max_ads_atoms:
+            return (
+                False,
+                f"adsorbate atoms {ads_idx.size} > {max_ads_atoms}",
+            )
+
+        max_ads_mols = int(getattr(rg_cfg, "max_adsorbate_molecules", -1))
+        if max_ads_mols >= 0 and ads_idx.size > 0:
+            # Count connected components inside the adsorbate subgraph.
+            g_sub = system.get_igraph().induced_subgraph(ads_idx.tolist())
+            n_mols = len(g_sub.connected_components())
+            if n_mols > max_ads_mols:
+                return (
+                    False,
+                    f"adsorbate molecules {n_mols} > {max_ads_mols}",
+                )
+
+        max_elem = getattr(rg_cfg, "max_element_counts", None) or {}
+        if max_elem and ads_idx.size > 0:
+            from ase.data import chemical_symbols
+
+            counts: dict[str, int] = defaultdict(int)
+            for z in np.asarray(system.numbers, dtype=int)[ads_idx].tolist():
+                counts[chemical_symbols[int(z)]] += 1
+            for sym, limit in max_elem.items():
+                if int(limit) >= 0 and counts.get(str(sym), 0) > int(limit):
+                    return (
+                        False,
+                        f"adsorbate {sym} count {counts[str(sym)]} > {limit}",
+                    )
+
+        max_de = float(getattr(rg_cfg, "max_energy_above_min_ev", -1.0))
+        if (
+            max_de > 0.0
+            and min_energy_ev is not None
+            and system.energy is not None
+            and float(system.energy) - float(min_energy_ev) > max_de
+        ):
+            return (
+                False,
+                f"energy {system.energy:.3f} exceeds min+{max_de:.3f} eV",
+            )
+        return True, ""
+
     @override
     def run(self) -> None:
         """Run the simulation for the given number of steps."""
         system_dct: dict[str, System] = self.__initial_system_dct
+        rg_cfg = getattr(self.config, "rxngen", None)
+        frontier_mode = (
+            str(getattr(rg_cfg, "frontier_mode", "wave")).lower()
+            if rg_cfg is not None
+            else "wave"
+        )
         self.__istep = 0
         for step_idx in range(self.config.max_steps):
             self.__istep = step_idx
@@ -98,10 +171,20 @@ class ReactionNetworkGenerator(ExplorationBase):
                 msg = f"Istep={self.__istep}: No system left to explore."
                 self.logger.info(self._reformat_message(msg))
                 break
-            else:
-                msg = f"Istep={self.__istep}: Explore "
-                msg += f"{len(un_explred_systems)} systems."
-                self.logger.info(self._reformat_message(msg))
+            # In streaming mode, process frontier in worker-sized slices so new
+            # products are discovered and pruned incrementally without waves.
+            if frontier_mode == "streaming":
+                eff_w = max(1, self._window_size())
+                slice_keys = list(un_explred_systems.keys())[: max(1, eff_w)]
+                un_explred_systems = {
+                    k: un_explred_systems[k] for k in slice_keys
+                }
+            msg = (
+                f"Istep={self.__istep}: Explore "
+                f"{len(un_explred_systems)} systems "
+                f"(frontier_mode={frontier_mode})."
+            )
+            self.logger.info(self._reformat_message(msg))
             if hasattr(self, "explore_systems"):
                 start = perf_counter()
                 res_map = self.explore_systems(un_explred_systems)  # type: ignore[attr-defined]
@@ -211,7 +294,7 @@ class ReactionNetworkGenerator(ExplorationBase):
         chunk_size = max(
             1, int(getattr(self.config, "ray_match_chunk_size", 64))
         )
-        is_serial = str(self.config.parallel).lower() == "serial"
+        is_serial = self._is_serial_backend()
         eff_workers = (
             self._window_size()
             if hasattr(self, "_window_size")
@@ -245,6 +328,79 @@ class ReactionNetworkGenerator(ExplorationBase):
             eff_workers,
         )
 
+    def _execute_rxngen_apply_chunks_pool(
+        self,
+        pending_chunks: list[tuple[str, System, list[tuple[str, bool, None]]]],
+        payload_store: dict[str, Any],
+        tol_store: dict[str, float],
+    ) -> list[tuple[str, list[Any]]]:
+        """Run ``run_apply_chunk`` across ``self.worker_pool`` with caching."""
+        pool = self.worker_pool
+        self._apply_store_ver += 1
+        ver = self._apply_store_ver
+        ev_key = f"ev:{ver}"
+        tol_key = f"tol:{ver}"
+        is_dist = bool(getattr(pool.capabilities, "is_distributed", False))
+        scatter_fn = getattr(pool, "scatter", None) if is_dist else None
+        handles: list[Any] = []
+        ev_arg: Any = dict(payload_store)
+        tol_arg: Any = dict(tol_store)
+        if callable(scatter_fn):
+            ev_arg = scatter_fn(ev_arg, broadcast=True)
+            tol_arg = scatter_fn(tol_arg, broadcast=True)
+            handles.extend((ev_arg, tol_arg))
+        sys_args: dict[str, Any] = {}
+        completed_chunks: list[tuple[str, list[Any]]] = []
+        next_idx = 0
+        try:
+            while next_idx < len(pending_chunks) or pool.inflight_count > 0:
+                while next_idx < len(pending_chunks) and pool.has_idle:
+                    sys_key, system, chunk = pending_chunks[next_idx]
+                    next_idx += 1
+                    s_arg = sys_args.get(sys_key)
+                    if s_arg is None:
+                        s_arg = (
+                            scatter_fn(system, broadcast=True)
+                            if callable(scatter_fn)
+                            else system
+                        )
+                        if callable(scatter_fn):
+                            handles.append(s_arg)
+                        sys_args[sys_key] = s_arg
+                    pool.submit(
+                        "run_apply_chunk",
+                        s_arg,
+                        chunk,
+                        ev_arg,
+                        tol_arg,
+                        meta=sys_key,
+                        cache_keys={
+                            0: f"sys:{sys_key}",
+                            2: ev_key,
+                            3: tol_key,
+                        },
+                        raise_when_fail=False,
+                        parse_new_system=True,
+                    )
+                if pool.inflight_count == 0:
+                    break
+                cap = max(16, int(pool.size) // 2)
+                for res_chunk, sk_done, exc in pool.wait_batch(
+                    max_returns=min(cap, pool.inflight_count), timeout=None
+                ):
+                    if exc is not None:
+                        raise RuntimeError(
+                            f"Apply worker failed for system={sk_done}: {exc}"
+                        ) from exc
+                    completed_chunks.append((str(sk_done), res_chunk))
+        finally:
+            for h in handles:
+                rel = getattr(h, "release", None)
+                if callable(rel):
+                    with contextlib.suppress(Exception):
+                        rel()
+        return completed_chunks
+
     def _execute_rxngen_apply_chunks(
         self,
         pending_chunks: list[tuple[str, System, list[tuple[str, bool, None]]]],
@@ -253,8 +409,8 @@ class ReactionNetworkGenerator(ExplorationBase):
         *,
         eff_workers: int,
     ) -> list[tuple[str, list[Any]]]:
-        """Run ``compute_apply_chunk`` serially or over shared-memory pool."""
-        is_serial = str(self.config.parallel).lower() == "serial"
+        """Run ``compute_apply_chunk`` serially or over worker pool."""
+        is_serial = self._is_serial_backend()
         if is_serial or eff_workers <= 1 or len(pending_chunks) <= 1:
             return [
                 (
@@ -271,6 +427,11 @@ class ReactionNetworkGenerator(ExplorationBase):
                 )
                 for sys_key, system, chunk in pending_chunks
             ]
+
+        if getattr(self, "worker_pool", None) is not None:
+            return self._execute_rxngen_apply_chunks_pool(
+                pending_chunks, payload_store, tol_store
+            )
 
         from rxnetgen.parallel._shm import SharedSystemHandle
 
@@ -363,7 +524,25 @@ class ReactionNetworkGenerator(ExplorationBase):
                         )
                     )
                     new_sys_key = new_system.get_key_for_metadata(False)
-                    dct[new_sys_key] = new_system
+                    if new_sys_key not in dct:
+                        energies = [
+                            float(s.energy)
+                            for s in dct.values()
+                            if s.energy is not None
+                        ]
+                        min_e = min(energies) if energies else None
+                        ok_keep, prune_reason = self._passes_rxngen_pruning(
+                            new_system, len(dct), min_energy_ev=min_e
+                        )
+                        if not ok_keep:
+                            self.logger.info(
+                                self._reformat_message(
+                                    f"Pruned candidate system={new_sys_key}: "
+                                    f"{prune_reason}"
+                                )
+                            )
+                            continue
+                        dct[new_sys_key] = new_system
                     info = self.network.read_event_info(rxn_key)
                     pl = payload_store[rxn_key]
                     recon_ok, recon_delta, recon_limit = record_reconstruction(

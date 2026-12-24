@@ -14,9 +14,6 @@ from rxnetgen.runner import (  # noqa: F401
 )
 from rxnetgen.runner.common._base import RunnerABC
 
-OnTheFlyKMC_v2 = OnTheFlyKMC
-ReactionNetworkGenerator_v2 = ReactionNetworkGenerator
-
 this_dir = Path(__file__).parent
 
 
@@ -32,11 +29,11 @@ this_dir = Path(__file__).parent
 @pytest.mark.parametrize(
     "Mock",
     [
-        # ReactionNetworkGenerator_v2,
-        OnTheFlyKMC_v2,
+        # ReactionNetworkGenerator,
+        OnTheFlyKMC,
     ],
 )
-def test_run_step(parallel: str, Mock: type[RunnerABC]) -> None:
+def test_otfkmc_step_benchmark(parallel: str, Mock: type[RunnerABC]) -> None:
     with TemporaryDirectory(dir=this_dir) as tmp:
         Path(tmp).mkdir(exist_ok=True, parents=True)
         print(f"Test in the temporary folder: '{tmp}'")

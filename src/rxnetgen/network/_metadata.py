@@ -43,14 +43,16 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
 
     @classmethod
     def from_config(cls, config: Config | EventConfig) -> Self:
-        if isinstance(config, Config):
-            config = config.event
-        if not isinstance(config, dict):
-            if isinstance(config, _MetaDataBasic):
-                config = config.to_dict()
-            elif isinstance(config, EventConfig):
-                config = dc.asdict(config)  # type: ignore
-        return cls(**config)  # type: ignore
+        ev_cfg: Any = config.event if isinstance(config, Config) else config
+        if isinstance(ev_cfg, dict):
+            data = ev_cfg
+        elif isinstance(ev_cfg, _MetaDataBasic):
+            data = ev_cfg.to_dict()
+        elif isinstance(ev_cfg, EventConfig):
+            data = dc.asdict(ev_cfg)
+        else:
+            data = dict(ev_cfg)
+        return cls(**data)
 
     def check_consistency(
         self,
@@ -515,9 +517,12 @@ class MetaData(BaseModel):
         event: EventBase,
         for_cluster: str,
         for_system: str,
+        *,
+        key_override: str | None = None,
     ) -> None:
         """Write the event metadata to the Table."""
-        if not self.has(event):
+        eff_key = str(key_override) if key_override is not None else event.hash
+        if not self.table.contains(eff_key):
             reversed_event = event.reversed
             if reversed_event.hash != event.hash:
                 raise ValueError(
@@ -539,7 +544,12 @@ class MetaData(BaseModel):
                 default_prefactor=float(
                     getattr(self.basic, "default_prefactor", 1e13)
                 ),
+                tunneling_mode=str(
+                    getattr(self.basic, "tunneling_mode", "none")
+                ),
             )
+            if key_override is not None:
+                info = info.model_copy(update={"key_rxn": eff_key})
             self.table.count.append(1)
             for k, v in info.to_dict().items():
                 lst: list = getattr(self.table, k)

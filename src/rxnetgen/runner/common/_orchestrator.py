@@ -21,6 +21,7 @@ from rxnetgen.network._attempt import (
     AttemptAuditRecord,
     AttemptOutcome,
     AttemptSpec,
+    compute_dimer_mask,
     derive_attempt_seed,
 )
 from rxnetgen.runner.common._helper_tasks import (
@@ -29,7 +30,6 @@ from rxnetgen.runner.common._helper_tasks import (
     HelperNebResult,
 )
 from rxnetgen.utils.adsorption import (
-    Helper as AdsorptionHelper,
     generate_adsorption_candidates,
 )
 from rxnetgen.utils.aseqhull import (
@@ -459,7 +459,7 @@ def build_bulk_specs(
     """Return compact Voronoi NEB specs ``(key, idx, inter_pos, final_pos)``."""
     cluster_key = cluster.get_key_for_metadata(False)
     atoms = cluster.to_ase(
-        exclude_bond_attibutes=True,
+        exclude_bond_attributes=True,
         exclude_energetics=True,
     )
     specs: list[
@@ -557,7 +557,7 @@ def build_bulk_candidates(
     if not specs:
         return []
     base_atoms = cluster.to_ase(
-        exclude_bond_attibutes=True,
+        exclude_bond_attributes=True,
         exclude_energetics=True,
     )
     candidates: list[tuple[str, Atoms, Atoms]] = []
@@ -620,39 +620,56 @@ def build_adsorption_items(
 
     per_core = max(2, math.ceil((maxtry * 1.5) / len(unique_cores)))
     gas_nums = np.asarray(gas.numbers, dtype=int)
+    ads_cfg = getattr(config, "adsorption", None)
+    sub_cfg = getattr(config, "substrate", None)
     pose_list = generate_adsorption_candidates(
         cluster,
         unique_cores,
         gas,
         max_per_core=per_core,
         nfibonacci=nfib,
+        filter_scale=(
+            float(getattr(ads_cfg, "filter_scale", 0.85))
+            if ads_cfg is not None
+            else 0.85
+        ),
+        ladder=(
+            str(getattr(ads_cfg, "ladder", "L2"))
+            if ads_cfg is not None
+            else None
+        ),
+        use_rotamers=(
+            bool(getattr(ads_cfg, "use_rotamers", True))
+            if ads_cfg is not None
+            else False
+        ),
+        max_rotamers=(
+            int(getattr(ads_cfg, "max_rotamers", 16))
+            if ads_cfg is not None
+            else 16
+        ),
+        max_strain=(
+            getattr(ads_cfg, "max_strain", None)
+            if ads_cfg is not None
+            else None
+        ),
+        dedup_method=(
+            str(getattr(ads_cfg, "dedup_method", "local_bliss"))
+            if ads_cfg is not None
+            else "local_bliss"
+        ),
+        exclude_adsorbate_atoms=(
+            bool(getattr(ads_cfg, "exclude_adsorbate_atoms", True))
+            if ads_cfg is not None
+            else True
+        ),
+        n_clean_substrate=(
+            getattr(sub_cfg, "n_clean_substrate", None)
+            if sub_cfg is not None
+            else None
+        ),
+        parse_bonds=config.bonds,  # type: ignore[arg-type]
     )
-
-    if not pose_list:
-        base_atoms = cluster.to_ase(
-            exclude_bond_attibutes=True,
-            exclude_energetics=True,
-        )
-        distance_lst = np.arange(
-            config.exploration.min_distance,
-            config.exploration.max_distance,
-            config.exploration.step_distance,
-        )
-        n_base = cluster.natoms
-        for idx_core in unique_cores:
-            helper = AdsorptionHelper(
-                atoms=base_atoms,
-                adsorbate=gas,
-                core=idx_core,
-                nfibonacci=nfib,
-                distance_lst=distance_lst,
-                use_direct=True,
-                use_raw=True,
-            )
-            take = min(helper.nrun, per_core)
-            for local_irun in range(take):
-                cand = helper(irun=int(local_irun))
-                pose_list.append(cand.positions[n_base:].copy())
 
     if not pose_list:
         return []
@@ -772,12 +789,20 @@ class GlobalExplorationScheduler:
         *,
         max_inflight_per_cluster: int | None = None,
         pool_size: int | None = None,
+        profile: Literal["otfkmc", "rxngen"] | None = None,
     ) -> None:
         self.config = config
         self.max_inflight_per_cluster = max_inflight_per_cluster
         self.pool_size = (
             max(1, int(pool_size)) if pool_size is not None else None
         )
+        if profile is None:
+            rt = str(getattr(config, "run_type", "otfkmc")).lower()
+            self.profile: Literal["otfkmc", "rxngen"] = (
+                "rxngen" if rt == "rxngen" else "otfkmc"
+            )
+        else:
+            self.profile = profile
         self.opt_queue: deque[OptWorkItem] = deque()
         self.bulk_queue: deque[BulkWorkItem] = deque()
         self.ads_queue: deque[AdsWorkItem] = deque()
@@ -911,6 +936,20 @@ class GlobalExplorationScheduler:
         ck = cluster.get_key_for_metadata(False)
         if ck in self.dimer_states:
             return False
+        # Clean fully-fixed rigid substrates have 0 free DOFs for dimer search
+        # (adsorption channels still run normally).
+        from rxnetgen.runner.common._substrate import (
+            is_fully_fixed_clean_substrate,
+            resolve_substrate_policy,
+        )
+
+        if is_fully_fixed_clean_substrate(
+            cluster, policy=resolve_substrate_policy(self.config)
+        ) or (
+            hasattr(cluster, "natoms")
+            and int(np.count_nonzero(compute_dimer_mask(cluster))) == 0
+        ):
+            return False
         expl = self.config.exploration
         state = ClusterPrefixState(
             cluster_key=ck,
@@ -990,6 +1029,26 @@ class GlobalExplorationScheduler:
             if state.max_speculation_window > 0
             else 2 * state.batch_size
         )
+        # Differentiated scheduling profiles:
+        # - rxngen (multi-state frontier breadth): eliminate speculative waste
+        #   by capping each active cluster at max(1, min(batch_size, ceil(P/n)))
+        #   so every worker stays pinned to distinct clusters/systems.
+        # - otfkmc (single-state low-latency depth): dynamically expand window
+        #   up to full pool_size when n_active < P so all workers saturate the
+        #   active state.
+        if self.profile == "rxngen" and n_active > 1:
+            return max(1, min(state.batch_size, fair_share))
+        if self.profile == "otfkmc" and n_active < self.pool_size:
+            if state.uses_frozen_sps and state.ip_sps_epoch_lag:
+                return min(
+                    self.pool_size,
+                    max(spec_cap, 2 * state.batch_size),
+                    max(base_cap, fair_share),
+                )
+            return min(
+                self.pool_size,
+                max(spec_cap, base_cap, fair_share),
+            )
         if state.uses_frozen_sps and state.ip_sps_epoch_lag:
             return min(
                 self.pool_size,
@@ -998,8 +1057,6 @@ class GlobalExplorationScheduler:
             )
         if str(self.config.exploration.stopping_rule).lower() == "fixed_budget":
             return min(self.pool_size, spec_cap, max(base_cap, fair_share))
-        # Allow work-stealing across remaining active clusters while bounding
-        # tail speculation to at most two batches per cluster.
         max_spec = min(spec_cap, max(base_cap, 2 * state.batch_size))
         return min(self.pool_size, max(base_cap, min(fair_share, max_spec)))
 

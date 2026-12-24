@@ -3,27 +3,51 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   pull_request:
-  workflow_call: # reused by publish.yml
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+  workflow_call: # reused by publish.yml to gate tag releases
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' && !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
 jobs:
   lint:
-    name: Ruff
+    name: Ruff & Lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uvx ruff check src tests examples --output-format github
+      - run: uvx ruff format --check src tests examples
+      - run: uv lock --check
+
+  typecheck:
+    name: Pyright
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: uv sync
-      - run: uv run ruff check src tests examples --output-format github
-      - run: uv run ruff format --check src tests examples
+      - run: uv run --python 3.12 pyright
+        shell: bash
 
   test:
-    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -37,44 +61,50 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
       - run: uv sync
-      - name: Verify optional Ray lazy import
+      - name: Verify optional Ray & MPI lazy imports
         shell: bash
         run: |
-          uv run python -c "import sys; sys.modules['ray'] = None; import rxnetgen.runner; import rxnetgen.parallel"
-          uv run python -c "import sys, rxnetgen.parallel; assert 'ray' not in sys.modules"
+          uv run python -c "import sys; sys.modules['ray'] = None; sys.modules['mpi4py'] = None; import rxnetgen.runner; import rxnetgen.parallel"
+          uv run python -c "import sys, rxnetgen.parallel, rxnetgen.runner; assert 'ray' not in sys.modules and 'mpi4py' not in sys.modules"
       - name: Pytest (non-Ray suite)
         shell: bash
-        run: |
-          uv run pytest -o addopts="-rf" \
-            --ignore=tests/unit/test_parallel.py \
-            --ignore=tests/unit/test_parallel_ray.py \
-            --ignore=tests/unit/test_ray_worker_pool.py \
-            --ignore=tests/unit/test_runner_ray_actor.py \
-            --ignore=tests/unit/test_runner_ray_integration.py \
-            --ignore=tests/unit/test_runner_ray_tolerance.py \
-            -k "not test_system_mode_ray_otfkmc_integration"
-      - name: Pytest (Ray mock unit tests)
-        shell: bash
-        run: |
-          uv run pytest -o addopts="-rf" \
-            tests/unit/test_runner_ray_actor.py \
-            tests/unit/test_parallel_ray.py \
-            tests/unit/test_runner_ray_tolerance.py \
-            tests/unit/test_ray_worker_pool.py \
-            -k "not test_real_ray_compute_worker_pool_lifecycle"
+        run: uv run pytest -o addopts="-rf" -k "not ray_daemon"
       - name: Pytest (process-isolated Ray daemon suite)
         shell: bash
         env:
           RAY_ENABLE_UV_RUN_RUNTIME_ENV: "0"
           RAY_USAGE_STATS_ENABLED: "0"
         run: |
-          for t in \
-            tests/unit/test_ray_worker_pool.py::test_real_ray_compute_worker_pool_lifecycle \
-            tests/unit/test_system_mode_and_graph_iso.py::test_system_mode_ray_otfkmc_integration \
-            tests/unit/test_parallel.py \
-            tests/unit/test_runner_ray_integration.py::test_actor_owns_network_and_gas_metadata \
-            tests/unit/test_runner_ray_integration.py::test_actor_can_be_reopened_from_persistence \
-            tests/unit/test_runner_ray_integration.py::test_actor_persists_bulk_candidates; do
-            uv run pytest -o addopts="-rf" "$t"
+          set -euo pipefail
+          nodeids="$(uv run pytest --collect-only -q -k "ray_daemon" | grep '::')"
+          while IFS= read -r nodeid; do
+            [ -n "${nodeid}" ] || continue
+            uv run pytest -o addopts="-rf" "${nodeid}"
             uv run ray stop --force >/dev/null 2>&1 || true
-          done
+          done <<< "${nodeids}"
+
+  minimal:
+    # Hard dependencies only: no ray, mpi4py, dask, or nequip. Core imports
+    # and all non-Ray unit tests must pass without optional backends installed.
+    name: Minimal (Hard Dependencies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --no-dev
+      - run: uv pip install pytest pytest-xdist
+      - name: Assert optional distributed backends are absent and imports succeed
+        shell: bash
+        run: |
+          uv run --no-sync python -c "
+          import importlib.util
+          assert importlib.util.find_spec('ray') is None
+          assert importlib.util.find_spec('mpi4py') is None
+          import rxnetgen.parallel
+          import rxnetgen.runner
+          "
+      - run: uv run --no-sync pytest -o addopts="-rf" -k "not ray_daemon"
+        shell: bash

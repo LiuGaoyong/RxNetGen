@@ -145,7 +145,14 @@ class OldNewRecorder4Confidence(OurBaseModel, RecorderItemBase):
         elif confidence < 1:
             # Use Williams formula; prefer per-cluster hit spectrum when present
             if self.hits:
-                eff_min = self.min_hit_count(taw_ev=taw_ev)
+                active = self.active_hits(taw_ev=taw_ev)
+                eff_min = min(active.values()) if active else 0
+                n_uniq = len(active)
+                n_succ = sum(active.values())
+                # Guard against Williams S=1 false-stop trap when only 1 event
+                # has been observed fewer than 4 times.
+                if n_uniq == 1 and n_succ < 4:
+                    return False
             else:
                 assert min_found is not None, (
                     "min_found must be provided for Williams"
@@ -309,6 +316,7 @@ class RecorderInfo(RecorderItemBase):
         for_cluster: str = "",
         for_system: str = "",
         for_gas: str = "",
+        taw_ev: float | None = None,
     ) -> Self:
         return cls(
             old=oldnew.old,
@@ -317,7 +325,7 @@ class RecorderInfo(RecorderItemBase):
             skip=oldnew.skip,
             continuous_old=oldnew.continuous_old,
             continuous_nonnew=oldnew.continuous_nonnew,
-            confidence=oldnew.get_williams_confidence(min_found),
+            confidence=oldnew.get_williams_confidence(min_found, taw_ev=taw_ev),
             for_cluster=for_cluster,
             for_system=for_system,
             for_gas=for_gas,

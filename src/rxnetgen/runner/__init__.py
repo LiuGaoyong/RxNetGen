@@ -1,67 +1,94 @@
+"""Unified runner entry points for OTF-KMC and ReactionNetworkGenerator.
+
+All six parallel backends (``serial``, ``multiprocessing``, ``ray``, ``dask``,
+``dask-mpi``, ``mpi``) — plus the default ``parallel="auto"`` resolver — route
+through :class:`OTFKMC` and :class:`ReactionNetworkGenerator` backed by
+:mod:`arrayff.parallel` persistent worker pools, keeping optional distributed
+dependencies strictly lazy-imported.
+"""
+
+from __future__ import annotations
+
 import os
+from typing import TYPE_CHECKING, Any
 
 os.environ["HYDRA_FULL_ERROR"] = "1"
 os.environ["RAY_DEDUP_LOGS"] = "0"
 
-from typing import Any
-
 import hydra
 
 from rxnetgen.config import CONFIG_DIR, Config
+from rxnetgen.parallel import resolve_rxnetgen_parallel
 
-from .base.otfkmc import OTFKMC as OnTheFlyKMC
-from .base.rxngen import ReactionNetworkGenerator
-
-OTFKMC = OnTheFlyKMC
+if TYPE_CHECKING:
+    from .base.otfkmc import OTFKMC as OTFKMC
+    from .base.otfkmc import OTFKMC as OnTheFlyKMC
+    from .base.rxngen import (
+        ReactionNetworkGenerator as ReactionNetworkGenerator,
+    )
 
 __all__ = [
     "OTFKMC",
     "OnTheFlyKMC",
     "ReactionNetworkGenerator",
     "run",
-    "run_ray",
 ]
 
 
-def _import_ray_runners():
-    """Import the Ray runners, raising a descriptive error without Ray."""
-    from .ray._optional import (
-        RAY_INSTALL_HINT,
-        RayNotInstalledError,
-    )
+def _import_runners() -> tuple[Any, Any]:
+    """Import runners lazily so worker processes skip pandas/IO cold imports."""
+    from .base.otfkmc import OTFKMC as OnTheFlyKMC
+    from .base.rxngen import ReactionNetworkGenerator
 
-    try:
-        from .ray import RayOTFKMC, RayReactionNetworkGenerator
-    except RayNotInstalledError as e:  # pragma: no cover - install dependent
-        raise ImportError(RAY_INSTALL_HINT) from e
-    return RayOTFKMC, RayReactionNetworkGenerator
+    return OnTheFlyKMC, ReactionNetworkGenerator
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily expose the Ray runners without importing Ray by default."""
-    if name in ("RayOnTheFlyKMC", "RayOTFKMC"):
-        RayOTFKMC, _ = _import_ray_runners()
-        return RayOTFKMC
-    elif name == "RayReactionNetworkGenerator":
-        _, RayReactionNetworkGenerator = _import_ray_runners()
-        return RayReactionNetworkGenerator
+    """Lazily expose runner classes without importing heavy backends."""
+    if name in ("OnTheFlyKMC", "OTFKMC"):
+        OnTheFlyKMC, _ = _import_runners()
+        return OnTheFlyKMC
+    if name == "ReactionNetworkGenerator":
+        _, ReactionNetworkGenerator = _import_runners()
+        return ReactionNetworkGenerator
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def run_ray(cfg: Config) -> None:
-    """Run the Ray-native runner for the configured ``run_type``."""
-    run_type = str(cfg.run_type).lower()
-    RayOTFKMC, RayReactionNetworkGenerator = _import_ray_runners()
-    if run_type == "otfkmc":
-        runner = RayOTFKMC(config=cfg)
-    elif run_type == "rxngen":
-        runner = RayReactionNetworkGenerator(config=cfg)
-    else:
-        raise ValueError(f" run_type `{cfg.run_type}` is not supported.")
-    try:
-        runner.run()
-    finally:
-        runner.close()
+def _run_with_mpi_session(cfg: Config, run_type: str) -> None:
+    """Coordinate SPMD ``MPIWorkerPoolSession`` across MPI ranks."""
+    from arrayff.parallel import MPIWorkerPoolSession
+
+    from rxnetgen.runner.common._compute_worker import (
+        RXNETGEN_METHOD_CACHE_SPECS,
+        _RxNetWorkerFactory,
+    )
+
+    ncpus = max(1, int(getattr(cfg, "parallel_ncpus_for_tasks", 1)))
+    pin = bool(getattr(cfg, "pin_worker_threads", True))
+    raw_pw = int(getattr(cfg, "parallel_workers", 0))
+    req_size = None if raw_pw <= 0 else raw_pw
+
+    with MPIWorkerPoolSession(
+        _RxNetWorkerFactory(cfg),
+        size=req_size,
+        worker_threads=ncpus if pin else 1,
+        method_cache_specs=RXNETGEN_METHOD_CACHE_SPECS,
+    ) as pool:
+        if pool is None:
+            # Non-root MPI ranks run the worker event loop inside __enter__
+            # and exit cleanly once rank 0 closes the session.
+            return
+        OnTheFlyKMC, ReactionNetworkGenerator = _import_runners()
+        runner_cls = (
+            OnTheFlyKMC if run_type == "otfkmc" else ReactionNetworkGenerator
+        )
+        runner = runner_cls.__new__(runner_cls)
+        runner._injected_worker_pool = pool
+        runner.__init__(config=cfg)
+        try:
+            runner.run()
+        finally:
+            runner.close()
 
 
 @hydra.main(
@@ -70,17 +97,24 @@ def run_ray(cfg: Config) -> None:
     version_base=None,
 )
 def run(cfg: Config) -> None:
+    """Run ``otfkmc`` or ``rxngen`` across any configured parallel backend."""
     run_type = str(cfg.run_type).lower()
-    if str(cfg.parallel).lower() == "ray":
-        # The ray backend uses a dedicated Ray-native runner.  ``run_ray``
-        # imports Ray lazily and raises a descriptive error when the optional
-        # dependency is missing.
-        run_ray(cfg)
-    elif run_type == "otfkmc":
-        with OnTheFlyKMC(config=cfg) as runner:
-            runner.run()
-    elif run_type == "rxngen":
-        with ReactionNetworkGenerator(config=cfg) as runner:
-            runner.run()
-    else:
-        raise ValueError(f" run_type `{cfg.run_type}` is not supported.")
+    if run_type not in ("otfkmc", "rxngen"):
+        raise ValueError(f"run_type `{cfg.run_type}` is not supported.")
+
+    resolved_parallel, _ = resolve_rxnetgen_parallel(
+        str(cfg.parallel),
+        parallel_workers=int(getattr(cfg, "parallel_workers", 0)),
+        ncpus_for_tasks=int(getattr(cfg, "parallel_ncpus_for_tasks", 1)),
+        reserve_driver_cpus=int(getattr(cfg, "ray_reserve_driver_cpus", -1)),
+    )
+    if resolved_parallel == "mpi":
+        _run_with_mpi_session(cfg, run_type)
+        return
+
+    OnTheFlyKMC, ReactionNetworkGenerator = _import_runners()
+    runner_cls = (
+        OnTheFlyKMC if run_type == "otfkmc" else ReactionNetworkGenerator
+    )
+    with runner_cls(config=cfg) as runner:
+        runner.run()

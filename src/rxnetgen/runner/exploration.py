@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
+import contextlib
 import dataclasses as dc
 import os
 from time import perf_counter
@@ -25,7 +27,9 @@ from rxnetgen.runner.common._base import (
     system_is_ready_for_exploration,
 )
 from rxnetgen.runner.common._engine import (
+    BackendAdapterProtocol,
     LocalBackendAdapter,
+    WorkerPoolAdapter,
     build_late_dimer_audit,
     classify_cluster_flags as _classify_single_cluster,
     classify_clusters,
@@ -109,6 +113,16 @@ class _LocalExplorationContext:
     soft_modes_map: dict[str, np.ndarray] = dc.field(default_factory=dict)
     gas_cache: dict[str, Gas] = dc.field(default_factory=dict)
     gas_cache_snap: dict[str, Gas] = dc.field(default_factory=dict)
+    known_events_ver: int = 0
+    gas_cache_ver: int = 0
+    _scattered_ke_ver: int = -1
+    _scattered_ke_handle: Any = None
+    _scattered_gc_ver: int = -1
+    _scattered_gc_handle: Any = None
+    _scattered_clusters: dict[str, Any] = dc.field(default_factory=dict)
+    _scattered_gases: dict[str, Any] = dc.field(default_factory=dict)
+    _pool_handles: list[Any] = dc.field(default_factory=list)
+    _sp_keepalive: list[Any] = dc.field(default_factory=list)
     new_since_persist: int = 0
     last_persist: float = 0.0
     persist_interval: float = 30.0
@@ -118,9 +132,18 @@ class _LocalExplorationContext:
 class ExplorationBase(RunnerABC):
     """Local/multiprocessing exploration runner with sliding window."""
 
+    def _is_serial_backend(self) -> bool:
+        resolved = getattr(self, "_resolved_parallel", None)
+        if resolved is not None:
+            return str(resolved).lower() == "serial"
+        return str(self.config.parallel).lower() == "serial"
+
     def _window_size(self) -> int:
-        if str(self.config.parallel).lower() == "serial":
+        if self._is_serial_backend():
             return 1
+        pool = getattr(self, "worker_pool", None)
+        if pool is not None:
+            return max(1, int(pool.size))
         exec_nw = getattr(self.executor, "nworkers", None)
         if isinstance(exec_nw, int) and exec_nw > 0:
             return exec_nw
@@ -128,6 +151,104 @@ class ExplorationBase(RunnerABC):
         if p <= 0:
             p = os.cpu_count() or 1
         return max(1, p)
+
+    def run_parallel_vib_on_pool(
+        self,
+        atoms: Atoms,
+        *,
+        indices: np.ndarray | list[int] | None = None,
+        delta: float = 0.01,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute FD vibrations in parallel across ``worker_pool``.
+
+        Splits the ``6 * N_free`` displaced force evaluations into chunks across
+        idle workers in ``self.worker_pool`` for low-latency single-state
+        ``otfkmc`` vibrational analysis; falls back to serial ``call_vib`` if
+        no pool is active.
+        """
+        from ase.units import invcm
+        from ase.vibrations.data import VibrationsData
+        from rxnetgen.utils import asetools
+
+        pool = getattr(self, "worker_pool", None)
+        if pool is None or int(pool.size) <= 1:
+            from rxnetgen.runner.common._calc_cache import get_calculator
+
+            return asetools.call_vib(
+                atoms.copy(),
+                get_calculator(self.config),
+                delta=float(delta),
+                indices=indices,
+            )
+
+        if indices is None:
+            fixed: set[int] = set()
+            for con in atoms.constraints or ():
+                if hasattr(con, "get_indices"):
+                    fixed.update(int(i) for i in con.get_indices())
+            idx_arr = np.array(
+                [i for i in range(len(atoms)) if i not in fixed], dtype=int
+            )
+        else:
+            idx_arr = np.asarray(indices, dtype=int).ravel()
+        if idx_arr.size == 0:
+            return np.empty(0, dtype=float), np.empty(
+                (0, len(atoms), 3), dtype=float
+            )
+
+        disp_specs: list[tuple[int, int, float]] = [
+            (int(i), int(ax), float(sgn * delta))
+            for i in idx_arr.tolist()
+            for ax in range(3)
+            for sgn in (-1.0, 1.0)
+        ]
+        n_chunks = min(len(disp_specs), max(1, int(pool.size)))
+        chunks = [
+            disp_specs[k::n_chunks]
+            for k in range(n_chunks)
+            if disp_specs[k::n_chunks]
+        ]
+        base_clean = atoms.copy()
+        base_clean.calc = None
+        forces_map: dict[tuple[int, int, int], np.ndarray] = {}
+        next_c = 0
+        while next_c < len(chunks) or pool.inflight_count > 0:
+            while next_c < len(chunks) and pool.has_idle:
+                pool.submit(
+                    "run_vib_chunk",
+                    base_clean,
+                    chunks[next_c],
+                    meta=next_c,
+                )
+                next_c += 1
+            if pool.inflight_count == 0:
+                break
+            for chunk_out, _, exc in pool.wait_batch(
+                max_returns=max(1, pool.inflight_count), timeout=None
+            ):
+                if exc is not None:
+                    raise RuntimeError(
+                        f"Parallel vib worker failed: {exc}"
+                    ) from exc
+                for a_i, ax, d_val, f_arr in chunk_out:
+                    sgn_i = 1 if float(d_val) > 0.0 else -1
+                    forces_map[(int(a_i), int(ax), sgn_i)] = f_arr
+
+        n_idx = int(idx_arr.size)
+        hess = np.zeros((3 * n_idx, 3 * n_idx), dtype=float)
+        for k_row, a_i in enumerate(idx_arr.tolist()):
+            for ax in range(3):
+                f_plus = forces_map[(a_i, ax, 1)][idx_arr].reshape(-1)
+                f_minus = forces_map[(a_i, ax, -1)][idx_arr].reshape(-1)
+                hess[3 * k_row + ax] = -(f_plus - f_minus) / (
+                    2.0 * float(delta)
+                )
+        hess = 0.5 * (hess + hess.T)
+        vd = VibrationsData.from_2d(base_clean, hess, indices=idx_arr.tolist())
+        eng, modes = vd.get_energies_and_modes(all_atoms=True)
+        freq = np.asarray(eng / invcm, dtype=complex)
+        freq = np.real(freq) - np.imag(freq)
+        return freq, modes
 
     def explore(
         self,
@@ -193,7 +314,7 @@ class ExplorationBase(RunnerABC):
     def _analyze_systems_for_clusters(
         self,
         systems: dict[str, System | Atoms | None],
-        active_masks: dict[str, np.ndarray | None] | None,
+        active_masks: Mapping[str, np.ndarray | None] | None,
     ) -> dict[str, tuple[dict[_ClusterLabel, Cluster], str, float]]:
         """Run ``analysis_batch`` or per-system ``analysis`` with masks."""
         is_base_analysis = (
@@ -218,7 +339,7 @@ class ExplorationBase(RunnerABC):
         self,
         ctx: _LocalExplorationContext,
         systems: dict[str, System | Atoms | None],
-        active_masks: dict[str, np.ndarray | None] | None,
+        active_masks: Mapping[str, np.ndarray | None] | None,
     ) -> None:
         """Populate ``ctx`` targets when ``search_mode == 'cluster'``."""
         analysis_map = self._analyze_systems_for_clusters(systems, active_masks)
@@ -360,6 +481,197 @@ class ExplorationBase(RunnerABC):
         reg_st = ctx.scheduler.dimer_states.get(ck)
         if reg_st is not None:
             reg_st.seed_initial_batch_context(known_sps=ctx.known_sps.get(ck))
+
+    def _pool_scatter_if_distributed(
+        self, ctx: _LocalExplorationContext, val: Any
+    ) -> Any:
+        """Broadcast ``val`` once across distributed worker pools."""
+        pool = self.worker_pool
+        if not getattr(pool.capabilities, "is_distributed", False):
+            return val
+        scatter_fn = getattr(pool, "scatter", None)
+        if not callable(scatter_fn):
+            return val
+        handle = scatter_fn(val, broadcast=True)
+        ctx._pool_handles.append(handle)
+        return handle
+
+    def _pool_known_events_payload(
+        self, ctx: _LocalExplorationContext
+    ) -> tuple[Any, str]:
+        """Return ``(payload, cache_key)`` for current ``known_events``."""
+        key = f"ke:{ctx.known_events_ver}"
+        if ctx._scattered_ke_ver != ctx.known_events_ver:
+            snap = dict(ctx.known_events)
+            # Only broadcast eagerly when the fingerprint table is large
+            # enough to amortize a distributed scatter round-trip; smaller
+            # snapshots rely on per-slot WorkerCacheMixin CACHE_SENTINEL.
+            ctx._scattered_ke_handle = (
+                self._pool_scatter_if_distributed(ctx, snap)
+                if len(snap) >= 64
+                else snap
+            )
+            ctx._scattered_ke_ver = ctx.known_events_ver
+        return ctx._scattered_ke_handle, key
+
+    def _pool_gas_cache_payload(
+        self, ctx: _LocalExplorationContext
+    ) -> tuple[Any, str]:
+        """Return ``(payload, cache_key)`` for current ``gas_cache``."""
+        key = f"gc:{ctx.gas_cache_ver}"
+        if ctx._scattered_gc_ver != ctx.gas_cache_ver:
+            snap = dict(ctx.gas_cache)
+            ctx._scattered_gc_handle = (
+                self._pool_scatter_if_distributed(ctx, snap)
+                if len(snap) >= 32
+                else snap
+            )
+            ctx._scattered_gc_ver = ctx.gas_cache_ver
+        return ctx._scattered_gc_handle, key
+
+    def _pool_cluster_payload(
+        self,
+        ctx: _LocalExplorationContext,
+        ck: str,
+        cluster: Cluster | System,
+    ) -> tuple[Any, str]:
+        """Return ``(payload, cache_key)`` for ``cluster``."""
+        payload = ctx._scattered_clusters.get(ck)
+        if payload is None:
+            payload = self._pool_scatter_if_distributed(ctx, cluster)
+            ctx._scattered_clusters[ck] = payload
+        return payload, f"cl:{ck}"
+
+    def _pool_gas_payload(
+        self, ctx: _LocalExplorationContext, gk: str, gas: Gas
+    ) -> tuple[Any, str]:
+        """Return ``(payload, cache_key)`` for ``gas``."""
+        payload = ctx._scattered_gases.get(gk)
+        if payload is None:
+            payload = self._pool_scatter_if_distributed(ctx, gas)
+            ctx._scattered_gases[gk] = payload
+        return payload, f"g:{gk}"
+
+    def _release_pool_handles(self, ctx: _LocalExplorationContext) -> None:
+        """Release broadcast handles after all step tasks have drained."""
+        for handle in ctx._pool_handles:
+            rel = getattr(handle, "release", None)
+            if callable(rel):
+                with contextlib.suppress(Exception):
+                    rel()
+        ctx._pool_handles.clear()
+        ctx._scattered_clusters.clear()
+        ctx._scattered_gases.clear()
+        ctx._scattered_ke_handle = None
+        ctx._scattered_gc_handle = None
+        ctx._scattered_ke_ver = -1
+        ctx._scattered_gc_ver = -1
+
+    def _dispatch_pool_item(
+        self, ctx: _LocalExplorationContext, item: WorkItem
+    ) -> None:
+        """Dispatch one ``WorkItem`` onto ``self.worker_pool`` with caching."""
+        pool = self.worker_pool
+        if isinstance(item, OptWorkItem):
+            pool.submit(
+                "run_optimization",
+                item.cluster,
+                item.cluster_key,
+                meta=item,
+                allow_hash_change=item.allow_hash_change,
+                allow_not_connected=False,
+                run_vibration=ctx.need_opt_vib,
+                deep_copy=True,
+            )
+            return
+        if isinstance(item, BulkWorkItem):
+            cl_arg, cl_key = self._pool_cluster_payload(
+                ctx, item.cluster_key, item.cluster
+            )
+            pool.submit(
+                "run_neb",
+                cl_arg,
+                item.cluster_key,
+                item.intermediate_atoms,
+                item.final_atoms,
+                meta=item,
+                cache_keys={0: cl_key},
+                atom_index=item.atom_index,
+                inter_pos=item.inter_pos,
+                final_pos=item.final_pos,
+                candidate_key=item.candidate_key,
+                for_system=item.for_system,
+                allow_fixed_bonds_change=False,
+                deep_copy=True,
+            )
+            return
+        if isinstance(item, AdsWorkItem):
+            gas_arg, gas_key = self._pool_gas_payload(
+                ctx, item.gas_key, item.gas
+            )
+            cl_arg, cl_key = self._pool_cluster_payload(
+                ctx, item.cluster_key, item.cluster
+            )
+            ke_arg, ke_key = self._pool_known_events_payload(ctx)
+            pool.submit(
+                "run_adsorption",
+                gas_arg,
+                cl_arg,
+                item.cluster_key,
+                item.gas_key,
+                meta=item,
+                cache_keys={0: gas_key, 1: cl_key, "known_events": ke_key},
+                initial_atoms=item.initial_atoms,
+                adsorbate_atoms=item.adsorbate_atoms,
+                for_system=item.for_system,
+                known_events=ke_arg,
+                deep_copy=True,
+                irun=item.irun,
+            )
+            return
+        if not isinstance(item, DimerWorkItem):
+            raise TypeError(f"Unsupported WorkItem type: {type(item)}")
+        cl_arg, cl_key = self._pool_cluster_payload(
+            ctx, item.cluster_key, item.cluster
+        )
+        ke_arg, ke_key = self._pool_known_events_payload(ctx)
+        gc_arg, gc_key = self._pool_gas_cache_payload(ctx)
+        st_dim = ctx.scheduler.dimer_states.get(item.cluster_key)
+        sp_for_item = (
+            st_dim.known_sps_for_batch(item.spec.batch_id)
+            if st_dim is not None and st_dim.uses_frozen_sps
+            else ctx.known_sps.get(item.cluster_key)
+        )
+        sm_for_item = ctx.soft_modes_map.get(item.cluster_key)
+        cache_keys: dict[int | str, Any] = {
+            0: cl_key,
+            "known_events": ke_key,
+            "gas_cache": gc_key,
+        }
+        if sp_for_item is not None:
+            ctx._sp_keepalive.append(sp_for_item)
+            cache_keys["known_sps"] = f"sp:{item.cluster_key}:{id(sp_for_item)}"
+        if sm_for_item is not None:
+            cache_keys["soft_modes"] = (
+                f"sm:{item.cluster_key}:{id(sm_for_item)}"
+            )
+        pool.submit(
+            "run_dimer",
+            cl_arg,
+            item.cluster_key,
+            meta=item,
+            cache_keys=cache_keys,
+            allow_metal_element_in_gas=False,
+            allow_fixed_bonds_change=False,
+            allow_desorption="all",
+            for_system=item.spec.for_system,
+            gas_cache=gc_arg,
+            known_events=ke_arg,
+            known_sps=sp_for_item,
+            soft_modes=sm_for_item,
+            attempt_spec=item.spec,
+            deep_copy=True,
+        )
 
     def _submit_local_item(
         self, ctx: _LocalExplorationContext, item: WorkItem
@@ -553,6 +865,7 @@ class ExplorationBase(RunnerABC):
             gk = item.result.G.get_key_for_metadata(False)
             if gk not in ctx.gas_cache:
                 ctx.gas_cache[gk] = item.result.G
+                ctx.gas_cache_ver += 1
                 if ctx.window > 1:
                     ctx.gas_cache_snap = dict(ctx.gas_cache)
         if label.startswith("new"):
@@ -561,6 +874,7 @@ class ExplorationBase(RunnerABC):
             fp = self.network.get_event_fingerprint(ev_hash)
             if fp is not None:
                 ctx.known_events[ev_hash] = fp
+                ctx.known_events_ver += 1
                 if ctx.window > 1:
                     ctx.known_events_snap = dict(ctx.known_events)
         return label, ev_hash
@@ -771,6 +1085,7 @@ class ExplorationBase(RunnerABC):
                 fp = self.network.get_event_fingerprint(ev_h)
                 if fp is not None:
                     ctx.known_events[ev_h] = fp
+                    ctx.known_events_ver += 1
                     if ctx.window > 1:
                         ctx.known_events_snap = dict(ctx.known_events)
         else:
@@ -856,7 +1171,7 @@ class ExplorationBase(RunnerABC):
         self,
         systems: dict[str, System | Atoms | None],
         *,
-        active_masks: dict[str, np.ndarray | None] | None = None,
+        active_masks: Mapping[str, np.ndarray | None] | None = None,
     ) -> dict[str, tuple[bool, float]]:
         """Explore one or more systems sharing a global sliding-window pool."""
         window = self._window_size()
@@ -874,10 +1189,13 @@ class ExplorationBase(RunnerABC):
         max_inflight_cluster = max(
             1, min(window, int(self.config.exploration.batch_size))
         )
+        rt_low = str(getattr(self.config, "run_type", "otfkmc")).lower()
+        sched_profile = "rxngen" if rt_low == "rxngen" else "otfkmc"
         scheduler = GlobalExplorationScheduler(
             self.config,
             max_inflight_per_cluster=max_inflight_cluster,
             pool_size=window,
+            profile=sched_profile,
         )
         worker_cfg: Config | None = (
             None
@@ -926,11 +1244,19 @@ class ExplorationBase(RunnerABC):
         scheduler.sort_optimizations_lpt()
         scheduler.sort_work_queues_lpt()
 
-        adapter = LocalBackendAdapter(
-            self.executor,
-            window_size=window,
-            submit_fn=lambda it: self._submit_local_item(ctx, it),
-        )
+        pool = getattr(self, "worker_pool", None)
+        adapter: BackendAdapterProtocol
+        if pool is not None:
+            adapter = WorkerPoolAdapter(
+                pool,
+                dispatch_fn=lambda it: self._dispatch_pool_item(ctx, it),
+            )
+        else:
+            adapter = LocalBackendAdapter(
+                self.executor,
+                window_size=window,
+                submit_fn=lambda it: self._submit_local_item(ctx, it),
+            )
 
         def _fill_adapter() -> None:
             while adapter.has_capacity():
@@ -939,23 +1265,26 @@ class ExplorationBase(RunnerABC):
                     break
                 adapter.submit_work(nxt)
 
-        _fill_adapter()
-        while adapter.inflight_count > 0:
-            completed = adapter.wait_completed()
-            with self.network.batch_io():
-                for fut_res, meta_it, exc_it in completed:
-                    self._dispatch_completed_local_result(
-                        ctx, fut_res, meta_it, exc_it
-                    )
-            now = perf_counter()
-            if (
-                ctx.new_since_persist >= ctx.persist_every
-                or (now - ctx.last_persist) >= ctx.persist_interval
-            ):
-                self.network.persistence()
-                ctx.new_since_persist = 0
-                ctx.last_persist = now
+        try:
             _fill_adapter()
+            while adapter.inflight_count > 0:
+                completed = adapter.wait_completed()
+                with self.network.batch_io():
+                    for fut_res, meta_it, exc_it in completed:
+                        self._dispatch_completed_local_result(
+                            ctx, fut_res, meta_it, exc_it
+                        )
+                now = perf_counter()
+                if (
+                    ctx.new_since_persist >= ctx.persist_every
+                    or (now - ctx.last_persist) >= ctx.persist_interval
+                ):
+                    self.network.persistence()
+                    ctx.new_since_persist = 0
+                    ctx.last_persist = now
+                _fill_adapter()
+        finally:
+            self._release_pool_handles(ctx)
 
         for ck, state in scheduler.dimer_states.items():
             if not state.stopped:

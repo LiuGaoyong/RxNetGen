@@ -13,7 +13,7 @@ pattern = f"{Path(__file__).stem}-?.npz"
 
 
 @pytest.mark.parametrize("fname", list(this_dir.rglob(pattern)))
-def test_debug_dimer_des(fname: Path) -> None:
+def test_dimer_desorption(fname: Path) -> None:
     with TemporaryDirectory(dir=this_dir) as tmp:
         Path(tmp).mkdir(exist_ok=True, parents=True)
         print(f"Test in the temporary folder: '{tmp}'")

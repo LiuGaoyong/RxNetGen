@@ -11,14 +11,13 @@ from collections import OrderedDict
 import dataclasses as dc
 from typing import Any
 
+from arrayff.parallel import ProcessExecutor
 from arrayff.parallel.shm import (
     SharedArrayBundle,
     SharedArrayRef,
     resolve_shared_arrays,
 )
 from graphatoms.system import System
-
-from ._base import MultiprocessingExecutor
 
 __all__ = ["SharedSystemHandle", "resolve_shared_system"]
 
@@ -93,7 +92,7 @@ class SharedSystemHandle:
         """Enable SharedMemory only when ``executor`` is multiprocessing."""
         return cls(
             system,
-            enabled=isinstance(executor, MultiprocessingExecutor),
+            enabled=isinstance(executor, ProcessExecutor),
             min_natoms=min_natoms,
         )
 

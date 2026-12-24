@@ -1,0 +1,86 @@
+# Fixed-substrate CO2 Hydrogenation to Ethanol Reaction Network Search
+# Catalyst: ordered Pd2Cu(110) (Guo et al., ACS Catal. 14, 5720, 2024;
+#                               Jiang et al., J. Phys. Chem. C 129, 8096, 2025)
+# Generate slab first: python ../build.py --fix-mode all --out slab.traj
+
+atoms:
+  _target_: ase.io.read
+  filename: slab.traj
+  index: -1
+
+system:
+  _target_: ase.io.read
+  filename: slab.traj
+  index: -1
+
+bonds:
+  method: raw
+  cfg:
+    multiply_factor: 1.0
+    plus_factor: 0.45
+
+# Swap to EMT (`calculator._target_=ase.calculators.emt.EMT`) for fast dry runs
+calculator:
+  _target_: arrayff.interfaces.ase.ArrayFFCalculator
+  potential:
+    _target_: arrayff.models.external.NequIP
+    model_path: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
+
+outputs: ./rxngen_out
+run_type: rxngen
+parallel: auto
+max_steps: 4
+restart: false
+
+substrate:
+  fix_mode: all
+  use_rigid_substrate_key: true
+  allow_adsorbate_substrate_bond_changes: true
+
+rxngen:
+  frontier_mode: wave
+  max_adsorbate_molecules: 2
+  max_adsorbate_atoms: 10
+  max_systems: 150
+  max_energy_above_min_ev: 3.5
+  max_element_counts:
+    C: 2
+    O: 3
+    H: 6
+
+adsorption:
+  ladder: L2
+  use_rotamers: true
+  filter_scale: 0.85
+  dedup_method: local_bliss
+  exclude_adsorbate_atoms: true
+  max_per_core: 6
+
+exploration:
+  search_mode: system
+  stopping_rule: rate_weighted
+  good_turing_delta: 0.05
+  seed_strategy: local_bank
+  maxtry: 64
+  batch_size: 8
+  optimization_for_system: true
+
+event:
+  reuse_mode: subgraph
+  temperature: 440.0
+  check_frequency: false
+  prefactor_mode: fixed
+  default_prefactor: 1.0e13
+  simplified_threshold: 6.5
+  gas_sticking:
+    "O=C=O": 1.0   # CO2
+    "[H][H]": 1.0  # H2
+
+saddle:
+  method: lanczos
+  lanczos_translator: lbfgs
+
+optimizer:
+  method: fire
+  fmax: 0.05
+  steps: 200

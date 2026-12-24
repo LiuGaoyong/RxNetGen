@@ -26,7 +26,7 @@ Guidance for AI coding agents working in this repository.
   release dates (`YYYY-MM-DD`), and bottom reference links
   (`https://pypi.org/project/rxnetgen/<version>/`) must match PyPI releases,
   while unpublished changes stay under the planned next version heading
-  (e.g., `## [0.0.2] - Unreleased`).
+  (e.g., `## [0.1.0] - Unreleased`).
 
 ## Project overview
 
@@ -37,22 +37,22 @@ OTF-KMC or a reaction-network generator on top of it.
 
 ```
 src/rxnetgen/
+├── analysis/     # Post-processing: multi-(T,P) pathways, pykmclib export, MKM/DRC/UQ, dynamics
 ├── config/       # Hydra/OmegaConf config dataclasses + YAML groups
 ├── network/      # ReactionNetwork: databases, metadata table, recorder,
-│                 # scheduler, ITLEE equivalence registry, `rxnetgen-network`
-├── parallel/     # Executors: serial, multiprocessing, joblib, ray
-├── reaction/     # EventBase, Reaction, Adsorption, Desorption
+│                 # scheduler, ITLEE equivalence registry, superbasin, `rxnetgen-network`
+├── parallel/     # Unified `arrayff.parallel` adapter & `parallel="auto"` resolver
+├── reaction/     # EventBase, Reaction, ReactionER, Adsorption, ActivatedAdsorption, Desorption
 ├── runner/
-│   ├── common/   # RunnerABC, task helpers (`_helper.py`, `_helper_tasks.py`)
-│   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
-│   ├── exploration.py, otfkmc.py, rxngen.py   # Runners used by `rxnetgen-run`
-│   └── ray/      # Ray-native runners (actor owns the network)
-└── utils/        # asetools (opt/dimer/NEB/vib), adsorption, aseqhull
+│   ├── common/   # RunnerABC, unified `_RxNetComputeWorker`, `_substrate`, `_orchestrator`
+│   ├── base/     # Unified OTF-KMC (`otfkmc.py`) & RxnGen (`rxngen.py`) runners
+│   └── exploration.py  # Exploration engine (surface/bulk/adsorption + parallel vib)
+└── utils/        # asetools (opt/NEB/vib), saddle_search, adsorption (Adsorption 0.4), aseqhull
 tests/
 ├── unit/         # pytest suite (`testpaths`)
 ├── benchmark/    # Slow/manual scripts, not run by default
 └── data/         # Test datasets (large; do not regenerate casually)
-examples/         # Slurm/run scripts for real systems
+examples/         # Catalytic workflows (Pd-Cluster, PdZn-MSR, Pd2Cu-CO2-Ethanol)
 ```
 
 Entry points (`[project.scripts]`): `rxnetgen-config`
@@ -65,10 +65,11 @@ Entry points (`[project.scripts]`): `rxnetgen-config`
 uv sync                       # project + dev group (includes the ray extra)
 uv sync --extra nequip        # add the NequIP calculator (pulls in torch)
 uv sync --group notebook      # jupyterlab / chemiscope / nglview
-uv run ruff check src tests
-uv run ruff format src tests
-uv run pytest                 # runs tests/unit
-pixi lock                     # after any version or dependency change in pyproject.toml
+uv run ruff check src tests examples
+uv run ruff format --check src tests examples
+uv run pyright
+uv run pytest -k "not ray_daemon"   # runs tests/unit (run ray_daemon tests per process)
+pixi lock                           # after any version or dependency change in pyproject.toml
 ```
 
 Whenever `pyproject.toml` changes (including bumping `version` or modifying
@@ -80,20 +81,25 @@ pinned to official PyPI (`https://pypi.org/simple`) rather than local mirrors.
 ## Testing notes
 
 - On some machines a single pytest session that starts Ray several times
-  hangs (Ray workers fail to register). If that happens, run the Ray tests
-  one per process, e.g.
-  `uv run pytest tests/unit/test_runner_ray_integration.py::<name>`, and run
-  `uv run ray stop --force` between runs.
+  hangs (Ray workers fail to register). Run `ray_daemon` tests one per process
+  with `RAY_USAGE_STATS_ENABLED=0` and run `uv run ray stop --force` between
+  runs.
 - Tests find data via `Path(__file__).parent.parent / "data"`.
-- Add a regression test under `tests/unit/` for every bug fix.
+- Add a targeted test under `tests/unit/` for every bug fix, and name test
+  files and functions after the behavior under test (never include specific
+  version numbers or `regression`/`regressions` wording in test file or
+  function names).
 
 ## Code conventions
 
 - Python >= 3.12, ruff with line length 80, Google-style docstrings.
-- Ray is optional (`rxnetgen[ray]`): import it lazily or behind
-  `try/except ImportError`; `import rxnetgen.runner` must work without Ray.
-- The Ray runner keeps a single-writer rule: only the network actor touches
-  the network storage, and actor methods must not `await`.
+- Distributed backends (`rxnetgen[ray]`, `rxnetgen[mpi]`, `rxnetgen[dask]`,
+  `rxnetgen[dask-mpi]`) are optional: import them lazily or behind
+  `try/except ImportError`; `import rxnetgen.runner` and `import rxnetgen.parallel`
+  must work with both `ray` and `mpi4py` absent, and `parallel="auto"` must not
+  call `MPI_Init()` when `world_size <= 1`.
+- All unified runners keep a single-writer rule: only the driver process
+  mutates `ReactionNetwork` storage, while worker pools run pure compute tasks.
 - Use `graphatoms.utils.*` (bytestool, parser); `rxnetgen.utils.bytestool`
   and `rxnetgen.utils.parser` no longer exist.
 - Build calculators with `rxnetgen.runner.common._helper.get_calculator`

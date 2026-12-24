@@ -7,16 +7,20 @@ from ._stopping import (
     BatchPlateauRule,
     CoverageStats,
     FixedBudgetRule,
+    GoodTuringStoppingRule,
     LegacyXuWilliamsRule,
+    RateWeightedCoverageRule,
     StoppingRule,
     build_stopping_rule,
     compute_coverage_stats,
+    compute_rate_weighted_unseen_bound,
 )
 from ._superbasin import (
     ChannelRate,
     MCAMCJump,
     SuperbasinDecision,
     SuperbasinManager,
+    state_key_for_superbasin,
 )
 
 __all__ = [
@@ -28,12 +32,16 @@ __all__ = [
     "ChannelRate",
     "CoverageStats",
     "FixedBudgetRule",
+    "GoodTuringStoppingRule",
     "LegacyXuWilliamsRule",
     "MCAMCJump",
+    "RateWeightedCoverageRule",
     "StoppingRule",
     "SuperbasinDecision",
     "SuperbasinManager",
     "build_stopping_rule",
     "compute_coverage_stats",
+    "compute_rate_weighted_unseen_bound",
     "main",
+    "state_key_for_superbasin",
 ]

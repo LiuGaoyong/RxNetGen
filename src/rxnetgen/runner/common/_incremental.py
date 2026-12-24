@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses as dc
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -422,6 +423,8 @@ class IncrementalKMCState:
         self.last_perturbed_centers: np.ndarray = np.empty((0, 3), dtype=float)
         self.has_completed_full_exploration: bool = False
         self.raw_pat_matches: dict[tuple[str, float], np.ndarray | None] = {}
+        self._catalog_matcher: Any = None
+        self._catalog_keys: set[str] = set()
 
     def reset(self) -> None:
         """Clear cached incremental state (e.g. after MCAMC multi-hop jump)."""
@@ -431,6 +434,23 @@ class IncrementalKMCState:
         self.last_perturbed_centers = np.empty((0, 3), dtype=float)
         self.has_completed_full_exploration = False
         self.raw_pat_matches.clear()
+
+    def _sync_catalog_matcher(
+        self,
+        pattern_store: Mapping[str, SysGraph],
+        pat_keys: Sequence[str],
+    ) -> Any:
+        """Maintain a ``graphatoms.system.CatalogMatcher`` for exact matches."""
+        from graphatoms.system import CatalogMatcher
+
+        if self._catalog_matcher is None:
+            self._catalog_matcher = CatalogMatcher()
+            self._catalog_keys.clear()
+        for pk in pat_keys:
+            if pk not in self._catalog_keys and pk in pattern_store:
+                self._catalog_matcher.add(pk, pattern_store[pk])
+                self._catalog_keys.add(pk)
+        return self._catalog_matcher
 
     def record_step_transition(
         self,
@@ -456,7 +476,12 @@ class IncrementalKMCState:
         *,
         min_natoms: int = 256,
     ) -> np.ndarray | None:
-        """Return a local ``active`` mask around perturbed atoms if safe."""
+        """Return a local ``active`` mask around perturbed atoms if safe.
+
+        Supports all ``site.method`` modes (``'distance'``, ``'hop'``, and
+        ``'ase'``) so large-slab OTF-KMC re-explores only the newly perturbed
+        neighborhood instead of re-carving the entire surface.
+        """
         if (
             not self.has_completed_full_exploration
             or len(system) < int(min_natoms)
@@ -464,10 +489,16 @@ class IncrementalKMCState:
             or bool(config.exploration.optimization_for_system)
         ):
             return None
-        site_method = str(getattr(config.site, "method", "ase")).lower()
-        if site_method != "ase":
+        site_method = str(getattr(config.site, "method", "distance")).lower()
+        if site_method not in ("distance", "hop", "ase"):
             return None
-        r_cut = float(config.site.env_threshold) + 4.5
+        env_thr = float(config.site.env_threshold)
+        # Convert hop counts conservatively to Cartesian radius (~3.5 A/hop).
+        r_cut = (
+            max(6.0, env_thr * 3.5 + 4.5)
+            if site_method == "hop"
+            else (env_thr + 4.5)
+        )
         sp_idx = system.get_spatial_index(cutoff=r_cut)
         _, near_idx = sp_idx.query_ball(
             self.last_perturbed_centers, r_cut, return_distances=False
@@ -477,6 +508,33 @@ class IncrementalKMCState:
         mask = np.zeros(len(system), dtype=bool)
         mask[near_idx] = True
         return mask
+
+    def _batch_exact_catalog_matches(
+        self,
+        system: System,
+        pattern_store: Mapping[str, SysGraph],
+        core_changed: np.ndarray,
+        brand_new_set: set[tuple[str, float]],
+    ) -> dict[str, np.ndarray | None]:
+        """Batch-match tol==0 cached patterns via ``CatalogMatcher``."""
+        if core_changed.size == 0:
+            return {}
+        exact_keys = [
+            spec[0]
+            for spec in self.raw_pat_matches
+            if spec not in brand_new_set
+            and float(spec[1]) <= 0.0
+            and spec[0] in pattern_store
+        ]
+        if len(exact_keys) < 4:
+            return {}
+        matcher = self._sync_catalog_matcher(pattern_store, exact_keys)
+        cat_out = matcher.match_target(
+            system,
+            must_intersect=core_changed,
+            only_number_color=False,
+        )
+        return {pk: cat_out.get(pk) for pk in exact_keys}
 
     def solve_unique_patterns(
         self,
@@ -534,11 +592,12 @@ class IncrementalKMCState:
             for pat_key, tol, mm in global_batch_matcher(brand_new_specs):
                 self.raw_pat_matches[(pat_key, tol)] = mm
 
-        # Update ALL previously cached patterns (not only unique_specs passing
-        # pre-filter today) so any pattern temporarily absent from unique_specs
-        # never retains stale pre-compaction atom indices for a future step!
         sys_sig = system_match_signature(system)
         brand_new_set = set(brand_new_specs)
+        exact_results = self._batch_exact_catalog_matches(
+            system, pattern_store, core_changed, brand_new_set
+        )
+
         for spec in list(self.raw_pat_matches.keys()):
             if spec in brand_new_set:
                 continue
@@ -552,6 +611,8 @@ class IncrementalKMCState:
                 sys_sig, pat, tolerance=tol, reuse_mode=reuse_mode
             ):
                 local_new = None
+            elif pat_key in exact_results and float(tol) <= 0.0:
+                local_new = exact_results[pat_key]
             else:
                 local_new = _match_pattern(
                     config,

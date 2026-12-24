@@ -298,26 +298,47 @@ def test_prefactor_modes_exact_numerical_formulas() -> None:
     ) == pytest.approx(expected_fixed, rel=1e-12)
 
     # 2) Vineyard hTST: nu = c * prod_{k}(nu_R) / prod_{k-1}(nu_TS)
+    # Default uses Truhlar clamping (soft positive modes clamped to fqmin);
+    # explicit low_freq_treatment="drop" matches legacy threshold dropping.
     assert rxn.R.frequencies is not None and rxn.T is not None
     assert rxn.T.frequencies is not None
-    f_r = np.sort(np.asarray(rxn.R.frequencies, dtype=float))
-    f_t = np.sort(np.asarray(rxn.T.frequencies, dtype=float))
-    f_r = f_r[f_r >= fqmin]
-    f_t = f_t[f_t >= fqmin]
-    k_modes = min(f_r.size, f_t.size + 1)
-    r_sel = f_r[-k_modes:]
-    t_sel = f_t[-(k_modes - 1) :] if k_modes > 1 else np.array([], dtype=float)
-    expected_nu = float(
+    f_r_raw = np.sort(np.asarray(rxn.R.frequencies, dtype=float))
+    f_t_raw = np.sort(np.asarray(rxn.T.frequencies, dtype=float))
+    f_r_clamp = np.maximum(f_r_raw[f_r_raw > 0.0], fqmin)
+    f_t_clamp = np.maximum(f_t_raw[f_t_raw > 0.0], fqmin)
+    k_clamp = min(f_r_clamp.size, f_t_clamp.size + 1)
+    r_sel_c = f_r_clamp[-k_clamp:]
+    t_sel_c = (
+        f_t_clamp[-(k_clamp - 1) :]
+        if k_clamp > 1
+        else np.array([], dtype=float)
+    )
+    expected_nu_clamp = float(
         (_c * 100.0)
-        * math.exp(float(np.sum(np.log(r_sel)) - np.sum(np.log(t_sel))))
+        * math.exp(float(np.sum(np.log(r_sel_c)) - np.sum(np.log(t_sel_c))))
     )
     assert rxn.get_vineyard_prefactor(fqmin=fqmin) == pytest.approx(
-        expected_nu, rel=1e-12
+        expected_nu_clamp, rel=1e-12
     )
-    expected_vineyard = expected_nu * math.exp(-ea_elec / (kB * temp))
+    expected_vineyard = expected_nu_clamp * math.exp(-ea_elec / (kB * temp))
     assert rxn.get_rate(
         temp, fqmin=fqmin, prefactor_mode="vineyard"
     ) == pytest.approx(expected_vineyard, rel=1e-12)
+
+    f_r_drop = f_r_raw[f_r_raw >= fqmin]
+    f_t_drop = f_t_raw[f_t_raw >= fqmin]
+    k_drop = min(f_r_drop.size, f_t_drop.size + 1)
+    r_sel_d = f_r_drop[-k_drop:]
+    t_sel_d = (
+        f_t_drop[-(k_drop - 1) :] if k_drop > 1 else np.array([], dtype=float)
+    )
+    expected_nu_drop = float(
+        (_c * 100.0)
+        * math.exp(float(np.sum(np.log(r_sel_d)) - np.sum(np.log(t_sel_d))))
+    )
+    assert rxn.get_vineyard_prefactor(
+        fqmin=fqmin, low_freq_treatment="drop"
+    ) == pytest.approx(expected_nu_drop, rel=1e-12)
 
     # 3) lazy_harmonic matches harmonic_tst when frequencies are present
     assert rxn.get_rate(

@@ -30,8 +30,6 @@ def set_ray_env() -> None:
 
 _RAY_REAPER_PIPE_MODULES = {
     "test_parallel.py",
-    "test_ray_worker_pool.py",
-    "test_runner_ray_integration.py",
 }
 
 
@@ -56,7 +54,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if (
             item.path.name in _RAY_REAPER_PIPE_MODULES
-            or item.name == "test_system_mode_ray_otfkmc_integration"
+            or item.name == "test_system_mode_ray_daemon_otfkmc_integration"
         ):
             for mark in ray_marks:
                 item.add_marker(mark)

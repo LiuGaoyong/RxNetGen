@@ -4,7 +4,6 @@ from copy import deepcopy
 import dataclasses as dc
 from pathlib import Path
 from typing import IO, Any
-import warnings
 
 import ase.optimize
 import numpy as np
@@ -12,11 +11,18 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.constraints import FixAtoms
+from ase.geometry import find_mic
 from ase.io.trajectory import TrajectoryWriter
 from ase.mep import DimerControl, MinModeAtoms, idpp_interpolate
 from ase.mep import interpolate as interpolate_images
 from ase.mep.dimer import DimerTranslate, MinModeTranslate
-from ase.mep.neb import NEB, BaseNEB, DyNEB
+
+try:
+    from ase.mep.neb import NEB, BaseNEB, DyNEB
+except ImportError:  # ASE >= 3.29 removed BaseNEB (DyNEB subclasses NEB)
+    from ase.mep.neb import NEB, DyNEB
+
+    BaseNEB = NEB  # type: ignore[misc,assignment]
 from ase.optimize.optimize import Dynamics, Optimizer
 from ase.units import invcm
 from ase.vibrations import VibrationsData
@@ -90,11 +96,12 @@ def _fill_vib_hessian_batched(
             coord = r_idx % 3
             frame.positions[a, coord] = pos0[a, coord] + d_val
             frames.append(frame)
-        forces_list = (
+        forces_raw: Any = (
             batch_fn(frames)
             if callable(batch_fn)
             else map_fn(eff_calc.get_forces, frames)
         )
+        forces_list: list[Any] = list(forces_raw)
         for (r_idx, sign_tag, _), f_arr in zip(
             sub_specs, forces_list, strict=True
         ):
@@ -132,18 +139,18 @@ def _fill_vib_hessian_serial(
         a = int(atom_i)
         for coord in range(3):
             work.positions[a, coord] = pos0[a, coord] - step
-            f_minus = eff_calc.get_forces(work)
+            f_minus = np.asarray(eff_calc.get_forces(work), dtype=float)
             work.positions[a, coord] = pos0[a, coord] + step
-            f_plus = eff_calc.get_forces(work)
+            f_plus = np.asarray(eff_calc.get_forces(work), dtype=float)
             if nfree == 2:
                 hessian[row] = (
                     0.5 * (f_minus - f_plus)[idx].ravel() / (2.0 * step)
                 )
             else:
                 work.positions[a, coord] = pos0[a, coord] - 2.0 * step
-                f_mm = eff_calc.get_forces(work)
+                f_mm = np.asarray(eff_calc.get_forces(work), dtype=float)
                 work.positions[a, coord] = pos0[a, coord] + 2.0 * step
-                f_pp = eff_calc.get_forces(work)
+                f_pp = np.asarray(eff_calc.get_forces(work), dtype=float)
                 hessian[row] = (-f_mm + 8.0 * f_minus - 8.0 * f_plus + f_pp)[
                     idx
                 ].ravel() / (12.0 * 2.0 * step)
@@ -206,11 +213,13 @@ def call_vib(
             s_ij = hessian[i, j] + hessian[j, i]
             hessian[i, j] = s_ij
             hessian[j, i] = s_ij
-    vibdata = VibrationsData.from_2d(atoms, hessian, indices=idx)
+    vibdata = VibrationsData.from_2d(atoms, hessian, indices=idx.tolist())
     eng, modes = vibdata.get_energies_and_modes(all_atoms=True)
     freq = np.asarray(eng / invcm, dtype=complex)
+    # Preserve raw unmutated real/imaginary frequencies (cm^-1); downstream
+    # thermochemistry applies Truhlar clamping (low_freq_treatment='clamp').
+    del ignore_fqmin
     freq = np.real(freq) - np.imag(freq)
-    freq[np.abs(freq) < abs(ignore_fqmin)] = 1e-5
     return freq, modes
 
 
@@ -335,49 +344,6 @@ def _resolve_dimer_mask(
     return np.asarray(mask, dtype=bool).tolist()
 
 
-def call_dimer_displace(
-    atoms: Atoms,
-    calc: Calculator | None = None,
-    *,
-    parse_mask_from_atoms: bool = True,
-    mask: list[bool] | np.ndarray | None = None,
-    gauss_std: float = 0.1,
-    random_seed: int | None = None,
-    **kwargs,
-) -> np.ndarray:
-    """Return a masked Gaussian displacement without running wasted dimer steps.
-
-    .. deprecated::
-        Use :func:`rxnetgen.network._attempt.generate_initial_displacement`
-        instead.  The previous implementation ran two dimer steps and returned
-        ``lst[1] - lst[0]``, which was already just the initial Gaussian kick.
-    """
-    warnings.warn(
-        "call_dimer_displace is deprecated and no longer runs 2 dimer steps; "
-        "use generate_initial_displacement instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    resolved = np.asarray(
-        _resolve_dimer_mask(
-            atoms,
-            parse_mask_from_atoms=parse_mask_from_atoms,
-            mask=mask,
-        ),
-        dtype=bool,
-    )
-    rng = np.random.default_rng(random_seed)
-    disp = np.zeros((len(atoms), 3), dtype=float)
-    n_free = int(np.count_nonzero(resolved))
-    if n_free > 0:
-        disp[resolved] = rng.normal(
-            loc=0.0,
-            scale=float(gauss_std),
-            size=(n_free, 3),
-        )
-    return disp
-
-
 def _init_dimer_trajectory_frame(
     atoms: Atoms,
     *,
@@ -417,7 +383,16 @@ def _check_ase_dimer_ip_sps(
     ip_sps_mode_cos_min: float,
 ) -> tuple[str | None, float | None]:
     """Return ``(matched_hash, angle_deg)`` if ``cur_pos`` aligns with an SP."""
-    dR_free = (cur_pos - init_pos)[mask_arr].reshape(-1)
+    raw_atoms = d_atoms.get_atoms()
+    diff = cur_pos - init_pos
+    pbc = np.asarray(raw_atoms.get_pbc(), dtype=bool)
+    if bool(np.any(pbc)):
+        diff, _ = find_mic(
+            diff,
+            raw_atoms.get_cell(),
+            pbc=pbc,  # type: ignore[arg-type]
+        )
+    dR_free = diff[mask_arr].reshape(-1)
     norm_dR = float(np.linalg.norm(dR_free))
     if norm_dR < ip_sps_min_disp:
         return None, None
@@ -789,13 +764,14 @@ def build_neb_images(
     first, last = images[0], images[-1]
 
     # the first image is the optimized initial state, the last image is the
-    # optimized final state, and the interior images are interpolated.
+    # optimized final state, and the interior images are interpolated with MIC.
+    use_mic = bool(np.any(np.asarray(first.get_pbc(), dtype=bool)))
     result: list[Atoms] = [first.copy() for _ in range(nimages - 1)]
     result.append(last)
     if intermediate_atoms is None:
-        interpolate_images(result)
+        interpolate_images(result, mic=use_mic)
         if method4interpolate == "idpp":
-            idpp_interpolate(result, traj=None, log=None)
+            idpp_interpolate(result, traj=None, log=None, mic=use_mic)  # type: ignore[arg-type]
         elif method4interpolate != "linear":
             raise NotImplementedError(
                 f"Unknown method4interpolate: {method4interpolate}"
@@ -806,9 +782,26 @@ def build_neb_images(
                 "Only `method4interpolate='linear'` is supported "
                 + "when `intermediate_atoms` is given."
             )
-        # piecewise linear interpolation through the intermediate state
-        pos_init, pos_final = first.positions, last.positions
-        pos_middle = np.asarray(intermediate_atoms.positions, dtype=float)
+        # Piecewise linear MIC interpolation through the intermediate waypoint.
+        pos_init = np.asarray(first.positions, dtype=float)
+        pos_middle_raw = np.asarray(intermediate_atoms.positions, dtype=float)
+        pos_final_raw = np.asarray(last.positions, dtype=float)
+        if use_mic:
+            d_im, _ = find_mic(
+                pos_middle_raw - pos_init,
+                first.cell,
+                pbc=first.pbc,  # type: ignore[arg-type]
+            )
+            pos_middle = pos_init + np.asarray(d_im, dtype=float)
+            d_mf, _ = find_mic(
+                pos_final_raw - pos_middle,
+                first.cell,
+                pbc=first.pbc,  # type: ignore[arg-type]
+            )
+            pos_final = pos_middle + np.asarray(d_mf, dtype=float)
+        else:
+            pos_middle = pos_middle_raw
+            pos_final = pos_final_raw
         imiddle: int = nimages // 2
         for k in range(1, nimages - 1):
             if k < imiddle:
@@ -858,13 +851,11 @@ class _SharedCalculatorProxy(Calculator):
             results["forces"] = np.array(
                 self._shared_calc.get_forces(self.atoms), copy=True
             )
-            results["energy"] = float(
-                self._shared_calc.get_potential_energy(self.atoms)
-            )
+            e_val = self._shared_calc.get_potential_energy(self.atoms)
+            results["energy"] = float(0.0 if e_val is None else e_val)
         elif "energy" in properties:
-            results["energy"] = float(
-                self._shared_calc.get_potential_energy(self.atoms)
-            )
+            e_val = self._shared_calc.get_potential_energy(self.atoms)
+            results["energy"] = float(0.0 if e_val is None else e_val)
             if "forces" in getattr(self._shared_calc, "results", {}):
                 results["forces"] = np.array(
                     self._shared_calc.results["forces"], copy=True
@@ -949,6 +940,40 @@ def run_neb(
         The optimized atoms trajectory and whether the optimization converged.
     """
     assert len(images) >= 3, "The NEB band must have at least 3 images."
+    # Fast single-model batched path for ArrayFF calculators (zero GPU memory
+    # duplication across interior images).
+    arrayff_pot = getattr(calc, "potential", None)
+    if arrayff_pot is not None and callable(
+        getattr(arrayff_pot, "total_energy", None)
+    ):
+        try:
+            from arrayff.optimize import BatchedNEB
+
+            for at in (images[0], images[-1]):
+                at.calc = _SharedCalculatorProxy(calc)
+                at.calc.reset()
+                at.get_potential_energy()
+            neb_batched = BatchedNEB(
+                images,
+                arrayff_pot,
+                k=k4spring,
+                climb=climb,
+                method=method4spring,
+            )
+            return call_optimization(
+                neb_batched,  # type: ignore
+                calc,
+                method=method4opt,
+                max_steps=max_steps,
+                trajectory=trajectory,
+                append_trajectory=append_trajectory,
+                logfile=logfile,
+                fmax=fmax,
+                record_trajectory=record_trajectory,
+            )
+        except Exception:
+            pass
+
     use_pool = calculators is not None and len(calculators) == len(images)
     for idx_img, at in enumerate(images):
         if use_pool and calculators is not None:

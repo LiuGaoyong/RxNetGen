@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
-import pandas as pd
 from graphatoms.system import Cluster, System
 from graphatoms.utils.bytestool import atomic_write
 
@@ -38,6 +37,7 @@ __all__ = [
     "BackendAdapterProtocol",
     "LocalBackendAdapter",
     "RayBackendAdapter",
+    "WorkerPoolAdapter",
     "build_late_dimer_audit",
     "classify_cluster_flags",
     "classify_clusters",
@@ -290,6 +290,8 @@ def persist_kmc_info_rows(
     persisted_rows: int,
 ) -> int:
     """Write ``info.csv`` atomically on step 0 and append rows thereafter."""
+    import pandas as pd
+
     if persisted_rows == 0 or not info_path.exists():
         data = [row.model_dump() for row in df_data]
         atomic_write(
@@ -385,10 +387,11 @@ def prepare_superbasin_decision(
         energy=energy_real,
         atoms=system.to_ase(
             exclude_energetics=True,
-            exclude_bond_attibutes=True,
+            exclude_bond_attributes=True,
         ),
         channels=channels,
         match_modes=store_mm,
+        rate_overrides=recycle_overrides,
     )
     return superbasin.prepare_step(
         sys_key,
@@ -437,4 +440,53 @@ class RayBackendAdapter:
         return self._pool.wait_batch(
             max_returns=min(cap, max(1, self._pool.inflight_count)),
             timeout=0.0,
+        )
+
+
+class WorkerPoolAdapter:
+    """Adapter wrapping any :class:`arrayff.parallel.WorkerPoolProtocol`.
+
+    Works uniformly across ``LocalWorkerPool`` (single-node multiprocessing),
+    ``DaskWorkerPool`` (single- or multi-node Dask / Dask-MPI),
+    ``RayWorkerPool``, and ``SerialWorkerPool``. Blocks cleanly in
+    :meth:`wait_completed` without busy-wait spinning and preserves per-task
+    exception isolation as ``(None, meta, exc)`` triples.
+    """
+
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        dispatch_fn: Callable[[WorkItem], None],
+    ) -> None:
+        self._pool = pool
+        self._dispatch_fn = dispatch_fn
+
+    @property
+    def concurrency(self) -> int:
+        return max(1, int(self._pool.size))
+
+    @property
+    def inflight_count(self) -> int:
+        return int(self._pool.inflight_count)
+
+    def has_capacity(self) -> bool:
+        return bool(self._pool.has_idle)
+
+    def submit_work(self, item: WorkItem) -> None:
+        self._dispatch_fn(item)
+
+    def wait_completed(
+        self, *, max_returns: int | None = None
+    ) -> list[tuple[Any, WorkItem | None, BaseException | None]]:
+        if self._pool.inflight_count == 0:
+            return []
+        cap = (
+            max(16, self.concurrency // 2)
+            if max_returns is None
+            else max(1, int(max_returns))
+        )
+        return self._pool.wait_batch(
+            max_returns=min(cap, max(1, self._pool.inflight_count)),
+            timeout=None,
         )

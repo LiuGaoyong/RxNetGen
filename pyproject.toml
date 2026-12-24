@@ -12,7 +12,7 @@ rxnetgen-network = "rxnetgen.network:main"
 rxnetgen-run = "rxnetgen.runner:run"
 [project]
 name = "rxnetgen"
-version = "0.0.2"
+version = "0.1.0"
 readme = "README.md"
 description = "The Reaction Network for KMC Simulation."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -33,9 +33,9 @@ classifiers = [
 ]
 dependencies = [
     "adsorption>=0.3.3",
-    "arrayff>=0.2",
+    "arrayff>=0.4.1",
     "ase>=3.28",
-    "graphatoms[hdf5,hydra]>=4.1",
+    "graphatoms[hdf5,hydra]>=4.2.0",
     "hydra-core>=1.3",
     "loguru>=0.7.3",
     "numpy>=2,<3",
@@ -47,11 +47,25 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mpi = ["mpi4py>=3.1"]
 ray = ["ray>=2.52"]
+dask = ["dask>=2024.1", "distributed>=2024.1"]
+dask-mpi = [
+    "dask-mpi>=2022.4",
+    "mpi4py>=3.1",
+    "dask>=2024.1",
+    "distributed>=2024.1",
+]
 nequip = ["nequip"]
 
 [dependency-groups]
-dev = ["rxnetgen[ray]", "ruff>=0.11", "pytest>=8.3", "pytest-xdist"]
+dev = [
+    "rxnetgen[ray]",
+    "ruff>=0.11",
+    "pyright>=1.1.400",
+    "pytest>=8.3",
+    "pytest-xdist",
+]
 notebook = ["jupyterlab", "chemiscope", "nglview"]
 
 # uv config
@@ -71,6 +85,7 @@ filterwarnings = [
     "ignore::RuntimeWarning",
     "ignore::DeprecationWarning",
     "ignore::pytest.PytestAssertRewriteWarning",
+    "ignore:unclosed file:ResourceWarning:ray\\._private",
 ]
 addopts = "--maxfail=1 -rf" # exit after 1 failures, report fail info
 testpaths = ["tests/unit"]
@@ -88,6 +103,18 @@ ignore = ["F722", "D100"]
 max-complexity = 15
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+[tool.pyright]
+include = ["src/rxnetgen"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportMissingImports = false
+reportMissingTypeStubs = false
+reportUnknownMemberType = false
+reportUnknownVariableType = false
+reportUnknownArgumentType = false
+reportUnknownParameterType = false
+reportUnknownLambdaType = false
 
 [tool.pixi.package]
 
@@ -117,9 +144,9 @@ test = "pytest -s -vv"
 [tool.pixi.dependencies]
 python = ">=3.12, <3.14"
 adsorption = ">=0.3.3"
-arrayff = ">=0.2"
+arrayff = ">=0.4.1"
 ase = ">=3.28.0"
-graphatoms = ">=4.1"
+graphatoms = ">=4.2.0"
 h5py = ">=3.16"
 hydra-core = ">=1.3.0"
 loguru = ">=0.7.3"

@@ -37,12 +37,14 @@ from rxnetgen.network._stopping import (
     compute_coverage_stats,
 )
 from rxnetgen.reaction import (
+    ActivatedAdsorption,
     Adsorption,
     ApplyPayload,
     Desorption,
     EventBase,
     EventInfo,
     Reaction,
+    ReactionER,
 )
 from rxnetgen.network._attempt import (
     AttemptAuditRecord,
@@ -262,7 +264,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         """Merge valid event rows and equivalence entries into ``result``."""
         table = network.metadata.table
         for i, rxn in enumerate(table.key_rxn):
-            if rxn not in result.metadata.table.key_rxn:
+            if not result.metadata.table.contains(rxn):
                 missing_msg = cls._check_missing_merged_graphs(
                     result,
                     rxn=rxn,
@@ -684,6 +686,25 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             if lbl:
                 self.__recorder.bulk.add(lbl)
                 return True
+        elif op == "add_known_sp" and ck:
+            ev_h = str(entry.get("event_hash", ""))
+            disp = entry.get("disp_flat")
+            mode = entry.get("mode_flat")
+            if ev_h and disp is not None:
+                self.__scheduler.add_known_sp(
+                    ck,
+                    ev_h,
+                    np.asarray(disp, dtype=float),
+                    np.asarray(mode, dtype=float) if mode is not None else None,
+                )
+                return True
+        elif op == "set_soft_modes" and ck:
+            modes = entry.get("soft_modes")
+            if modes is not None:
+                self.__scheduler.set_soft_modes(
+                    ck, np.asarray(modes, dtype=float)
+                )
+                return True
         return False
 
     def _replay_journal(self) -> None:
@@ -906,8 +927,19 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         if self.__remote_mode is True:
             raise RuntimeError("this function is not supported in remote mode.")
         ok = self.__scheduler.set_soft_modes(cluster_key, soft_modes)
-        if ok and persist:
-            self.persistence()
+        if ok:
+            if persist:
+                self.persistence()
+            elif soft_modes is not None:
+                self._append_journal(
+                    {
+                        "op": "set_soft_modes",
+                        "cluster_key": cluster_key,
+                        "soft_modes": np.asarray(
+                            soft_modes, dtype=float
+                        ).tolist(),
+                    }
+                )
         return ok
 
     def mark_adsorption_done(
@@ -1092,11 +1124,19 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             getattr(self.__metadata.basic, "check_frequency", True)
         )
         if info.key_g is not None:
-            assert info.key_t is None
             g = self.read_sysgraph(info.key_g, "gas", True)
             assert isinstance(g, Gas)
             r = self.read_sysgraph(info.key_r, "minima", True)
             p = self.read_sysgraph(info.key_p, "minima", True)
+            if info.key_t is not None:
+                ts = self.read_sysgraph(info.key_t, "ts", True)
+                if r.natoms < p.natoms:
+                    return info, ActivatedAdsorption(
+                        G=g, T=ts, R=r, P=p, check_frequency=check_freq
+                    )
+                return info, ReactionER(
+                    G=g, T=ts, R=r, P=p, check_frequency=check_freq
+                )
             if r.natoms < p.natoms:
                 return info, Adsorption(
                     G=g, R=r, P=p, check_frequency=check_freq
@@ -1232,8 +1272,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         event = self._simplify_found_event(
             event, already_simplified=already_simplified, env_hop=env_hop
         )
-        event_hash = event.hash
-        written_global = self.write_event(
+        event_hash, written_global = self._write_event_with_key(
             event,
             for_cluster,
             for_system,
@@ -1243,11 +1282,27 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         if (
             eff_kind == "dimer"
             and ts_disp_flat is not None
-            and isinstance(event, Reaction)
+            and isinstance(event, Reaction | ReactionER | ActivatedAdsorption)
         ):
             self.__scheduler.add_known_sp(
                 for_cluster, event_hash, ts_disp_flat, ts_mode_flat
             )
+            if not persist:
+                self._append_journal(
+                    {
+                        "op": "add_known_sp",
+                        "cluster_key": for_cluster,
+                        "event_hash": event_hash,
+                        "disp_flat": np.asarray(
+                            ts_disp_flat, dtype=float
+                        ).tolist(),
+                        "mode_flat": (
+                            np.asarray(ts_mode_flat, dtype=float).tolist()
+                            if ts_mode_flat is not None
+                            else None
+                        ),
+                    }
+                )
         cluster_status = old_new.record_hit(
             event_hash,
             ea_ev=eff_ea,
@@ -1469,6 +1524,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             result=result,
             event_hash=event_hash,
             matched_event_hash=matched_event_hash,
+            taw_ev=taw_ev if eff_kind == "dimer" else None,
             audit=audit,
         )
         return result
@@ -1483,11 +1539,12 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         result: str,
         event_hash: str,
         matched_event_hash: str | None,
+        taw_ev: float | None = None,
         audit: AttemptAuditRecord | None,
     ) -> None:
         """Append ``exploration.csv`` row and optional audit line."""
         min_found = (
-            old_new.min_hit_count()
+            old_new.min_hit_count(taw_ev=taw_ev)
             if old_new.hits
             else self.__metadata.table.get_minconut_for(
                 cluster_key=for_cluster,
@@ -1501,6 +1558,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             for_cluster=for_cluster,
             for_system=for_system,
             for_gas=for_gas,
+            taw_ev=taw_ev,
         )
         csv_line = info.to_csv_line() + "\n"
         if self.__batch_io_depth > 0:
@@ -1521,6 +1579,152 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 )
             self.record_audit(audit)
 
+    def _resolve_conformer_event_key(
+        self,
+        event: EventBase,
+    ) -> tuple[str, bool]:
+        """Resolve stored ``key_rxn`` supporting conformer multi-pathways.
+
+        If ``event.hash`` already exists with a distinct electronic barrier or
+        reaction energy (``> conformer_energy_tol``), allocates a suffixed key
+        ``<hash>#p1``, ``<hash>#p2``, ... so lower-barrier conformer/isomer
+        transition states are never silently discarded.
+        """
+        base_hash = event.hash
+        if not self.__metadata.has(base_hash):
+            return base_hash, True
+        tol = float(
+            getattr(self.__metadata.basic, "conformer_energy_tol", 0.05)
+        )
+        cand_fp = compute_event_fingerprint(
+            event_hash=base_hash, r=event.R, p=event.P, t=event.T, g=event.G
+        )
+        if tol <= 0.0 or (cand_fp.Ea_elec is None and cand_fp.dE_elec is None):
+            return base_hash, False
+
+        def _matches_existing(existing_key: str) -> bool:
+            fp = self.__event_fingerprints.get(existing_key)
+            if fp is None:
+                info = self.__metadata.read(existing_key)
+                if cand_fp.Ea_elec is not None and np.isfinite(info.Ea_forword):
+                    ea_min = min(
+                        float(info.Ea_forword), float(info.Ea_reversed)
+                    )
+                    if abs(float(cand_fp.Ea_elec) - ea_min) > tol:
+                        return False
+                return not (
+                    cand_fp.dE_elec is not None
+                    and np.isfinite(info.dE)
+                    and abs(float(cand_fp.dE_elec) - abs(float(info.dE))) > tol
+                )
+            if (
+                fp.Ea_elec is not None
+                and cand_fp.Ea_elec is not None
+                and abs(float(cand_fp.Ea_elec) - float(fp.Ea_elec)) > tol
+            ):
+                return False
+            return not (
+                fp.dE_elec is not None
+                and cand_fp.dE_elec is not None
+                and abs(float(cand_fp.dE_elec) - float(fp.dE_elec)) > tol
+            )
+
+        if _matches_existing(base_hash):
+            return base_hash, False
+        idx = 1
+        while True:
+            cand_key = f"{base_hash}#p{idx}"
+            if not self.__metadata.has(cand_key):
+                return cand_key, True
+            if _matches_existing(cand_key):
+                return cand_key, False
+            idx += 1
+
+    def _write_event_with_key(
+        self,
+        event: EventBase,
+        for_cluster: str,
+        for_system: str,
+        *,
+        persist: bool = True,
+        **kwargs: Any,
+    ) -> tuple[str, bool]:
+        """Write ``event`` (allocating ``#pN`` if distinct conformer)."""
+        del kwargs
+        if self.__remote_mode is True:
+            raise RuntimeError("this function is not supported in remote mode.")
+        if isinstance(event, Desorption):
+            event = event.reversed
+        elif isinstance(event, ReactionER) and not event.is_gas_uptake:
+            event = ActivatedAdsorption(
+                R=event.P,
+                T=event.T,
+                G=event.G,
+                P=event.R,
+                check_frequency=event.check_frequency,
+            )
+        if not isinstance(
+            event, Adsorption | Reaction | ActivatedAdsorption | ReactionER
+        ):
+            raise TypeError(
+                f"Unknown event type: {type(event)}. Supported: Adsorption, "
+                "Desorption, ActivatedAdsorption, Reaction, ReactionER."
+            )
+        if event.G is not None and event.R.natoms >= event.P.natoms:
+            raise ValueError(
+                f"Event {event._string()} with gas must be stored in "
+                "gas-uptake orientation (len(R) < len(P))."
+            )
+
+        stored_key, is_new = self._resolve_conformer_event_key(event)
+        if not is_new:
+            self.__metadata.rxn_count_add_one(stored_key)
+            return stored_key, False
+
+        self.__metadata.write(
+            event,
+            for_cluster,
+            for_system,
+            key_override=None if stored_key == event.hash else stored_key,
+        )
+        try:
+            self.write_sysgraph(event.R, "minima")
+            self.write_sysgraph(event.P, "minima")
+            if event.G is not None:
+                self.write_sysgraph(event.G, "gas")
+            if event.T is not None:
+                self.write_sysgraph(event.T, "ts")
+            self.__event_fingerprints[stored_key] = compute_event_fingerprint(
+                event_hash=stored_key,
+                r=event.R,
+                p=event.P,
+                t=event.T,
+                g=event.G,
+            )
+            self.__fingerprints_dirty = True
+            if persist:
+                self.persistence()
+            return stored_key, True
+        except Exception as e:
+            for k in type(self.__metadata.table).model_fields:
+                v = getattr(self.__metadata.table, k)
+                if isinstance(v, list):
+                    v.pop(-1)
+            k = (
+                event._string()
+                .replace(" ", "")
+                .replace(">", "")
+                .replace(":", "_")
+            )
+            event.R.write_npz(f"{k}-R.npz")  # type: ignore
+            event.P.write_npz(f"{k}-P.npz")  # type: ignore
+            if event.G is not None:
+                event.G.write_npz(f"{k}-G.npz")  # type: ignore
+            if event.T is not None:
+                event.T.write_npz(f"{k}-T.npz")  # type: ignore
+            self.persistence()
+            raise e
+
     def write_event(
         self,
         event: EventBase,
@@ -1528,72 +1732,16 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         for_system: str,
         *,
         persist: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> bool:
-        if self.__remote_mode is True:
-            raise RuntimeError("this function is not supported in remote mode.")
-        if isinstance(event, Desorption):
-            event = event.reversed
-        assert isinstance(event, Adsorption | Reaction), (
-            f"Unknown event type: {type(event)}. Only "  #
-            "Adsorption and Reaction are supported, "  #
-            "and the Desorption will be reversed."
+        _, is_new = self._write_event_with_key(
+            event,
+            for_cluster,
+            for_system,
+            persist=persist,
+            **kwargs,
         )
-        if event.G is not None:
-            assert event.R.natoms < event.P.natoms, (
-                f"Event {event._string()} is not Adsorption. "
-                "The R must have fewer atoms than P."
-            )
-
-        if self.__metadata.has(event):
-            self.__metadata.rxn_count_add_one(event)
-            return False
-        else:
-            self.__metadata.write(event, for_cluster, for_system)
-            try:
-                self.write_sysgraph(event.R, "minima")
-                self.write_sysgraph(event.P, "minima")
-                if event.G is not None:
-                    self.write_sysgraph(event.G, "gas")
-                if event.T is not None:
-                    self.write_sysgraph(event.T, "ts")
-                self.__event_fingerprints[event.hash] = (
-                    compute_event_fingerprint(
-                        event_hash=event.hash,
-                        r=event.R,
-                        p=event.P,
-                        t=event.T,
-                        g=event.G,
-                    )
-                )
-                self.__fingerprints_dirty = True
-                if persist:
-                    self.persistence()
-                return True
-            except Exception as e:
-                # ===========================================
-                # the following code is for debug
-                # ===========================================
-                print(self.__metadata.table.dataframe)
-                # pop metadata from the table
-                for k in type(self.__metadata.table).model_fields:
-                    v = getattr(self.__metadata.table, k)
-                    if isinstance(v, list):
-                        v.pop(-1)
-                # Save some files for debug.
-                print(self.__metadata.table.dataframe)
-                print(f"Save {event._string()} failed !!!!!!!!!!")
-                k = event._string().replace(" ", "")
-                k = k.replace(">", "").replace(":", "_")
-                event.R.write_npz(f"{k}-R.npz")  # type: ignore
-                event.P.write_npz(f"{k}-P.npz")  # type: ignore
-                if event.G is not None:
-                    event.G.write_npz(f"{k}-G.npz")  # type: ignore
-                if event.T is not None:
-                    event.T.write_npz(f"{k}-T.npz")  # type: ignore
-                print(self.__metadata.table.dataframe)
-                self.persistence()
-                raise e
+        return is_new
 
     def __get_database(self, type: str) -> DatabaseABC:
         if type.lower() == "minima":

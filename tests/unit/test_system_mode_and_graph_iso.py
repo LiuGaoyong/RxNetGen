@@ -202,7 +202,9 @@ def test_graph_isomorphism_match_and_apply_exact(tmp_path: Path) -> None:
     # Permute atom order and rotate/translate coordinates.
     perm = np.array([3, 0, 5, 1, 4, 2], dtype=int)
     rot = Rotation.from_euler("xyz", [35.0, -20.0, 50.0], degrees=True)
-    atoms_r = sys_r.to_ase(exclude_bond_attibutes=True, exclude_energetics=True)
+    atoms_r = sys_r.to_ase(
+        exclude_bond_attributes=True, exclude_energetics=True
+    )
     new_pos = rot.apply(atoms_r.positions[perm]) + np.array([1.2, -0.7, 0.5])
     atoms_perm = Atoms(
         numbers=atoms_r.numbers[perm],
@@ -314,7 +316,7 @@ def test_pattern_can_match_system_graph_mode_prefilter() -> None:
     )
 
     # Different atom count rejected immediately.
-    atoms5 = sys6.to_ase(exclude_bond_attibutes=True, exclude_energetics=True)[
+    atoms5 = sys6.to_ase(exclude_bond_attributes=True, exclude_energetics=True)[
         :5
     ]
     atoms5.info.pop("is_outer", None)
@@ -332,7 +334,9 @@ def test_pattern_can_match_system_graph_mode_prefilter() -> None:
     )
 
     # Different element composition with same atom count rejected.
-    atoms_au = sys6.to_ase(exclude_bond_attibutes=True, exclude_energetics=True)
+    atoms_au = sys6.to_ase(
+        exclude_bond_attributes=True, exclude_energetics=True
+    )
     atoms_au.numbers[0] = 79  # Au
     sys_au = System.from_ase(
         atoms_au,
@@ -574,9 +578,9 @@ def test_system_mode_with_subgraph_reuse_hybrid(tmp_path: Path) -> None:
 # ----------------------------------------------------------------------
 # 5. Ray integration test for system + graph mode
 # ----------------------------------------------------------------------
-def test_system_mode_ray_otfkmc_integration(tmp_path: Path) -> None:
+def test_system_mode_ray_daemon_otfkmc_integration(tmp_path: Path) -> None:
     ray = pytest.importorskip("ray")
-    from rxnetgen.runner.ray.otfkmc import RayOTFKMC
+    from rxnetgen.runner import OTFKMC
 
     cfg = _make_config(
         tmp_path,
@@ -587,13 +591,14 @@ def test_system_mode_ray_otfkmc_integration(tmp_path: Path) -> None:
         maxtry=1,
         max_steps=1,
     )
-    # Pre-seed the network before starting RayOTFKMC with restart=True.
+    cfg.parallel_workers = 1
+    # Pre-seed the network before OTFKMC(parallel="ray", restart=True).
     seed_net = ReactionNetwork.from_config(cfg, restart=False)
     _seed_full_system_event(cfg, seed_net)
     seed_net.persistence()
 
     cfg.restart = True
-    runner = RayOTFKMC(config=cfg)
+    runner = OTFKMC(config=cfg)
     try:
         runner.run()
         assert runner.istep == 1

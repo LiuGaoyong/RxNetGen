@@ -1,5 +1,5 @@
 # ruff: noqa: D100, D101, D102, D103, D104
-"""Regression tests for Batch 1 (engineering) and Batch 3 (algorithmic) opts."""
+"""Tests for in-memory vibrations, matching prefilters, and local banks."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from rxnetgen.network._attempt import (
 )
 from rxnetgen.network._recorder import OldNewRecorder4Confidence
 from rxnetgen.network._scheduler import Scheduler
-from rxnetgen.parallel._base import pin_worker_threads
+from rxnetgen.parallel import pin_worker_threads
 from rxnetgen.reaction import ApplyPayload, Reaction
 from rxnetgen.runner.common import _helper
 from rxnetgen.utils import asetools
@@ -44,7 +44,7 @@ from rxnetgen.utils import asetools
 DATA = Path(__file__).parent.parent / "data"
 
 
-def _legacy_ase_vib(atoms: Atoms, calc, ignore_fqmin: float = 10.0):
+def _reference_ase_vib(atoms: Atoms, calc, ignore_fqmin: float = 10.0):
     a = atoms.copy()
     a.calc = calc
     a.calc.reset()
@@ -55,7 +55,6 @@ def _legacy_ase_vib(atoms: Atoms, calc, ignore_fqmin: float = 10.0):
     eng, modes = vd.get_energies_and_modes(all_atoms=True)
     freq = np.asarray(eng / invcm, dtype=complex)
     freq = np.real(freq) - np.imag(freq)
-    freq[np.abs(freq) < abs(ignore_fqmin)] = 1e-5
     return freq, modes
 
 
@@ -65,14 +64,14 @@ def test_in_memory_call_vib_matches_ase_vibrations_and_zero_extra_eq_call() -> (
     # 1. Gas molecule (no constraints)
     h2o = molecule("H2O")
     h2o.center(vacuum=6.0)
-    f_ref_gas, _ = _legacy_ase_vib(h2o, EMT(), ignore_fqmin=10.0)
+    f_ref_gas, _ = _reference_ase_vib(h2o, EMT(), ignore_fqmin=10.0)
     f_mem_gas, _ = asetools.call_vib(h2o.copy(), EMT(), ignore_fqmin=10.0)
     np.testing.assert_allclose(f_mem_gas, f_ref_gas, atol=1e-10)
 
     # 2. Constrained Cu cluster (FixAtoms)
     atoms = Octahedron("Cu", length=3, cutoff=1)
     atoms.set_constraint(FixAtoms(indices=list(range(8))))  # 5 free atoms
-    f_ref, _ = _legacy_ase_vib(atoms, EMT(), ignore_fqmin=10.0)
+    f_ref, _ = _reference_ase_vib(atoms, EMT(), ignore_fqmin=10.0)
     calc = EMT()
     with asetools._count_calculator_calls(calc) as calls:
         f_mem, modes = asetools.call_vib(atoms.copy(), calc, ignore_fqmin=10.0)
@@ -156,15 +155,23 @@ def test_downhill_kick_orients_away_from_reactant_first(monkeypatch) -> None:
         forces=np.zeros((len(p_atoms), 3)),
     )
     r_atoms = r.to_ase()
+    r_atoms.calc = SPC(
+        r_atoms,
+        energy=float(r.energy),
+        forces=np.zeros((len(r_atoms), 3)),
+    )
 
     opt_calls = 0
+    kick_dots: list[float] = []
 
     def fake_opt(*, atoms, **kw):
         nonlocal opt_calls
         opt_calls += 1
         delta = atoms.positions - ts_atoms.positions
+        dot_val = float(np.dot(delta.ravel(), disp_ts.ravel()))
+        kick_dots.append(dot_val)
         # Moving along +disp_ts leads to P; moving along -disp_ts returns to R
-        if float(np.dot(delta.ravel(), disp_ts.ravel())) > 0.0:
+        if dot_val > 0.0:
             return [p_atoms], True
         return [r_atoms], True
 
@@ -214,8 +221,9 @@ def test_downhill_kick_orients_away_from_reactant_first(monkeypatch) -> None:
         allow_network_read=False,
     )
     assert isinstance(detail.event_or_msg, Reaction)
-    # Because anti_mode was flipped away from R, P was reached on the 1st try!
-    assert opt_calls == 1
+    # Mandatory bidirectional quench runs both ends; 1st end went away from R!
+    assert opt_calls == 2
+    assert kick_dots[0] > 0.0 and kick_dots[1] < 0.0
 
 
 def test_matching_prefilter_dedup_cache_and_ts_free_apply(
@@ -459,10 +467,29 @@ def test_pre_ts_vib_dedup_fallback_and_audit(monkeypatch) -> None:
             )
         ),
     )
+    r_atoms = r.to_ase()
+    r_atoms.calc = SPC(
+        r_atoms,
+        energy=float(r.energy),
+        forces=np.zeros((len(r_atoms), 3)),
+    )
     monkeypatch.setattr(
         asetools,
         "call_optimization",
-        lambda **kw: ([p_atoms], True),
+        lambda *, atoms, **kw: (
+            (
+                [p_atoms]
+                if float(
+                    np.dot(
+                        (atoms.positions - ts_atoms.positions).ravel(),
+                        fake_mode.ravel(),
+                    )
+                )
+                >= 0.0
+                else [r_atoms]
+            ),
+            True,
+        ),
     )
 
     # 1. Normal step: matches known SP & downhill P -> skips BOTH TS and P vib!

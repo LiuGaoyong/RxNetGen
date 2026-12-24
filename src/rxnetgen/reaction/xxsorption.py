@@ -1,3 +1,8 @@
+"""Barrierless and activated gas-surface adsorption/desorption events."""
+
+from __future__ import annotations
+
+import math
 from typing import Any, Self, override
 
 import numpy as np
@@ -5,9 +10,9 @@ from ase import Atoms
 from ase.data import atomic_masses as MASS
 from ase.units import _amu as atomic_mass_unit
 from ase.units import _e as electron_charge
-from pydantic import PositiveFloat, model_validator
-
 from graphatoms.geometry import adsorption_contact_area
+from graphatoms.system import Gas
+from pydantic import PositiveFloat, model_validator
 
 from rxnetgen.reaction._event import (
     EventBase,
@@ -16,21 +21,149 @@ from rxnetgen.reaction._event import (
     kB,
 )
 
+__all__ = [
+    "STANDARD_PRESSURE_PA",
+    "ActivatedAdsorption",
+    "Adsorption",
+    "Desorption",
+    "_gas_ideal_free_energy",
+]
+
+STANDARD_PRESSURE_PA = 101325.0
+
+
+def _infer_gas_geometry(atoms: Atoms) -> str:
+    """Infer ASE ``IdealGasThermo`` geometry label for a gas species."""
+    if len(atoms) == 1:
+        return "monatomic"
+    if len(atoms) == 2:
+        return "linear"
+    inertias = np.sort(np.asarray(atoms.get_moments_of_inertia(), dtype=float))
+    if inertias[2] <= 1e-12:
+        return "monatomic"
+    if inertias[0] / inertias[2] < 1e-4:
+        return "linear"
+    return "nonlinear"
+
+
+def _gas_ideal_free_energy(
+    gas: Gas,
+    *,
+    temperature: float,
+    pressure: float,
+    fqmin: float = 30.0,
+    include_vibrations: bool = True,
+) -> float:
+    """Return gas-phase Gibbs free energy ``G_gas(T, P)`` in eV.
+
+    When ``include_vibrations=True`` and ``gas.frequencies`` is populated,
+    delegates to ``gas.get_free_energy(..., low_freq_treatment='clamp')``.
+    Otherwise computes the exact closed-form ideal-gas electronic +
+    translational + rotational + spin Gibbs free energy (matching ASE
+    ``IdealGasThermo`` without requiring vibrational modes) so gas-phase
+    entropy is always preserved even under ``prefactor_mode='fixed'`` or
+    ``check_frequency=False``.
+    """
+    if include_vibrations and gas.frequencies is not None:
+        return float(
+            gas.get_free_energy(
+                fqmin=fqmin,
+                temp=temperature,
+                pressure=pressure,
+                low_freq_treatment="clamp",
+            )
+        )
+    if gas.energy is None:
+        raise ValueError("Gas electronic energy must be populated.")
+    from ase.units import _hplanck
+
+    temp = float(temperature)
+    pres = float(pressure)
+    kbt_ev = float(kB) * temp
+    kbt_j = kbt_ev * float(electron_charge)
+    atoms = gas.to_ase(exclude_bond_attributes=True, exclude_energetics=True)
+    geom = _infer_gas_geometry(atoms)
+    sym = max(1, int(getattr(gas, "symmetry_number", 1) or 1))
+    spin = max(0.0, float(getattr(gas, "spin", 0.0) or 0.0))
+
+    # Translational enthalpy (5/2 kBT incl. PV) & Sackur-Tetrode entropy
+    mass_kg = float(np.sum(MASS[gas.numbers])) * float(atomic_mass_unit)
+    q_trans = (kbt_j / pres) * (
+        (2.0 * math.pi * mass_kg * kbt_j) / (float(_hplanck) ** 2)
+    ) ** 1.5
+    h_trans = 2.5 * kbt_ev
+    ts_trans = kbt_ev * (2.5 + math.log(max(q_trans, 1e-300)))
+
+    # Rotational enthalpy & entropy (rigid rotor)
+    h_rot = 0.0
+    ts_rot = 0.0
+    if geom != "monatomic":
+        # Convert ASE moments of inertia (amu * A^2) -> kg * m^2
+        inertias_si = (
+            np.sort(np.asarray(atoms.get_moments_of_inertia(), dtype=float))
+            * float(atomic_mass_unit)
+            * 1e-20
+        )
+        pref = (8.0 * (math.pi**2) * kbt_j) / (float(_hplanck) ** 2)
+        if geom == "linear":
+            i_lin = float(inertias_si[-1])
+            q_rot = (pref * i_lin) / float(sym)
+            h_rot = kbt_ev
+            ts_rot = kbt_ev * (1.0 + math.log(max(q_rot, 1e-300)))
+        else:
+            prod_i = float(inertias_si[0] * inertias_si[1] * inertias_si[2])
+            q_rot = (
+                math.sqrt(math.pi * max(prod_i, 1e-300))
+                * (pref**1.5)
+                / float(sym)
+            )
+            h_rot = 1.5 * kbt_ev
+            ts_rot = kbt_ev * (1.5 + math.log(max(q_rot, 1e-300)))
+
+    # Electronic spin degeneracy
+    ts_elec = kbt_ev * math.log(2.0 * spin + 1.0)
+    return float(
+        float(gas.energy) + h_trans + h_rot - (ts_trans + ts_rot + ts_elec)
+    )
+
+
+def _hertz_knudsen_rate_per_pa(
+    r_clean: Any,
+    p_ads: Any,
+    gas: Gas,
+    temperature: float,
+) -> float:
+    """Return Hertz-Knudsen collision rate per Pascal in ``1 / (s * Pa)``."""
+    kbt_j = float(kB) * float(temperature) * float(electron_charge)
+    mass_kg = float(np.sum(MASS[gas.numbers])) * float(atomic_mass_unit)
+    area_m2 = abs(float(adsorption_contact_area(r_clean, p_ads, gas))) * 1e-20
+    sticking = gas.sticking
+    if sticking is None:
+        raise ValueError("The sticking coefficient must be not None.")
+    return (
+        float(sticking) * area_m2 / math.sqrt(2.0 * math.pi * mass_kg * kbt_j)
+    )
+
 
 class Adsorption(EventBase):
+    """Barrierless gas adsorption onto a surface via collision theory."""
+
     @model_validator(mode="after")
     def __check_something(self) -> Self:
-        assert self.G is not None, "The gas must be not None."
-        assert self.T is None, "The transition state must be None."
-        assert len(self.P) == len(self.R) + len(self.G), (
-            "The product state must be the sum of the "  #
-            "reactant state and the gas molecule."
-        )
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
+        if self.T is not None:
+            raise ValueError("The transition state must be None.")
+        if len(self.P) != len(self.R) + len(self.G):
+            raise ValueError(
+                "The product state must be the sum of the "
+                "reactant state and the gas molecule."
+            )
         return self
 
     @property
     @override
-    def reversed(self) -> "Desorption":
+    def reversed(self) -> Desorption:
         return Desorption(
             R=self.P,
             G=self.G,
@@ -52,100 +185,92 @@ class Adsorption(EventBase):
         )
 
     @override
-    def get_Ea(self, *args, **kwargs) -> float:  # type: ignore
-        """The adsorption reaction does not have an activation energy.
-
-        Returns:
-            np.inf
-        """
-        return np.inf
+    def get_Ea(self, *args: Any, **kwargs: Any) -> float:  # type: ignore[override]
+        """Barrierless adsorption has no harmonic activation barrier."""
+        del args, kwargs
+        return float(np.inf)
 
     @override
     def get_dE(
         self,
         temperature: PositiveFloat = 300.0,
-        *args,
-        pressure: PositiveFloat = 101325.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
         fqmin: PositiveFloat = 30.0,
         prefactor_mode: str = "harmonic_tst",
         **kwargs: Any,
     ) -> float:
-        """Get the change in energy (in eV) of the adsorption reaction."""
-        assert self.G is not None, "The gas must be not None."
+        """Return adsorption Gibbs free-energy change ``dG_ads(T, P)`` in eV."""
+        del args, kwargs
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
         pmode = str(prefactor_mode).lower()
-        if pmode == "fixed" or (
+        use_fixed = pmode == "fixed" or (
             pmode == "lazy_harmonic"
             and (self.P.frequencies is None or self.R.frequencies is None)
-        ):
-            assert (
-                self.P.energy is not None
-                and self.R.energy is not None
-                and self.G.energy is not None
-            )
-            return (
-                float(self.P.energy)
-                - float(self.R.energy)
-                - float(self.G.energy)
-            )
-        e_P = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_G = self.G.get_free_energy(
-            fqmin=fqmin,
-            temp=temperature,
-            pressure=pressure,
         )
-        return e_P - e_R - e_G
+        if use_fixed:
+            if (
+                self.P.energy is None
+                or self.R.energy is None
+                or self.G.energy is None
+            ):
+                raise ValueError("Electronic energies must be populated.")
+            g_gas = _gas_ideal_free_energy(
+                self.G,
+                temperature=float(temperature),
+                pressure=float(pressure),
+                fqmin=float(fqmin),
+                include_vibrations=False,
+            )
+            return float(self.P.energy) - float(self.R.energy) - g_gas
+        e_p = self.P.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_g = _gas_ideal_free_energy(
+            self.G,
+            temperature=float(temperature),
+            pressure=float(pressure),
+            fqmin=float(fqmin),
+            include_vibrations=True,
+        )
+        return float(e_p - e_r - e_g)
 
     @override
-    def get_rate(self, temperature: PositiveFloat = 300.0, *a, **kw) -> float:
-        """Get the rate (in 1/s) of the adsorption event by collision theory.
-
-        Args:
-            temperature (float, optional):
-                a temperature given in Kelvin. Defaults to 300.0.
-
-        Returns:
-            float: the rate in 1/s.
-
-        Ref: Dominic R. Alfonso; Kinetic Monte Carlo Simul-
-            ation of CO Adsorption on Sulfur-Covered Pd(100).
-            J. Phys. Chem. A  2014, 118, 7306-7313.
-        Eq:
-                          S*A
-            rate = -------------------
-                    sqrt(2*pi*m*kB*T)
-        """
-        # for Oxygen gas
-        # A=4,P=1atm,T=300K --> rate=1.09e8
-        assert self.G is not None, "The gas must be not None."
-        kBT = kB * temperature  # energy in eV
-        kBT *= electron_charge  # Convert to J
-        m = np.sum(MASS[self.G.numbers])
-        m *= atomic_mass_unit  # Convert amu to kg
-        A = abs(float(adsorption_contact_area(self.R, self.P, self.G)))
-        A *= 1e-20  # Convert Å^2 to m^2
-
-        sticking = self.G.sticking
-        assert sticking is not None, (
-            "The sticking coefficient must be not None."
+    def get_rate(
+        self, temperature: PositiveFloat = 300.0, *a: Any, **kw: Any
+    ) -> float:
+        """Return collision-theory adsorption rate per Pascal (1 / (s * Pa))."""
+        del a, kw
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
+        return _hertz_knudsen_rate_per_pa(
+            self.R, self.P, self.G, float(temperature)
         )
-        return (sticking * A) / np.sqrt(2 * np.pi * m * kBT)
 
 
 class Desorption(EventBase):
+    """Barrierless desorption obeying strict microscopic reversibility."""
+
     @model_validator(mode="after")
     def __check_something(self) -> Self:
-        assert self.G is not None, "The gas must be not None."
-        assert self.T is None, "The transition state must be None."
-        assert len(self.R) == len(self.P) + len(self.G), (
-            "The reactant state must be the sum of the "  #
-            "product state and the gas molecule."
-        )
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
+        if self.T is not None:
+            raise ValueError("The transition state must be None.")
+        if len(self.R) != len(self.P) + len(self.G):
+            raise ValueError(
+                "The reactant state must be the sum of the "
+                "product state and the gas molecule."
+            )
         return self
 
     @property
     @override
-    def reversed(self) -> "Adsorption":
+    def reversed(self) -> Adsorption:
         return Adsorption(
             R=self.P,
             G=self.G,
@@ -169,70 +294,273 @@ class Desorption(EventBase):
         )
 
     @override
-    def get_Ea(self, *args, **kwargs) -> float:  # type: ignore
-        """Get the activation energy (in eV) of the desorption event.
-
-        For barrierless adsorption, the desorption barrier equals the
-        desorption free-energy change ``E(P) + E(G) - E(R)``.
-        """
+    def get_Ea(self, *args: Any, **kwargs: Any) -> float:  # type: ignore[override]
+        """Desorption barrier equals desorption free-energy change."""
         return self.get_dE(*args, **kwargs)
 
     @override
     def get_dE(
         self,
         temperature: PositiveFloat = 300.0,
-        *args,
-        pressure: PositiveFloat = 101325.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
         fqmin: PositiveFloat = 30.0,
         prefactor_mode: str = "harmonic_tst",
-        **kwargs,
+        **kwargs: Any,
     ) -> float:
-        assert self.G is not None, "The gas must be not None."
+        """Return desorption Gibbs free-energy change ``dG_des(T, P)`` in eV."""
+        del args, kwargs
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
         pmode = str(prefactor_mode).lower()
-        if pmode == "fixed" or (
+        use_fixed = pmode == "fixed" or (
             pmode == "lazy_harmonic"
             and (self.P.frequencies is None or self.R.frequencies is None)
-        ):
-            assert (
-                self.P.energy is not None
-                and self.R.energy is not None
-                and self.G.energy is not None
-            )
-            return (
-                float(self.P.energy)
-                + float(self.G.energy)
-                - float(self.R.energy)
-            )
-        e_P = self.P.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_R = self.R.get_free_energy(fqmin=fqmin, temp=temperature)
-        e_G = self.G.get_free_energy(
-            fqmin=fqmin,
-            temp=temperature,
-            pressure=pressure,
         )
-        return e_P + e_G - e_R
+        if use_fixed:
+            if (
+                self.P.energy is None
+                or self.R.energy is None
+                or self.G.energy is None
+            ):
+                raise ValueError("Electronic energies must be populated.")
+            g_gas = _gas_ideal_free_energy(
+                self.G,
+                temperature=float(temperature),
+                pressure=float(pressure),
+                fqmin=float(fqmin),
+                include_vibrations=False,
+            )
+            return float(self.P.energy) + g_gas - float(self.R.energy)
+        e_p = self.P.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_g = _gas_ideal_free_energy(
+            self.G,
+            temperature=float(temperature),
+            pressure=float(pressure),
+            fqmin=float(fqmin),
+            include_vibrations=True,
+        )
+        return float(e_p + e_g - e_r)
 
     @override
     def get_rate(
         self,
         temperature: PositiveFloat = 300.0,
-        *args,
-        pressure: PositiveFloat = 101325.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
         fqmin: PositiveFloat = 30.0,
         prefactor_mode: str = "harmonic_tst",
         default_prefactor: PositiveFloat = 1e13,
-        **kwargs,
+        **kwargs: Any,
     ) -> float:
-        """Get the rate of the desorption event."""
-        assert self.G is not None, "The gas must be not None."
-        pmode = str(prefactor_mode).lower()
-        eff_mode = "harmonic_tst" if pmode == "vineyard" else pmode
-        return super().get_rate(
-            temperature,
-            *args,
+        """Return detailed-balance desorption rate constant in ``1/s``.
+
+        Computes the exact statistical-mechanics rate
+        ``k_des(T) = (S A P^0 / sqrt(2 pi m k_B T)) * exp(-dG^0_des / (k_B T))``
+        which is strictly invariant to ``P^0`` and satisfies
+        ``k_ads(T, P) / k_des(T) == K_eq(T, P)`` for all ``T, P, S``.
+        """
+        del args, default_prefactor, kwargs
+        if self.G is None:
+            raise ValueError("The gas must be not None.")
+        temp = float(temperature)
+        p_ref = float(pressure)
+        k_ads_per_pa = _hertz_knudsen_rate_per_pa(self.P, self.R, self.G, temp)
+        dg_des_std = self.get_dE(
+            temp,
+            pressure=p_ref,
             fqmin=fqmin,
-            pressure=pressure,
-            prefactor_mode=eff_mode,
-            default_prefactor=default_prefactor,
-            **kwargs,
+            prefactor_mode=prefactor_mode,
         )
+        if abs(dg_des_std) > 80.0:
+            raise ValueError(
+                f"Desorption free energy is too large: dG={dg_des_std:.2f}eV"
+            )
+        exponent = float(
+            np.clip(-dg_des_std / (float(kB) * temp), -700.0, 80.0)
+        )
+        return float(k_ads_per_pa * p_ref * math.exp(exponent))
+
+
+class ActivatedAdsorption(EventBase):
+    """Activated (e.g. dissociative) gas adsorption over a transition state."""
+
+    @model_validator(mode="after")
+    def __check_something(self) -> Self:
+        if self.G is None:
+            raise ValueError("ActivatedAdsorption requires gas G.")
+        if self.T is None:
+            raise ValueError("ActivatedAdsorption requires transition state T.")
+        if len(self.P) != len(self.R) + len(self.G):
+            raise ValueError(
+                "ActivatedAdsorption requires len(P) == len(R) + len(G)."
+            )
+        if len(self.T) != len(self.P):
+            raise ValueError("ActivatedAdsorption requires len(T) == len(P).")
+        return self
+
+    @property
+    @override
+    def reversed(self) -> Any:
+        from rxnetgen.reaction.reaction import ReactionER
+
+        return ReactionER(
+            R=self.P,
+            G=self.G,
+            T=self.T,
+            P=self.R,
+            check_frequency=self.check_frequency,
+        )
+
+    @override
+    def apply_once(
+        self,
+        atoms: Atoms,
+        matched_indxs: list[int] | np.ndarray,
+        info: dict[str, Any] | None = None,
+    ) -> tuple[Atoms, float]:
+        """Apply activated adsorption geometry change once."""
+        return apply_adsorption_once(
+            self.R, self.P, atoms, matched_indxs, info=info
+        )
+
+    @override
+    def get_Ea(
+        self,
+        temperature: PositiveFloat = 300.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
+        fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
+        **kwargs: Any,
+    ) -> float:
+        """Return standard activation free energy ``G(T)-G(R)-G(G)``."""
+        del args, kwargs
+        if self.T is None or self.G is None:
+            raise ValueError("ActivatedAdsorption requires T and G.")
+        pmode = str(prefactor_mode).lower()
+        use_fixed = pmode == "fixed" or (
+            pmode == "lazy_harmonic"
+            and (self.T.frequencies is None or self.R.frequencies is None)
+        )
+        if use_fixed:
+            if (
+                self.T.energy is None
+                or self.R.energy is None
+                or self.G.energy is None
+            ):
+                raise ValueError("Electronic energies must be populated.")
+            g_gas = _gas_ideal_free_energy(
+                self.G,
+                temperature=float(temperature),
+                pressure=float(pressure),
+                fqmin=float(fqmin),
+                include_vibrations=False,
+            )
+            return float(self.T.energy) - float(self.R.energy) - g_gas
+        e_t = self.T.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_g = _gas_ideal_free_energy(
+            self.G,
+            temperature=float(temperature),
+            pressure=float(pressure),
+            fqmin=float(fqmin),
+            include_vibrations=True,
+        )
+        return float(e_t - e_r - e_g)
+
+    @override
+    def get_dE(
+        self,
+        temperature: PositiveFloat = 300.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
+        fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
+        **kwargs: Any,
+    ) -> float:
+        """Return Gibbs free-energy change ``G(P) - G(R) - G(G)``."""
+        del args, kwargs
+        if self.G is None:
+            raise ValueError("ActivatedAdsorption requires G.")
+        pmode = str(prefactor_mode).lower()
+        use_fixed = pmode == "fixed" or (
+            pmode == "lazy_harmonic"
+            and (self.P.frequencies is None or self.R.frequencies is None)
+        )
+        if use_fixed:
+            if (
+                self.P.energy is None
+                or self.R.energy is None
+                or self.G.energy is None
+            ):
+                raise ValueError("Electronic energies must be populated.")
+            g_gas = _gas_ideal_free_energy(
+                self.G,
+                temperature=float(temperature),
+                pressure=float(pressure),
+                fqmin=float(fqmin),
+                include_vibrations=False,
+            )
+            return float(self.P.energy) - float(self.R.energy) - g_gas
+        e_p = self.P.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_r = self.R.get_free_energy(
+            fqmin=fqmin, temp=temperature, low_freq_treatment="clamp"
+        )
+        e_g = _gas_ideal_free_energy(
+            self.G,
+            temperature=float(temperature),
+            pressure=float(pressure),
+            fqmin=float(fqmin),
+            include_vibrations=True,
+        )
+        return float(e_p - e_r - e_g)
+
+    @override
+    def get_rate(
+        self,
+        temperature: PositiveFloat = 300.0,
+        *args: Any,
+        pressure: PositiveFloat = STANDARD_PRESSURE_PA,
+        fqmin: PositiveFloat = 30.0,
+        prefactor_mode: str = "harmonic_tst",
+        default_prefactor: PositiveFloat = 1e13,
+        tunneling_mode: str = "none",
+        **kwargs: Any,
+    ) -> float:
+        """Return activated adsorption rate per Pascal in ``1 / (s * Pa)``."""
+        del args, kwargs
+        temp = float(temperature)
+        p_ref = float(pressure)
+        dg_ts = self.get_Ea(
+            temp,
+            pressure=p_ref,
+            fqmin=fqmin,
+            prefactor_mode=prefactor_mode,
+        )
+        if abs(dg_ts) > 80.0:
+            raise ValueError(
+                f"The activation energy is too large. Ea={dg_ts:.2f}eV"
+            )
+        pmode = str(prefactor_mode).lower()
+        missing = self.R.frequencies is None or (
+            self.T is not None and self.T.frequencies is None
+        )
+        if pmode == "fixed" or (pmode == "lazy_harmonic" and missing):
+            prefactor = float(default_prefactor)
+        else:
+            prefactor = self._get_kBT_h(temp)
+        kappa = self.get_tunneling_kappa(temp, tunneling_mode=tunneling_mode)
+        exponent = float(np.clip(-dg_ts / (float(kB) * temp), -700.0, 80.0))
+        return float((kappa * prefactor / p_ref) * math.exp(exponent))

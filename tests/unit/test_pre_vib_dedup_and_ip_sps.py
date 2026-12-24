@@ -103,7 +103,7 @@ def test_deterministic_seed_and_masked_displacement() -> None:
         np.testing.assert_array_equal(d1[cluster.idx_fix], 0.0)
 
 
-def test_downhill_kick_fix_and_pre_product_vib_dedup(monkeypatch) -> None:
+def test_downhill_kick_direction_and_pre_product_vib_dedup(monkeypatch) -> None:
     """Verify normalized downhill kick and skipping product vib on known."""
     d = DATA / "for-match"
     r = SysGraph.read_npz(d / "minima" / "Pd236" / "1824a8.npz")
@@ -194,9 +194,19 @@ def test_downhill_kick_fix_and_pre_product_vib_dedup(monkeypatch) -> None:
             fake_modes,
         )
 
+    r_atoms = r.to_ase()
+    r_atoms.calc = SPC(
+        r_atoms,
+        energy=float(r.energy),
+        forces=np.zeros((len(r_atoms), 3)),
+    )
+
     def fake_call_opt(*, atoms, **kw):
-        kick_vectors.append(atoms.positions - ts_atoms.positions)
-        return [p_atoms], True
+        delta = atoms.positions - ts_atoms.positions
+        kick_vectors.append(delta)
+        if float(np.dot(delta.ravel(), fake_mode.ravel())) >= 0.0:
+            return [p_atoms], True
+        return [r_atoms], True
 
     monkeypatch.setattr(_helper, "get_calculator", fake_get_calculator)
     monkeypatch.setattr(
@@ -218,10 +228,11 @@ def test_downhill_kick_fix_and_pre_product_vib_dedup(monkeypatch) -> None:
     assert detail_known.matched_event_hash == rxn_simp.hash
     # Only TS vibration ran; product vibration was skipped!
     assert vib_calls == ["ts"]
-    # Verify normalized kick vector equals exact direction & magnitude 0.15 A
-    assert len(kick_vectors) == 1
+    # Verify bidirectional quench kicks along +0.15 and -0.15 * mode_unit
+    assert len(kick_vectors) == 2
     expected_kick = (fake_mode / np.linalg.norm(fake_mode)) * 0.15
     np.testing.assert_allclose(kick_vectors[0], expected_kick, atol=1e-12)
+    np.testing.assert_allclose(kick_vectors[1], -expected_kick, atol=1e-12)
 
     # 2. If energy differs beyond pre_vib_energy_tol -> MUST NOT skip P vib!
     vib_calls.clear()

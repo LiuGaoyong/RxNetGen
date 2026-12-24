@@ -142,8 +142,9 @@ def compute_event_fingerprint(
     e_r_f, e_p_f = float(e_r), float(e_p)
     dE_sym = abs(e_p_f - e_r_f)
     ea_sym: float | None = None
-    if t is not None and getattr(t, "energy", None) is not None:
-        ea_sym = float(t.energy) - min(e_r_f, e_p_f)
+    e_t = getattr(t, "energy", None) if t is not None else None
+    if e_t is not None:
+        ea_sym = float(e_t) - min(e_r_f, e_p_f)
     return KnownEventFingerprint(
         event_hash=event_hash,
         dE_elec=dE_sym,
@@ -169,13 +170,21 @@ def derive_attempt_seed(
 def compute_dimer_mask(graph: SysGraph) -> np.ndarray:
     """Return the boolean atom mask moved during dimer searches.
 
-    Excludes fixed atoms and their 1-hop graph neighbors so fixed bonds are not
-    distorted by initial displacements or dimer translations.
+    Excludes fixed atoms and fixed-adjacent substrate boundary atoms so fixed
+    substrate bonds are not distorted, while keeping free adsorbate atoms
+    (``is_adsorbate == True`` and not fixed) active even when bonded directly
+    to a fixed rigid substrate.
     """
     mask: np.ndarray = np.ones(graph.natoms, dtype=bool)
     if len(graph.idx_fix) != 0:
         graph_dist = graph.get_hop_distance(graph.idx_fix)
         mask[graph_dist <= 1] = False
+        is_ads = getattr(graph, "is_adsorbate", None)
+        if is_ads is not None and len(is_ads) == graph.natoms:
+            is_fix = np.zeros(graph.natoms, dtype=bool)
+            is_fix[np.asarray(graph.idx_fix, dtype=int)] = True
+            ads_free = np.asarray(is_ads, dtype=bool) & (~is_fix)
+            mask[ads_free] = True
     return mask
 
 
@@ -218,9 +227,20 @@ def compute_vib_indices(
             idx = np.flatnonzero(non_fix)
             return idx if len(idx) > 0 else None
         pos = np.asarray(graph.positions, dtype=float)
-        # Minimum Euclidean distance to any core atom (cluster is unwrapped).
-        diff = pos[:, None, :] - pos[None, core, :]
-        min_dist = np.min(np.linalg.norm(diff, axis=2), axis=1)
+        if bool(getattr(graph, "is_periodic", False)):
+            from ase.geometry import find_mic
+
+            min_dist = np.full(len(pos), np.inf, dtype=float)
+            for c_idx in core.tolist():
+                _, d_mic = find_mic(
+                    pos - pos[int(c_idx)],
+                    graph.ase_cell,
+                    pbc=graph.ase_pbc,  # type: ignore[arg-type]
+                )
+                min_dist = np.minimum(min_dist, np.asarray(d_mic, dtype=float))
+        else:
+            diff = pos[:, None, :] - pos[None, core, :]
+            min_dist = np.min(np.linalg.norm(diff, axis=2), axis=1)
         selected = non_fix & (min_dist <= radius)
         # Always include core and adsorbate atoms that are not fixed.
         selected[core] = non_fix[core]

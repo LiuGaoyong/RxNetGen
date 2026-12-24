@@ -162,7 +162,7 @@ def test_incremental_kmc_60_step_exact_equivalence() -> None:
 
     for step in range(60):
         cur_atoms = sys_inc.to_ase(
-            exclude_energetics=True, exclude_bond_attibutes=True
+            exclude_energetics=True, exclude_bond_attributes=True
         )
         sys_ref = System.from_ase(
             atoms=cur_atoms,
@@ -294,7 +294,7 @@ def test_frequency_free_events_and_apply_payload_immutability() -> None:
     assert des.get_rate(300.0, prefactor_mode="fixed") > 0.0
 
     host = pay_hop.R.to_ase(
-        exclude_energetics=True, exclude_bond_attibutes=True
+        exclude_energetics=True, exclude_bond_attributes=True
     )
     host.info = {"is_outer": np.ones(len(host), dtype=bool), "tag": "caller"}
     row = np.arange(len(pay_hop.R), dtype=np.int32)

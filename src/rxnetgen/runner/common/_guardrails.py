@@ -41,21 +41,43 @@ def best_match_rmsd(
     payload: ApplyPayload | EventBase,
     match_mode: np.ndarray,
 ) -> tuple[np.ndarray, float]:
-    """Return ``(best_row, min_rmsd)`` over ``match_mode`` via Kabsch fit."""
+    """Return ``(best_row, min_rmsd)`` over ``match_mode`` via Kabsch."""
     arr = np.asarray(match_mode, dtype=int)
     pos_sys_all = (
         np.asarray(system.positions, dtype=float)
         if isinstance(system, System)
         else np.asarray(system.get_positions(), dtype=float)
     )
-    pos_r = np.asarray(payload.R.positions, dtype=float)
+    tree = _pattern_spanning_edges(payload.R)
+    pos_r = (
+        _unwrap_coords_along_tree(
+            payload.R.positions, tree, payload.R.ase_cell, payload.R.ase_pbc
+        )
+        if payload.R.is_periodic
+        else np.asarray(payload.R.positions, dtype=float)
+    )
+    if isinstance(system, System):
+        use_sys_pbc = bool(system.is_periodic)
+        sys_cell: Any = system.ase_cell if use_sys_pbc else None
+        sys_pbc: Any = system.ase_pbc if use_sys_pbc else False
+    else:
+        use_sys_pbc = bool(np.any(np.asarray(system.pbc, dtype=bool)))
+        sys_cell = system.cell
+        sys_pbc = system.pbc
     n_r = len(payload.R)
     rows = arr.reshape(1, -1) if arr.ndim == 1 else arr
     best_row = rows[0]
     best_val = float("inf")
     for row in rows:
         sys_idx = _match_row_to_sys_indices(row, n_r)
-        _, _, rmsd = kabsch(A=pos_r, B=pos_sys_all[sys_idx])
+        pos_sys = (
+            _unwrap_coords_along_tree(
+                pos_sys_all[sys_idx], tree, sys_cell, sys_pbc
+            )
+            if use_sys_pbc
+            else pos_sys_all[sys_idx]
+        )
+        _, _, rmsd = kabsch(A=pos_r, B=pos_sys)
         if float(rmsd) < best_val:
             best_val = float(rmsd)
             best_row = row

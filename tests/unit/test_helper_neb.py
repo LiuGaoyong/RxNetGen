@@ -66,7 +66,7 @@ def bulk_cluster(config: Config) -> Cluster:
 
 def test_helper_neb_bulk(config: Config, bulk_cluster: Cluster) -> None:
     atoms = bulk_cluster.to_ase(
-        exclude_bond_attibutes=True,
+        exclude_bond_attributes=True,
         exclude_energetics=True,
     ).copy()
     index = int(np.unique(bulk_cluster.idx_core)[0])

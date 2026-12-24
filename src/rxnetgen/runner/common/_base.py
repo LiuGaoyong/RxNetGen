@@ -29,7 +29,12 @@ from rxnetgen.config import (
 from rxnetgen.config.atoms import AseReadAtomsConfig
 from rxnetgen.network import ReactionNetwork
 from rxnetgen.network._equivalence import EquivalenceRegistry
-from rxnetgen.parallel import get_executor
+from rxnetgen.parallel import get_executor, resolve_rxnetgen_parallel
+from rxnetgen.runner.common._substrate import (
+    apply_substrate_policy_to_graph,
+    resolve_substrate_policy,
+    strip_all_fixed_for_graphatoms,
+)
 from graphatoms.system import Cluster, Gas, System
 from graphatoms.utils.bytestool import atomic_write_text
 from graphatoms.utils.parser import hydra_parse
@@ -158,13 +163,17 @@ def parse_system(
         try:
             result: System = hydra_parse(config.system, System)
         except Exception:
-            atoms = hydra_parse(config.system, Atoms)
+            atoms = strip_all_fixed_for_graphatoms(
+                hydra_parse(config.system, Atoms)
+            )
             result = System.from_ase(
                 atoms=atoms,
                 parse_bonds=config.bonds,  # type: ignore
                 parse_atoms_is_outer_or_not=True,
             )
-        if config.system.get("attach_is_adsorbate", True):
+        if config.system.get("attach_is_adsorbate", True) and (
+            result.is_adsorbate is None
+        ):
             result = result.model_copy(
                 update=dict(
                     is_adsorbate=np.zeros_like(result.is_outer, dtype=bool)
@@ -173,7 +182,7 @@ def parse_system(
             )
     elif isinstance(inp, Atoms):
         result = System.from_ase(
-            atoms=inp,
+            atoms=strip_all_fixed_for_graphatoms(inp),
             parse_bonds=config.bonds,  # type: ignore
             parse_atoms_is_outer_or_not=True,
         )
@@ -183,6 +192,7 @@ def parse_system(
         raise ValueError(msg)
 
     assert isinstance(result, System)
+    result = apply_substrate_policy_to_graph(config, result)  # type: ignore[assignment]
     assert result.pair is not None
     assert result.is_outer is not None
     logger.info(f"Read the system: {result}")
@@ -350,6 +360,21 @@ class RunnerABC:
                 f"Expected Config or DictConfig, got {type(config)}"
             )
         self.config: Config = config
+        if str(getattr(config, "parallel", "")).lower() in (
+            "dask-mpi",
+            "dask_mpi",
+        ):
+            from arrayff.parallel.backends.dask import bootstrap_dask_mpi
+
+            ncpus_init = max(
+                1, int(getattr(config, "parallel_ncpus_for_tasks", 1))
+            )
+            pin_init = bool(getattr(config, "pin_worker_threads", True))
+            iface_init = getattr(config, "parallel_interface", None)
+            bootstrap_dask_mpi(
+                worker_threads=ncpus_init if pin_init else 1,
+                interface=str(iface_init) if iface_init else None,
+            )
         self.path = Path(config.outputs)
         self.path.mkdir(parents=True, exist_ok=True)
 
@@ -386,6 +411,8 @@ class RunnerABC:
         self.network = ReactionNetwork.from_config(
             self.config, restart=None, remote_mode=False
         )
+        self._substrate_policy = resolve_substrate_policy(self.config)
+        self._substrate_reference: Any = None
         self.gas_number_dct: dict[str, float] = {}
         self.__gas_lst: list[Gas] = []
         self._initialize_gases_and_executor(parallel)
@@ -411,8 +438,19 @@ class RunnerABC:
         self.network.persistence()
 
     def _validate_runner_mode(self, hydracfg: Any) -> str:
-        """Validate ``parallel`` backend and ``run_type`` options."""
-        parallel = str(self.config.parallel).lower()
+        """Validate and auto-resolve ``parallel`` backend and ``run_type``."""
+        raw_pw = int(self.config.parallel_workers)
+        ncpus = max(1, int(getattr(self.config, "parallel_ncpus_for_tasks", 1)))
+        reserve = int(getattr(self.config, "ray_reserve_driver_cpus", -1))
+        parallel, resolved_workers = resolve_rxnetgen_parallel(
+            str(self.config.parallel),
+            parallel_workers=raw_pw,
+            ncpus_for_tasks=ncpus,
+            reserve_driver_cpus=reserve,
+            logger=self.logger,
+        )
+        self._resolved_parallel: str = parallel
+        self._resolved_workers: int = int(resolved_workers)
         if (
             hydracfg is not None
             and hydracfg.mode == "MULTIRUN"
@@ -426,13 +464,6 @@ class RunnerABC:
             )
             self.logger.error(self._reformat_message(msg))
             raise ValueError(msg)
-        if parallel not in ["serial", "multiprocessing", "ray"]:
-            msg = (
-                f"Invalid parallel mode: {parallel}. Please choose one from "
-                "'serial', 'multiprocessing', 'ray'."
-            )
-            self.logger.error(self._reformat_message(msg))
-            raise ValueError(msg)
         if self.config.run_type not in ["otfkmc", "rxngen"]:
             msg = (
                 f"Invalid run_type: {self.config.run_type}. "
@@ -443,8 +474,80 @@ class RunnerABC:
         validate_search_reuse_modes(self.config)
         return parallel
 
+    def _build_worker_pool(self, parallel: str, pworkers: int | None) -> Any:
+        """Create a persistent ``arrayff.parallel`` worker pool."""
+        from arrayff.parallel import (
+            compute_worker_slots,
+            detect_available_cpus,
+            get_worker_pool,
+        )
+        from rxnetgen.runner.common._compute_worker import (
+            RXNETGEN_METHOD_CACHE_SPECS,
+            _RxNetWorkerFactory,
+        )
+
+        # Allow external MPIWorkerPoolSession (from ``rxnetgen.runner:run``)
+        # to inject its rank-0 pool directly without re-entering SPMD dispatch.
+        injected = getattr(self, "_injected_worker_pool", None)
+        if injected is not None:
+            return injected
+
+        ncpus = max(1, int(getattr(self.config, "parallel_ncpus_for_tasks", 1)))
+        pin = bool(getattr(self.config, "pin_worker_threads", True))
+        reserve = int(getattr(self.config, "ray_reserve_driver_cpus", -1))
+        pool_kw: dict[str, Any] = {
+            "worker_threads": ncpus if pin else 1,
+            "method_cache_specs": RXNETGEN_METHOD_CACHE_SPECS,
+        }
+        req_size: int | None = pworkers
+        if parallel == "multiprocessing":
+            total_cpus = detect_available_cpus()
+            if req_size is None:
+                req_size = compute_worker_slots(
+                    total_cpus,
+                    cpus_per_worker=ncpus,
+                    reserve_driver_cpus=reserve,
+                )
+        elif parallel == "ray":
+            ngpus = float(getattr(self.config, "parallel_ngpus_for_tasks", 0.0))
+            pool_kw["cpus_per_worker"] = ncpus
+            if ngpus > 0.0:
+                pool_kw["gpus_per_worker"] = ngpus
+            addr = getattr(self.config, "parallel_address", None)
+            if addr:
+                pool_kw["address"] = str(addr)
+        elif parallel in ("dask", "dask-mpi"):
+            addr = getattr(self.config, "parallel_address", None)
+            sched_file = getattr(self.config, "parallel_scheduler_file", None)
+            iface = getattr(self.config, "parallel_interface", None)
+            if parallel == "dask" and addr:
+                pool_kw["address"] = str(addr)
+            if parallel == "dask" and sched_file:
+                pool_kw["scheduler_file"] = str(sched_file)
+            if iface:
+                pool_kw["interface"] = str(iface)
+            if parallel == "dask-mpi":
+                pool_kw["shutdown_mpi_on_exit"] = True
+        elif parallel == "mpi":
+            from arrayff.parallel import MPIWorkerPoolSession
+
+            self._mpi_session = MPIWorkerPoolSession(
+                _RxNetWorkerFactory(self.config),
+                size=req_size,
+                worker_threads=ncpus if pin else 1,
+                method_cache_specs=RXNETGEN_METHOD_CACHE_SPECS,
+            )
+            pool_or_none = self._mpi_session.__enter__()
+            return pool_or_none
+        return get_worker_pool(
+            _RxNetWorkerFactory(self.config),
+            backend=parallel,
+            size=req_size,
+            **pool_kw,
+        )
+
     def _initialize_gases_and_executor(self, parallel: str) -> None:
-        """Parse gases, create worker executor, and relax uncached gases."""
+        """Parse gases, create worker pool/executor, and relax gases."""
         gas_name_set = sorted(
             set(self.network.metadata.basic.gas_sticking.keys())
             | set(self.config.initial_gas_pressure.keys())
@@ -475,18 +578,12 @@ class RunnerABC:
         self.config.event.gas_sticking = new_gas_sticking_dct
         raw_pw = int(self.config.parallel_workers)
         pworkers: int | None = None if raw_pw <= 0 else raw_pw
-        self.executor = get_executor(
-            backend=parallel,
-            nworkers=pworkers,
-            ncpus_for_tasks=self.config.parallel_ncpus_for_tasks,
-            pin_worker_threads=bool(
-                getattr(self.config, "pin_worker_threads", True)
-            ),
-            worker_config=self.config,
-            reserve_driver_cpus=int(
-                getattr(self.config, "ray_reserve_driver_cpus", -1)
-            ),
-        )
+        self.worker_pool: Any = None
+        if parallel in ("multiprocessing", "ray", "dask", "dask-mpi", "mpi"):
+            self.worker_pool = self._build_worker_pool(parallel, pworkers)
+            self.executor = get_executor(backend="serial")
+        else:
+            self.executor = get_executor(backend="serial")
         self._optimize_missing_gases(parallel, to_opt_gases, cached_gases)
 
         for gas_name, sticking, _, gas_k in parsed_gases:
@@ -507,6 +604,61 @@ class RunnerABC:
         log.info("Update the Configuration of `gas_sticking`.")
         log.info("=" * self._log_length)
 
+    def _optimize_missing_gases_pool(
+        self,
+        to_opt_gases: list[tuple[str, float, Gas, str]],
+        cached_gases: dict[str, Gas],
+        run_vib: bool,
+    ) -> None:
+        """Relax uncached gases concurrently on ``self.worker_pool``."""
+        from ._helper_tasks import HelperOptimizationResult
+
+        pool = self.worker_pool
+        idx = 0
+        try:
+            while idx < len(to_opt_gases) or pool.inflight_count > 0:
+                while idx < len(to_opt_gases) and pool.has_idle:
+                    gas_name, _, gas, _ = to_opt_gases[idx]
+                    idx += 1
+                    pool.submit(
+                        "run_optimization",
+                        gas,
+                        gas_name,
+                        meta=gas_name,
+                        allow_hash_change=False,
+                        allow_not_connected=False,
+                        run_vibration=run_vib,
+                        deep_copy=True,
+                    )
+                if pool.inflight_count == 0:
+                    break
+                for opt_res, meta_name, exc in pool.wait_batch(
+                    max_returns=max(1, pool.inflight_count), timeout=None
+                ):
+                    if exc is not None:
+                        raise RuntimeError(
+                            f"Failed to optimize gas({meta_name}): {exc}"
+                        ) from exc
+                    if not isinstance(opt_res, HelperOptimizationResult):
+                        raise TypeError("Unexpected optimization result.")
+                    gname = str(opt_res.graph_label)
+                    if not isinstance(opt_res.result, Gas):
+                        msg = (
+                            f"Failed to optimize gas({gname}): "
+                            f"{opt_res.message}"
+                        )
+                        self.logger.error(self._reformat_message(msg))
+                        raise ValueError(msg)
+                    cached_gases[gname] = opt_res.result
+                    msg = (
+                        f"Optimized gas({gname}) in "
+                        f"{opt_res.cost_time:.2f} seconds."
+                    )
+                    self.logger.info(self._reformat_message(msg))
+        except Exception:
+            pool.close()
+            raise
+
     def _optimize_missing_gases(
         self,
         parallel: str,
@@ -517,6 +669,11 @@ class RunnerABC:
         run_vib = event_requires_vibration(
             self.config.event
         ) or event_uses_lazy_vibration(self.config.event)
+        if len(to_opt_gases) > 1 and self.worker_pool is not None:
+            self._optimize_missing_gases_pool(
+                to_opt_gases, cached_gases, run_vib
+            )
+            return
         if len(to_opt_gases) > 1 and parallel == "multiprocessing":
             from ._helper_tasks import (
                 HelperOptimizationResult,
@@ -585,7 +742,8 @@ class RunnerABC:
             cached_gases[gas_name] = opt_gas
 
     def _reformat_message(self, msg: str) -> str:
-        return self.network.reformat_message(msg)
+        net = getattr(self, "network", None)
+        return net.reformat_message(msg) if net is not None else msg
 
     @property
     def gas_lst(self) -> list[Gas]:
@@ -616,7 +774,10 @@ class RunnerABC:
         )
 
     def load_gas_number_dct(self) -> None:
-        """Load the gas number dct from file."""
+        """Load the gas number dct from file (initializing if absent)."""
+        if not self.__gas_number_path.exists():
+            self.persist_gas_number_dct()
+            return
         with open(self.__gas_number_path) as f:
             dct: dict[str, float] = json.load(f)
         self.gas_number_dct.update(dct)
@@ -637,10 +798,23 @@ class RunnerABC:
         return [self.get_system_for(inp=None)]
 
     def close(self) -> None:
-        """Release executor, database resources, and logger file handlers."""
+        """Release worker pool, executor, database, and logger handlers."""
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        mpi_session = getattr(self, "_mpi_session", None)
+        if mpi_session is not None:
+            with contextlib.suppress(Exception):
+                mpi_session.__exit__(None, None, None)
+            self._mpi_session = None
+            self.worker_pool = None
+        worker_pool = getattr(self, "worker_pool", None)
+        if (
+            worker_pool is not None
+            and getattr(self, "_injected_worker_pool", None) is None
+        ):
+            with contextlib.suppress(Exception):
+                worker_pool.close()
         executor = getattr(self, "executor", None)
         if executor is not None:
             with contextlib.suppress(Exception):
@@ -793,6 +967,11 @@ class RunnerABC:
                 resolved_systems[sys_k] = system_or_msg
             return failed_keys
 
+        if len(to_opt) > 1 and getattr(self, "worker_pool", None) is not None:
+            return self._optimize_uncached_systems_pool(
+                to_opt, resolved_systems
+            )
+
         if len(to_opt) > 1:
             worker_cfg = (
                 None
@@ -844,6 +1023,64 @@ class RunnerABC:
                         msg = f"Optimization system({sys_k}) failed. skip it."
                         self.logger.info(self._reformat_message(msg))
                         failed_keys.add(sys_k)
+        return failed_keys
+
+    def _optimize_uncached_systems_pool(
+        self,
+        to_opt: dict[str, System],
+        resolved_systems: dict[str, System],
+    ) -> set[str]:
+        """Relax uncached systems concurrently on ``self.worker_pool``."""
+        from ._helper_tasks import HelperOptimizationResult
+
+        pool = self.worker_pool
+        failed_keys: set[str] = set()
+        opt_items = list(to_opt.items())
+        next_idx = 0
+        while next_idx < len(opt_items) or pool.inflight_count > 0:
+            while next_idx < len(opt_items) and pool.has_idle:
+                sys_k_sub, sys_obj_sub = opt_items[next_idx]
+                next_idx += 1
+                pool.submit(
+                    "run_optimization",
+                    sys_obj_sub,
+                    sys_k_sub,
+                    meta=sys_k_sub,
+                    allow_hash_change=True,
+                    allow_not_connected=False,
+                    run_vibration=False,
+                    deep_copy=True,
+                )
+            if pool.inflight_count == 0:
+                break
+            cap = max(16, int(pool.size) // 2)
+            for opt_res, meta_k, exc in pool.wait_batch(
+                max_returns=min(cap, pool.inflight_count), timeout=None
+            ):
+                if exc is not None:
+                    self.logger.warning(
+                        self._reformat_message(
+                            f"Optimization system({meta_k}) failed: {exc}"
+                        )
+                    )
+                    failed_keys.add(str(meta_k))
+                    continue
+                if not isinstance(opt_res, HelperOptimizationResult):
+                    raise TypeError("Unexpected optimization result.")
+                sys_k = str(opt_res.graph_label)
+                if isinstance(opt_res.result, System):
+                    msg = (
+                        f"Optimization system({sys_k}) "
+                        f"successfully. E={opt_res.result.energy}"
+                    )
+                    self.logger.info(self._reformat_message(msg))
+                    self.network.write_sysgraph(opt_res.result, "system")
+                    resolved_systems[sys_k] = opt_res.result
+                else:
+                    self.logger.warning(self._reformat_message(opt_res.message))
+                    msg = f"Optimization system({sys_k}) failed. skip it."
+                    self.logger.info(self._reformat_message(msg))
+                    failed_keys.add(sys_k)
         return failed_keys
 
     def analysis_batch(

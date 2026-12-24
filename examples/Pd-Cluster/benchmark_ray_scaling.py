@@ -49,10 +49,7 @@ from rxnetgen.runner.common._helper import (
     pattern_can_match_system,
     system_match_signature,
 )
-from rxnetgen.runner import OTFKMC
-from rxnetgen.runner.ray._tasks import actor_call
-from rxnetgen.runner.ray.otfkmc import RayOTFKMC
-from rxnetgen.runner.ray.rxngen import RayReactionNetworkGenerator
+from rxnetgen.runner import OTFKMC, ReactionNetworkGenerator
 
 THIS_DIR = Path(__file__).resolve().parent
 STRUCTURE_PATH = THIS_DIR / "structure.xyz"
@@ -235,50 +232,33 @@ def run_otfkmc_case(
             stopping_rule=stopping_rule,
             parallel=backend,
         )
-        if backend == "ray":
-            t0 = time.perf_counter()
-            runner = RayOTFKMC(config=cfg)
-            t_init = time.perf_counter() - t0
-            pool_size = runner.worker_pool.size
-
-            sys_obj = runner.get_system_for(atoms)
+        t0 = time.perf_counter()
+        local_runner = OTFKMC(config=cfg)
+        t_init = time.perf_counter() - t0
+        pool_size = local_runner._window_size()
+        try:
+            sys_obj = local_runner.get_system_for(atoms)
             t_e0 = time.perf_counter()
-            ok, _ = runner.explore(sys_obj)
+            ok, _ = local_runner.explore(sys_obj)
             t_expl = time.perf_counter() - t_e0
             if not ok:
                 raise RuntimeError(f"Exploration failed for case {label}")
 
             t_m0 = time.perf_counter()
-            matches = runner._solve_matching(sys_obj)
+            n_matches = _solve_local_matching(local_runner, sys_obj)
             t_match = time.perf_counter() - t_m0
-
-            rxn_keys = tuple(sorted(actor_call(runner.actor, "key_rxn")))
-            n_matches = len(matches)
-            runner.close()
-            ray.shutdown()
-            mode_label = worker_mode
-        else:
-            t0 = time.perf_counter()
-            local_runner = OTFKMC(config=cfg)
-            t_init = time.perf_counter() - t0
-            pool_size = local_runner._window_size()
-            try:
-                sys_obj = local_runner.get_system_for(atoms)
-                t_e0 = time.perf_counter()
-                ok, _ = local_runner.explore(sys_obj)
-                t_expl = time.perf_counter() - t_e0
-                if not ok:
-                    raise RuntimeError(f"Exploration failed for case {label}")
-
-                t_m0 = time.perf_counter()
-                n_matches = _solve_local_matching(local_runner, sys_obj)
-                t_match = time.perf_counter() - t_m0
-                rxn_keys = tuple(
-                    sorted(local_runner.network.metadata.table.key_rxn)
-                )
-            finally:
-                local_runner.executor.shutdown()
-            mode_label = "in_process" if backend == "serial" else "process_pool"
+            rxn_keys = tuple(
+                sorted(local_runner.network.metadata.table.key_rxn)
+            )
+        finally:
+            local_runner.close()
+            if backend == "ray" and ray.is_initialized():
+                ray.shutdown()
+        mode_label = (
+            worker_mode
+            if backend == "ray"
+            else ("in_process" if backend == "serial" else "process_pool")
+        )
 
         return BenchResult(
             backend=backend,
@@ -307,7 +287,7 @@ def run_rxngen_case(
     stopping_rule: str,
     max_steps: int,
 ) -> tuple[int, float, int]:
-    """Run a multi-step RayReactionNetworkGenerator benchmark."""
+    """Run a multi-step ReactionNetworkGenerator benchmark on Ray."""
     if ray.is_initialized():
         ray.shutdown()
     with tempfile.TemporaryDirectory(prefix="rxnetgen_pd344_rxngen_") as td:
@@ -323,12 +303,12 @@ def run_rxngen_case(
             max_steps=max_steps,
         )
         cfg.geometry.tolerance = 0.15
-        runner = RayReactionNetworkGenerator(config=cfg)
-        pool_size = runner.worker_pool.size
+        runner = ReactionNetworkGenerator(config=cfg)
+        pool_size = runner._window_size()
         t0 = time.perf_counter()
         runner.run()
         elapsed = time.perf_counter() - t0
-        n_events = len(actor_call(runner.actor, "key_rxn"))
+        n_events = len(runner.network.metadata.table.key_rxn)
         runner.close()
         ray.shutdown()
         return pool_size, elapsed, n_events

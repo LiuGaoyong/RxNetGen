@@ -483,7 +483,7 @@ def compute_neb(
         intermediate_atoms is None or final_atoms is None
     ) and atom_index is not None:
         base_at = cluster.to_ase(
-            exclude_bond_attibutes=True,
+            exclude_bond_attributes=True,
             exclude_energetics=True,
         )
         if intermediate_atoms is None and inter_pos is not None:
@@ -525,18 +525,14 @@ def compute_neb(
     rxn_or_msg, (_, lst), cost_time, _ = funcs.helper_neb(
         config=config,
         graph=cluster,
-        **(
-            kwargs
-            | dict(
-                graph_label=f"{cluster_key}|{candidate_key}",
-                intermediate_atoms=intermediate_atoms,
-                final_atoms=final_atoms,
-                allow_fixed_bonds_change=allow_fixed_bonds_change,
-                nimages=nimages,
-                raise_when_fail=False,
-                deep_copy=deep_copy,
-            )
-        ),
+        graph_label=f"{cluster_key}|{candidate_key}",
+        intermediate_atoms=intermediate_atoms,
+        final_atoms=final_atoms,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        nimages=nimages,
+        raise_when_fail=False,
+        deep_copy=deep_copy,
+        **kwargs,
     )
     arr = (
         np.array([a.positions for a in lst[-int(nimages) :]])

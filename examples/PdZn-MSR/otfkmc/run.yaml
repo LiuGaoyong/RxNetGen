@@ -1,0 +1,81 @@
+# Fixed-substrate Methanol Steam Reforming (MSR) Off-Lattice KMC
+# Conditions: T = 523 K, P = 1 atm, CH3OH : H2O = 1 : 2 (Jiang et al., JCP 2024)
+
+atoms:
+  _target_: ase.io.read
+  filename: slab.traj
+  index: -1
+
+system:
+  _target_: ase.io.read
+  filename: slab.traj
+  index: -1
+
+bonds:
+  method: raw
+  cfg:
+    multiply_factor: 1.0
+    plus_factor: 0.45
+
+calculator:
+  _target_: arrayff.interfaces.ase.ArrayFFCalculator
+  potential:
+    _target_: arrayff.models.external.NequIP
+    model_path: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
+
+outputs: ./otfkmc_out
+run_type: otfkmc
+parallel: auto
+max_steps: 500
+max_times: 1.0e4
+restart: false
+
+initial_gas_pressure:
+  CO: 33775.0      # 1/3 atm CH3OH
+  O: 67550.0       # 2/3 atm H2O
+
+substrate:
+  fix_mode: all
+  use_rigid_substrate_key: true
+  allow_adsorbate_substrate_bond_changes: true
+
+adsorption:
+  ladder: L2
+  use_rotamers: true
+  dedup_method: local_bliss
+  exclude_adsorbate_atoms: true
+
+exploration:
+  search_mode: system
+  stopping_rule: rate_weighted
+  good_turing_delta: 0.05
+  seed_strategy: local_bank
+  maxtry: 48
+  batch_size: 8
+  optimization_for_system: false
+
+event:
+  reuse_mode: subgraph
+  temperature: 523.0
+  check_frequency: false
+  prefactor_mode: fixed
+  default_prefactor: 1.0e13
+  simplified_threshold: 6.5
+  gas_sticking:
+    CO: 1.0
+    O: 1.0
+
+saddle:
+  method: lanczos
+  lanczos_translator: lbfgs
+
+superbasin:
+  scheme: reaction_scaling
+  askmc_nf: 8
+  askmc_alpha: 0.5
+  askmc_gamma: 10.0
+
+optimizer:
+  method: fire
+  fmax: 0.05
+  steps: 200

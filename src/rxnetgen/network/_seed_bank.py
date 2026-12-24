@@ -133,23 +133,26 @@ def extract_soft_modes(
 
 
 def _active_free_atoms(graph: SysGraph, mask: np.ndarray) -> np.ndarray:
-    """Return sorted active atoms (core + adsorbate) intersected with mask."""
+    """Return active free atoms ordered adsorbate-first, then substrate core."""
     free_idx = np.flatnonzero(mask)
     if len(free_idx) == 0:
         return free_idx
-    active: set[int] = set()
-    if getattr(graph, "idx_core", None) is not None:
-        for i in np.asarray(graph.idx_core, dtype=int).reshape(-1):
-            if 0 <= i < graph.natoms and mask[i]:
-                active.add(int(i))
+    ordered: list[int] = []
+    seen: set[int] = set()
     is_ads = getattr(graph, "is_adsorbate", None)
     if is_ads is not None:
-        for i in np.flatnonzero(np.asarray(is_ads, dtype=bool)):
-            if mask[i]:
-                active.add(int(i))
-    if not active:
+        for i in np.flatnonzero(np.asarray(is_ads, dtype=bool)).tolist():
+            if mask[i] and i not in seen:
+                seen.add(int(i))
+                ordered.append(int(i))
+    if getattr(graph, "idx_core", None) is not None:
+        for i in np.asarray(graph.idx_core, dtype=int).reshape(-1).tolist():
+            if 0 <= i < graph.natoms and mask[i] and i not in seen:
+                seen.add(int(i))
+                ordered.append(int(i))
+    if not ordered:
         return free_idx
-    return np.asarray(sorted(active), dtype=int)
+    return np.asarray(ordered, dtype=int)
 
 
 _L1_BANK_CACHE: OrderedDict[tuple[str, int, int, int], list[np.ndarray]] = (
@@ -200,14 +203,53 @@ def _collect_l1_active_bonds(
     return bonds
 
 
+def _stratify_l1_bonds(
+    graph: SysGraph,
+    bonds: list[tuple[float, int, int, np.ndarray]],
+    max_bonds: int,
+) -> list[tuple[float, int, int, np.ndarray]]:
+    """Stratify active bonds across ``{ads-ads, ads-sub, sub-sub}`` buckets."""
+    is_ads_raw = getattr(graph, "is_adsorbate", None)
+    if is_ads_raw is None:
+        return bonds[:max_bonds]
+    is_ads = np.asarray(is_ads_raw, dtype=bool)
+    ads_ads: list[tuple[float, int, int, np.ndarray]] = []
+    ads_sub: list[tuple[float, int, int, np.ndarray]] = []
+    sub_sub: list[tuple[float, int, int, np.ndarray]] = []
+    for item in bonds:
+        _, i, j, _ = item
+        ai = bool(is_ads[i]) if i < len(is_ads) else False
+        aj = bool(is_ads[j]) if j < len(is_ads) else False
+        if ai and aj:
+            ads_ads.append(item)
+        elif ai or aj:
+            ads_sub.append(item)
+        else:
+            sub_sub.append(item)
+    # Round-robin interleave prioritizing ads-ads & ads-sub ahead of sub-sub.
+    out: list[tuple[float, int, int, np.ndarray]] = []
+    buckets = [ads_ads, ads_sub, sub_sub]
+    cursors = [0, 0, 0]
+    while len(out) < max_bonds:
+        progressed = False
+        for b_i, bucket in enumerate(buckets):
+            if cursors[b_i] < len(bucket) and len(out) < max_bonds:
+                out.append(bucket[cursors[b_i]])
+                cursors[b_i] += 1
+                progressed = True
+        if not progressed:
+            break
+    return out
+
+
 def _build_l1_primitives(
     graph: SysGraph,
     mask: np.ndarray,
     *,
     rot_rng: np.random.Generator,
-    max_single_atoms: int = 6,
+    max_single_atoms: int | None = None,
     n_sphere_dirs: int = 6,
-    max_bonds: int = 12,
+    max_bonds: int | None = None,
 ) -> list[np.ndarray]:
     """Build unit-norm L1 structured displacement vectors over ``mask``."""
     free_idx = np.flatnonzero(mask)
@@ -218,11 +260,23 @@ def _build_l1_primitives(
     active = _active_free_atoms(graph, mask)
     active_set = set(active.tolist())
 
+    # Dynamically scale L1 budgets with active (adsorbate + core) atom count.
+    eff_max_single = (
+        int(max_single_atoms)
+        if max_single_atoms is not None
+        else max(6, min(16, len(active)))
+    )
+    eff_max_bonds = (
+        int(max_bonds)
+        if max_bonds is not None
+        else max(12, min(24, 2 * len(active)))
+    )
+
     rot3 = _random_orthogonal(3, rot_rng)
     sphere_dirs = _fibonacci_sphere(n_sphere_dirs) @ rot3.T
 
     candidates: list[np.ndarray] = []
-    for atom_i in active[:max_single_atoms]:
+    for atom_i in active[:eff_max_single]:
         slot = pos_to_slot[int(atom_i)]
         for u in sphere_dirs:
             vec = np.zeros((n_free, 3), dtype=float)
@@ -230,8 +284,9 @@ def _build_l1_primitives(
             candidates.append(vec.reshape(-1))
 
     bonds = _collect_l1_active_bonds(graph, mask, active_set)
+    selected_bonds = _stratify_l1_bonds(graph, bonds, eff_max_bonds)
     inv_sqrt2 = 1.0 / np.sqrt(2.0)
-    for _, i, j, u in bonds[:max_bonds]:
+    for _, i, j, u in selected_bonds:
         si, sj = pos_to_slot[i], pos_to_slot[j]
         for sign in (1.0, -1.0):
             v_stretch = np.zeros((n_free, 3), dtype=float)
@@ -263,7 +318,7 @@ def _l2_sobol_direction(
     qmc_idx: int,
     batch_seed: int,
     disp_std: float,
-    max_sub_atoms: int = 5,
+    max_sub_atoms: int | None = None,
 ) -> np.ndarray:
     """Generate one L2 scrambled Sobol displacement in a local subspace."""
     from scipy.special import ndtri
@@ -275,6 +330,11 @@ def _l2_sobol_direction(
         return np.zeros((graph.natoms, 3), dtype=float)
 
     active = _active_free_atoms(graph, mask)
+    eff_max_sub = (
+        int(max_sub_atoms)
+        if max_sub_atoms is not None
+        else max(5, min(10, len(active) + 2))
+    )
     positions = np.asarray(graph.positions, dtype=float)
     if bool(getattr(graph, "is_periodic", False)):
         anchor = positions[int(active[0])]
@@ -293,11 +353,20 @@ def _l2_sobol_direction(
     else:
         centroid = np.mean(positions[active], axis=0)
         dists = np.linalg.norm(positions[free_idx] - centroid, axis=1)
-    order = np.argsort(dists, kind="mergesort")
-    sub_atoms = free_idx[order[: min(max_sub_atoms, n_free)]]
+    # Keep adsorbate atoms inside the Sobol subspace before sorting by distance.
+    is_ads_raw = getattr(graph, "is_adsorbate", None)
+    ads_priority = (
+        np.where(np.asarray(is_ads_raw, dtype=bool)[free_idx], 0, 1)
+        if is_ads_raw is not None
+        else np.zeros(n_free, dtype=int)
+    )
+    order = np.lexsort((dists, ads_priority))
+    sub_atoms = free_idx[order[: min(eff_max_sub, n_free)]]
     d_eff = 3 * len(sub_atoms)
 
-    sampler = Sobol(d=d_eff, scramble=True, seed=int(batch_seed))
+    sampler = Sobol(
+        d=d_eff, scramble=True, rng=np.random.default_rng(int(batch_seed))
+    )
     if qmc_idx > 0:
         sampler.fast_forward(int(qmc_idx))
     u = sampler.random(1)[0]
@@ -322,6 +391,91 @@ def _l2_sobol_direction(
     return disp
 
 
+def build_reverse_hint_displacement(
+    entry_graph: SysGraph,
+    ts_or_prev_positions: np.ndarray,
+    *,
+    mask: np.ndarray | None = None,
+    disp_std: float = 0.10,
+) -> np.ndarray:
+    """Build Williams (2024) reverse ``hint`` seed toward entry TS."""
+    from rxnetgen.network._attempt import compute_dimer_mask
+
+    eff_mask = compute_dimer_mask(entry_graph) if mask is None else mask
+    free_idx = np.flatnonzero(eff_mask)
+    disp = np.zeros((entry_graph.natoms, 3), dtype=float)
+    if free_idx.size == 0:
+        return disp
+    raw = np.asarray(ts_or_prev_positions, dtype=float) - np.asarray(
+        entry_graph.positions, dtype=float
+    )
+    if bool(getattr(entry_graph, "is_periodic", False)):
+        raw_mic, _ = find_mic(
+            raw,
+            entry_graph.ase_cell,
+            pbc=entry_graph.ase_pbc,  # type: ignore[arg-type]
+        )
+        raw = np.asarray(raw_mic, dtype=float)
+    vec = raw[free_idx].reshape(-1)
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-12:
+        return disp
+    scale = float(disp_std) * float(np.sqrt(3.0))
+    disp[free_idx] = (scale / norm) * vec.reshape(-1, 3)
+    return disp
+
+
+def estimate_l0_l1_bank_size(
+    graph: SysGraph,
+    *,
+    soft_modes: np.ndarray | None = None,
+) -> int:
+    """Return total number of L0 + L1 structured seeds for ``graph``."""
+    from rxnetgen.network._attempt import compute_dimer_mask
+
+    mask = compute_dimer_mask(graph)
+    n_free = int(np.count_nonzero(mask))
+    if n_free == 0:
+        return 0
+    n_l0 = 0
+    if soft_modes is not None:
+        arr = np.asarray(soft_modes, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] == 3 * n_free:
+            n_l0 = 2 * int(arr.shape[0])
+    l1_bank = _build_l1_primitives(
+        graph,
+        mask,
+        rot_rng=np.random.default_rng(_stable_seed(graph.hash, "l1_size")),
+    )
+    return n_l0 + len(l1_bank)
+
+
+def _try_hint_displacement(
+    graph: SysGraph,
+    free_idx: np.ndarray,
+    hint_vector: np.ndarray | None,
+    disp_std: float,
+) -> np.ndarray | None:
+    """Scale ``hint_vector`` onto ``free_idx`` if valid, else return None."""
+    if hint_vector is None:
+        return None
+    n_free = len(free_idx)
+    hint_arr = np.asarray(hint_vector, dtype=float)
+    if hint_arr.shape == (graph.natoms, 3):
+        vec = hint_arr[free_idx].reshape(-1)
+    elif hint_arr.size == 3 * n_free:
+        vec = hint_arr.reshape(-1)
+    else:
+        return None
+    h_norm = float(np.linalg.norm(vec))
+    if h_norm <= 1e-12:
+        return None
+    disp = np.zeros((graph.natoms, 3), dtype=float)
+    scale_norm = float(disp_std) * float(np.sqrt(3.0))
+    disp[free_idx] = (scale_norm / h_norm) * vec.reshape(n_free, 3)
+    return disp
+
+
 def generate_local_bank_displacement(
     graph: SysGraph,
     spec: AttemptSpec,
@@ -329,9 +483,12 @@ def generate_local_bank_displacement(
     soft_modes: np.ndarray | None = None,
     disp_std: float = 0.10,
     gauss_ratio: float = 0.25,
+    hint_vector: np.ndarray | None = None,
 ) -> np.ndarray:
     """Generate a deterministic layered L0-L3 local displacement matrix.
 
+    When ``hint_vector`` (Williams reverse transition hint) is supplied, it is
+    scheduled at ``dir_id == 0`` to preserve ergodic return-path discovery.
     The returned ``(natoms, 3)`` array is strictly zero outside
     :func:`rxnetgen.network._attempt.compute_dimer_mask`.
     """
@@ -345,6 +502,15 @@ def generate_local_bank_displacement(
         return disp
 
     dir_id = max(0, int(spec.dir_id))
+    if hint_vector is not None:
+        if dir_id == 0:
+            hint_disp = _try_hint_displacement(
+                graph, free_idx, hint_vector, disp_std
+            )
+            if hint_disp is not None:
+                return hint_disp
+        else:
+            dir_id -= 1
     batch_id = max(0, int(spec.batch_id))
     attempt_seed = (
         int(spec.seed)

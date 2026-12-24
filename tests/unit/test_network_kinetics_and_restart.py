@@ -1,5 +1,5 @@
 # ruff: noqa: D100, D101, D102, D103, D104
-"""Regression tests for fixes that keep numerical results unchanged."""
+"""Tests for reaction-network kinetics, desorption, restarts, and executors."""
 
 import ast
 import inspect
@@ -20,9 +20,12 @@ from rxnetgen.network import MetaData, ReactionNetwork, _commands
 from rxnetgen.network._metadata import _MetaDataTable
 from rxnetgen.network._recorder import OldNewRecorder4Confidence, RecorderInfo
 from rxnetgen.network._scheduler import Scheduler
-from rxnetgen.parallel import executor_map, get_executor
-from rxnetgen.parallel._base import SerialExecutor
-from rxnetgen.parallel._ray import RayExecutor
+from rxnetgen.parallel import (
+    SerialExecutor,
+    executor_map,
+    get_executor,
+    resolve_rxnetgen_parallel,
+)
 from rxnetgen.reaction import Adsorption, Desorption, Reaction
 from rxnetgen.runner.base.otfkmc import update_gas_number
 from rxnetgen.runner.base.rxngen import MatchApplyRecorder
@@ -406,16 +409,14 @@ def test_adsorption_import_is_lazy_without_matplotlib() -> None:
     assert "matplotlib.use(" not in inspect.getsource(ads_mod)
 
 
-def test_adsorption_v033_pose_generation_and_orchestrator() -> None:
+def test_adsorption_pose_generation_and_orchestrator() -> None:
     from ase.build import fcc100
 
     from rxnetgen.config import Config
     from rxnetgen.runner.common._orchestrator import build_adsorption_items
     from rxnetgen.utils.adsorption import (
-        DirectAdsorption,
-        Helper,
-        RawAdsorption,
         generate_adsorption_candidates,
+        generate_adsorption_structures,
     )
 
     slab = fcc100("Cu", size=(3, 3, 3), a=3.615, vacuum=10.0)
@@ -427,15 +428,10 @@ def test_adsorption_v033_pose_generation_and_orchestrator() -> None:
     assert len(poses) >= 1
     assert poses[0].shape == (2, 3)
 
-    placed_raw, ok_raw = RawAdsorption()(slab, "CO", core=top_idx)
-    assert ok_raw and len(placed_raw) == len(slab) + 2
-
-    placed_dir, ok_dir = DirectAdsorption()(slab, "CO", core=[top_idx])
-    assert ok_dir and len(placed_dir) == len(slab) + 2
-
-    helper = Helper(slab, "CO", core=top_idx, nfibonacci=8)
-    assert helper.nrun >= 1
-    assert len(helper(0)) == len(slab) + 2
+    structs = generate_adsorption_structures(
+        slab, "CO", cores=[[top_idx]], max_per_core=4, nfibonacci=8
+    )
+    assert len(structs) >= 1 and len(structs[0]) == len(slab) + 2
 
     cfg = Config()
     cfg.bonds = {"method": "raw"}  # type: ignore[assignment]
@@ -455,33 +451,26 @@ def test_adsorption_v033_pose_generation_and_orchestrator() -> None:
     )
 
 
-def test_parallel_executor_backends_and_ray_wait_kwargs(monkeypatch) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        get_executor("joblib")
-    assert "joblib" not in str(exc_info.value).split("Available:")[-1]
+def test_parallel_executor_backends_and_auto_resolution() -> None:
+    with pytest.raises(ValueError):
+        get_executor("unknown_backend_xyz")
 
-    captured: dict = {}
+    b_no_mpi, w_no_mpi = resolve_rxnetgen_parallel(
+        "auto",
+        parallel_workers=4,
+        is_mpi_available=lambda: False,
+        available_cpus_fn=lambda: 8,
+    )
+    assert b_no_mpi == "multiprocessing"
+    assert w_no_mpi == 4
 
-    class _FakeRay:
-        def is_initialized(self):
-            return True
-
-        def wait(self, futures, **kwargs):
-            captured.update(kwargs)
-            return futures[:2], futures[2:]
-
-        def get(self, ref):
-            return ref
-
-    import rxnetgen.parallel._ray as ray_mod
-
-    monkeypatch.setattr(ray_mod, "ray", _FakeRay())
-    monkeypatch.setattr(ray_mod, "_RAY_AVAILABLE", True)
-    ex = RayExecutor()
-    val, rem = ex.wait(["a", "b", "c"], num_returns=2)  # type: ignore[arg-type]
-    assert captured["num_returns"] == 2
-    assert val == "a"
-    assert rem == ["c", "b"]
+    b_mpi, w_mpi = resolve_rxnetgen_parallel(
+        "auto",
+        is_mpi_available=lambda: True,
+        mpi_world_size_fn=lambda: 8,
+    )
+    assert b_mpi == "mpi"
+    assert w_mpi == 7
 
 
 def test_view_structure_falls_back_to_database(
@@ -513,3 +502,23 @@ def test_clone_calculator_uses_factory_when_deepcopy_fails() -> None:
         calc_factory=lambda: sentinel,  # type: ignore[arg-type]
     )
     assert cloned is sentinel
+
+
+def test_prepare_opt_atoms_excludes_stale_energetics() -> None:
+    from ase.build import molecule
+
+    from rxnetgen.config import Config
+    from rxnetgen.runner.common._opt_vib import (
+        _prepare_opt_atoms_and_local_mask,
+    )
+
+    gas = Gas.from_ase(
+        molecule("CO"),
+        sticking=1.0,
+        energy=-12.34,
+        fmax=0.05,
+        frequencies=np.array([2100.0]),
+    )
+    opt_atoms, _, _ = _prepare_opt_atoms_and_local_mask(Config(), gas, None)
+    for key in ("energy", "fmax", "frequencies", "pair"):
+        assert key not in opt_atoms.info

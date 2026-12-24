@@ -25,8 +25,11 @@ from rxnetgen.config import (
     RawBondsConfig,
 )
 from rxnetgen.network import ReactionNetwork
-from rxnetgen.parallel import get_executor
-from rxnetgen.parallel._base import MultiprocessingExecutor, SerialExecutor
+from rxnetgen.parallel import (
+    MultiprocessingExecutor,
+    SerialExecutor,
+    get_executor,
+)
 from rxnetgen.reaction import ApplyPayload, Reaction
 from rxnetgen.runner.base.otfkmc import update_gas_number
 from rxnetgen.runner.common._helper import (

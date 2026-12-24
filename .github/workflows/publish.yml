@@ -1,20 +1,41 @@
 name: Build, Test & Publish to PyPI
 
+# Triggered only on release tags (v*) or manual dry-run builds.
+# Tag releases are gated on the full ci.yml suite and tag/version parity.
 on:
-  release:
-    types: [published]
   push:
-    # tags:
-    #   - 'v*' # Alternative: only build for tags.
-  pull_request:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  UV_DEFAULT_INDEX: https://pypi.org/simple
 
 jobs:
+  # Gate tag releases on the full CI suite without duplicating runs on main.
   ci:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/ci.yml
+
+  check_tag:
+    name: Verify tag matches pyproject.toml version
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check version parity
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match pyproject.toml version \"${version}\""
+            exit 1
+          fi
 
   build:
     name: Build wheel & source package
-    needs: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -23,32 +44,14 @@ jobs:
         with:
           enable-cache: true
       - name: Build
-        run: uv build --out-dir dist && ls dist
+        run: uv build --out-dir dist && ls -lh dist
       - uses: actions/upload-artifact@v7
         with:
           name: python-package-distributions
           path: dist/*
 
-  upload_pypi:
-    needs:
-      - build
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')  # only publish to PyPI on tag
-    permissions:
-      id-token: write # IMPORTANT: mandatory for trusted publishing
-    steps:
-      - name: Download all the dists
-        uses: actions/download-artifact@v8
-        with:
-          name: python-package-distributions
-          path: dist
-          merge-multiple: true
-      - name: Publish distribution 📦 to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-
   build_conda:
-    name: Build wheel & conda package
-    needs: ci
+    name: Build conda package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -58,32 +61,63 @@ jobs:
           pixi-version: latest
           cache: true
       - name: Build conda package
-        run: pixi publish --target-dir dist && ls dist/
+        run: pixi publish --target-dir dist && ls -lh dist/
       - uses: actions/upload-artifact@v7
         with:
           name: conda-package-distributions
           path: dist/*
 
-  upload_release:
-    needs:
-      - build
-      - build_conda
+  upload_pypi:
+    name: Publish to PyPI
+    needs: [ci, check_tag, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write # mandatory for PyPI trusted publishing
     steps:
-      - name: Download all the dists A
+      - name: Download Python distributions
         uses: actions/download-artifact@v8
         with:
           name: python-package-distributions
           path: dist
-      - name: Download all the dists B
+          merge-multiple: true
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  upload_release:
+    name: Upload to GitHub Release
+    needs: [ci, check_tag, build, build_conda]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist
+      - name: Download conda distributions
         uses: actions/download-artifact@v8
         with:
           name: conda-package-distributions
           path: dist
-      - name: Show files under `dist`
-        run: ls -lh dist/rxnetgen*
-      - name: Release
-        if: github.ref_type == 'tag'
-        uses: ncipollo/release-action@v1
-        with:
-          artifacts: "dist/*"
+      - name: List release artifacts
+        run: ls -lh dist/
+      - name: Create GitHub Release (or reuse existing)
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            echo "release ${GITHUB_REF_NAME} already exists"
+            exit 0
+          fi
+          flags="--verify-tag --generate-notes"
+          # PEP 440 pre-releases (a, b, rc, .dev) become GitHub pre-releases.
+          if echo "${GITHUB_REF_NAME}" | grep -Eq '(a|b|rc|\.dev)[0-9]+$'; then
+            flags="${flags} --prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" --title "RxNetGen ${GITHUB_REF_NAME#v}" ${flags}
+      - name: Attach distributions to release
+        run: gh release upload "${GITHUB_REF_NAME}" dist/* --clobber

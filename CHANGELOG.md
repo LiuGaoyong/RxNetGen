@@ -3,19 +3,41 @@
 All notable releases of `rxnetgen` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/rxnetgen/#history).
 
-## [Unreleased]
+## [0.1.0] - Unreleased
+
+### Breaking changes
+
+- Removed legacy duplicated `runner/ray/`, `parallel/_base.py`, `parallel/_ray.py`, `asetools.call_dimer_displace`, and legacy `RawAdsorption`/`DirectAdsorption` wrappers; unified all 6 parallel backends (`serial`, `multiprocessing`, `ray`, `dask`, `dask-mpi`, `mpi`) on `arrayff.parallel` and directly reused `adsorption >= 0.4` primitives.
+- Changed default `Config.parallel` to `"auto"` (local multicore `multiprocessing`, auto-selecting RDMA `"mpi"` when `mpi4py` is installed under multi-rank `mpirun`/`srun` with `world_size >= 2`, and safely falling back to `multiprocessing` without calling `MPI_Init()` on single-rank launches).
+- Fixed adsorption/desorption standard-state thermodynamics, `ReactionER` detailed balance, Truhlar `clamp` Vineyard prefactor continuity, and mandatory bidirectional saddle-point quenching (`TS ± kick`).
 
 ### Added
 
-- Added Hydra calculator preset `calculator=arrayff` (`ArrayFFCalcConfig` / `config/calculator/arrayff.yaml`) and declared explicit `arrayff>=0.2` dependency.
+- **Scientific P0 correctness & symmetry guarantees**:
+  - Exact gas-phase `IdealGasThermo` standard-state adsorption/desorption detailed balance (`K_eq = k_ads / k_des`), exact `ReactionER` (`ActivatedAdsorption` ↔ `ReactionER`) detailed balance, optional Wigner & Eckart quantum tunneling (`tunneling_mode="wigner"|"eckart"`), and exact $O(3)$ parity-invariant symmetry coset counting & isotropic sampling (`allow_reflection=True`) restoring all 6 symmetry-equivalent pathways on $C_{3v}$ `fcc(111)` surfaces.
+  - Mandatory bidirectional TS validation (rejecting disconnected saddles and $E(\mathrm{TS}) < \max(E(R), E(P))$), concave-saddle `FIRE` quench safeguard, Trust-Radius RFO (`lanczos_translator="rfo"`) and central-difference Lanczos end-phase polish, exact analytical `DerivativeGP.hessian`, and full PBC/MIC consistency across guardrails, vibrations, NEB, IP-SPS, graph ops, and matching.
+  - Rate-weighted Boltzmann Good-Turing stopping rule (`rate_weighted_coverage`), Williams (2024) $S=1$ guard & reverse `hint` seeds, per-site MCAMC superbasin tracking with phase-type escape times, certified-basin gating, sliding-window equilibrium scaling, per-site RMSD recycling triggers, and conformer multi-pathway retention (`#p1`).
+- **Fixed-substrate catalysis (`SubstrateConfig` & `SubstratePolicy`)**:
+  - Full rigid/fixed-slab support (`fix_mode="from_atoms"|"all"|"z_below"|"indices"|"none"`, `use_rigid_substrate_key=True`, `allow_adsorbate_substrate_bond_changes=True`) with 0-DOF clean-slab SP fast path, 1-hop adsorbate freedom on fixed slabs, guaranteed `0.0 Å` substrate drift during reaction application, and microsecond `SubstrateReference` O(1) hot-revisit keys.
+  - Added two catalytic fixed-substrate examples: `examples/PdZn-MSR` (ordered $L1_0$ `PdZn(111)`) and `examples/Pd2Cu-CO2-Ethanol` (ordered `Pd2Cu(110)`).
+- **Direct `Adsorption 0.4` integration (`AdsorptionSearchConfig`)**:
+  - Rewrote `rxnetgen.utils.adsorption` directly over `GraphAtomsSites(reduce_method="bliss", exclude_adsorbate_atoms=True)`, `RotamerEnsemble(dihedrals="auto")`, `Sampling.from_ladder`, zero-`Atoms` `GeometryFilter`, `AdsorbateStrainFilter`, and `local_bliss_key`.
+- **Differentiated `OTF-KMC` vs `RxnGen` scheduling, `mpi` backend, and GPU workers**:
+  - Added `GlobalExplorationScheduler(profile="otfkmc"|"rxngen")`: `otfkmc` maximizes single-state depth across all `P` workers + parallel finite-difference vibrations (`run_parallel_vib_on_pool`), while `rxngen` balances breadth across active frontier states (`RxnGenConfig` with `frontier_mode="wave"|"streaming"` and combinatorial pruning guardrails).
+  - Added SPMD `MPIWorkerPoolSession` integration (`parallel="mpi"` / `"auto"` under `mpirun`) with `rxnetgen[mpi]` extra, multi-GPU round-robin `CUDA_VISIBLE_DEVICES` pinning, `ArrayFF.optimize.BatchedNEB` wiring in `run_neb`, and `GraphAtoms.CatalogMatcher` batch matching.
+- **Post-processing, UQ & dynamic catalyst evolution (`rxnetgen.analysis`)**:
+  - Added `network_analysis` (multi-`(T, P)` rate recalculation, Dijkstra/Yen $k$-shortest bottleneck paths, dead-end pruning), `export` (portable JSON & `pykmclib` mechanism export), `kinetics_uq` (stiff steady-state MKM solver, Campbell DRC/DSC sum rules, hierarchical Bayesian variance decomposition & selectivity error cancellation), `dynamics` (CN/GCN, segregation, Warren-Cowley SRO, Steinhardt $Q_4/Q_6$, oxide slow variables, Welch PSD & $Q$, event-category ablation replay), and `UncertaintyConfig` OOD quarantine (`ood_active_learning.xyz`).
+- Added Hydra calculator preset `calculator=arrayff` (`ArrayFFCalcConfig` / `config/calculator/arrayff.yaml`) and declared explicit `arrayff>=0.4.1` dependency.
 - Added authoritative ARTn / r-ARTn saddle-point search backend (`saddle.method="artn"`, `call_artn_saddle`) implementing Jay et al. (*JCTC* 2020, *CMS* 2022) and Poberžnik et al. (*CPC* 2024 pARTn): isotropic/cone/guess harmonic-basin escape, warm-started Lanczos, smooth linear reorientation, adaptive eigenvector climbing, progressive perpendicular FIRE relaxation, and IP-SPS early pruning.
+- Added backend-agnostic persistent compute worker (`_RxNetComputeWorker`, `RXNETGEN_METHOD_CACHE_SPECS`, `WorkerPoolAdapter`) and multi-node `dask` / `dask-mpi` execution support for `OTFKMC` and `ReactionNetworkGenerator` (plus persistent `LocalWorkerPool` caching for `multiprocessing`), along with early `bootstrap_dask_mpi()` SPMD entry, size-thresholded scatter broadcasts for small early-step caches, optional `dask` / `dask-mpi` extras, and `parallel_address` / `parallel_scheduler_file` / `parallel_interface` configuration fields.
 
 ### Changed
 
 - Delegated `rxnetgen.parallel` executors, thread pinning, Ray runtime initialization, worker slot budgeting, local actor placement, and POSIX `SharedSystemHandle` to `arrayff.parallel`.
+- Converted `rxnetgen.runner` top-level exports to PEP 562 lazy loading and deferred `pandas` import to KMC log persistence to cut worker cold-start overhead.
 - Replaced all private `GraphAtoms` calls (`_get_neighbor_igraph`, `_save`, manual SHM reflection, manual WL state keys, custom algorithm selector) with official public `GraphAtoms` APIs (`get_neighbors(hop=...)`, `DatabaseABC.put`, `to_array_bundle`/`from_array_bundle`, `get_key_for_metadata(..., method="auto")`, `select_subgraph_algorithm`).
 - Consolidated `rxnetgen.utils.adsorption` fallback onto `adsorption.geometry.{compute_site_frame, generate_adsorption_poses}` and delegated `asetools.call_optimization` to `arrayff.optimize.call_optimization`.
-- Removed dead code (`runner/_compat.py`, `RecorderV2`, unused `allow_multiple_adsorption`), synchronized `__version__ = "0.0.2"`, and updated `model_fields` usage for Pydantic v2.11+.
+- Removed dead code (`runner/_compat.py`, `RecorderV2`, unused `allow_multiple_adsorption`), adopted dynamic `__version__` (`0.1.0`), added ASE 3.30 `BaseNEB` fallback compatibility in `rxnetgen.utils.asetools`, fixed all `exclude_bond_attributes` typos, and achieved `0 errors, 0 warnings` under strict Pyright.
 
 ## [0.0.2] - 2026-12-21
 

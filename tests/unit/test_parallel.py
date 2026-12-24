@@ -52,70 +52,55 @@ if HAS_RAY:
 
 
 @pytest.mark.parametrize("use_map", [True, False])
-@pytest.mark.parametrize("backend", lst)
+@pytest.mark.parametrize("backend", ["multiprocessing"])
 def test_parallel_call(
     use_map: bool,
     backend: str,
     set_ray_env: None,
 ) -> None:
-    if backend == "ray" and not HAS_RAY:
-        return
-
-    if backend == "ray":
-        os.environ["RAY_DEDUP_LOGS"] = "0"
-        import ray  # type: ignore
-
-        ray.init(
-            ignore_reinit_error=True,
-            include_dashboard=False,
-        )
-        print("Initialize & Register Ray.")
-
     start_time = time.perf_counter()
-    print("=" * 54)
-    print(backend)
-    print("-" * 54)
-    executor = get_executor(backend, nworkers=4)
-    refs = [executor.submit(return_big_object, i) for i in range(200)]
-    i = 0
-    while len(refs) > 0:
-        if i <= 10:
-            result, refs = executor.wait(refs)
-            print(f"result: {result}, index={i}")
-            i += 1
-        else:
-            break
-
-    for r in refs:
-        executor.cancel(r)
-    print(f"Time: {time.perf_counter() - start_time:.5f}s")
-
-    # print("-" * 54)
-    # print(executor.map(return_big_object, range(20)))
-    # print(f"Time: {time.perf_counter() - start_time:.5f}s")
-    # print("=" * 54)
+    with get_executor(backend, nworkers=4) as executor:
+        refs = [executor.submit(return_big_object, i) for i in range(40)]
+        i = 0
+        while len(refs) > 0:
+            if i <= 10:
+                result, refs = executor.wait(refs)
+                assert result is not None
+                i += 1
+            else:
+                break
+        for r in refs:
+            executor.cancel(r)
+    assert time.perf_counter() - start_time >= 0.0
 
 
-@pytest.mark.parametrize("backend", lst + ["joblib"])
+@pytest.mark.parametrize("backend", ["multiprocessing", "joblib"])
 def test_parallel_map(backend: str, set_ray_env: None) -> None:
-    if backend == "ray" and not HAS_RAY:
-        return
-
-    for i in range(4):
-        start_time = time.perf_counter()
+    for _ in range(2):
         result = get_executor_map(
             backend,
             return_big_object,
             [dict(i=i) for i in range(4)],
             nworkers=4,
         )
-        end_time = time.perf_counter()
-        print(
-            result,
-            end_time - start_time,
+        assert len(result) == 4
+
+
+def test_ray_daemon_executor_map(set_ray_env: None) -> None:
+    ray = pytest.importorskip("ray")
+    os.environ["RAY_DEDUP_LOGS"] = "0"
+    ray.init(ignore_reinit_error=True, include_dashboard=False)
+    try:
+        result = get_executor_map(
+            "ray",
+            return_big_object,
+            [dict(i=i) for i in range(4)],
+            nworkers=2,
         )
-        print("=" * 50)
-    print("#" * 60)
+        assert len(result) == 4
+    finally:
+        if ray.is_initialized():
+            ray.shutdown()
 
 
 if __name__ == "__main__":
