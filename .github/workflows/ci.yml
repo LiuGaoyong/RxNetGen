@@ -87,10 +87,10 @@ jobs:
           done <<< "${nodeids}"
 
   test_macos:
-    # Run macOS verification on release tags and manual dispatches only,
-    # avoiding hosted macOS arm64 runner queue cancellations on routine pushes.
+    # Run macOS verification on manual dispatches only so hosted macOS arm64
+    # runner queue cancellations cannot block routine pushes or tag releases.
     name: Test (macos-latest, Python 3.12)
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
