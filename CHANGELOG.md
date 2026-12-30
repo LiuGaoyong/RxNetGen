@@ -3,7 +3,9 @@
 All notable releases of `rxnetgen` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/rxnetgen/#history).
 
-## [0.1.1] - Unreleased
+## [0.1.1] - 2026-12-30
+
+- **PyPI**: <https://pypi.org/project/rxnetgen/0.1.1/>
 
 ### Changed
 
@@ -139,10 +141,12 @@ Initial public release of `rxnetgen` on PyPI:
 
 | Version | Release date (PyPI) |
 | ------- | ------------------- |
+| [0.1.1] | 2026-12-30          |
 | [0.1.0] | 2026-12-24          |
 | [0.0.2] | 2026-12-21          |
 | [0.0.1] | 2026-10-30          |
 
+[0.1.1]: https://pypi.org/project/rxnetgen/0.1.1/
 [0.1.0]: https://pypi.org/project/rxnetgen/0.1.0/
 [0.0.2]: https://pypi.org/project/rxnetgen/0.0.2/
 [0.0.1]: https://pypi.org/project/rxnetgen/0.0.1/
