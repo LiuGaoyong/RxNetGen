@@ -1,6 +1,6 @@
 """The steps for the on-the-fly KMC simulation."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import contextlib
 import json
 import math
@@ -20,9 +20,11 @@ from rxnetgen.network._superbasin import (
     ChannelRate,
     SuperbasinDecision,
     SuperbasinManager,
+    canonical_site_signature,
     state_key_for_superbasin,
 )
 from rxnetgen.runner.common._helper import (
+    _match_pattern,
     _tolerance_for_cluster,
     compute_apply,
     compute_bkl_nmatched_override,
@@ -51,6 +53,11 @@ from rxnetgen.reaction import (
     Desorption,
     select_match_row_for_apply,
 )
+from rxnetgen.reaction._graph_ops import (
+    normalize_match_rows,
+    partition_rows_by_aut_gens,
+)
+from rxnetgen.runner.common._matching import _get_network_aut_gens
 
 from rxnetgen.runner.exploration import ExplorationBase
 
@@ -98,6 +105,8 @@ def update_gas_number(
 
 
 _MAX_EXPLORATION_RETRIES = 3
+_PAYLOAD_CACHE_MAX = 4096
+_RIGID_KEY_CACHE_MAX = 16384
 
 
 class OTFKMC(ExplorationBase):
@@ -108,8 +117,9 @@ class OTFKMC(ExplorationBase):
         super().__init__(config=config)
         self._pattern_cache: dict[str, Any] = {}
         self._pattern_cache_ver: int = 0
-        self._payload_cache: dict[str, ApplyPayload] = {}
-        self._explored_rigid_keys: dict[str, float] = {}
+        self._payload_cache: OrderedDict[str, ApplyPayload] = OrderedDict()
+        self._explored_rigid_keys: OrderedDict[str, float] = OrderedDict()
+        self._inferred_n_clean_substrate: int | None = None
         self._inc_state = IncrementalKMCState()
         rec_cfg = getattr(self.config, "recycling", None) or RecyclingConfig()
         self._recycle_cache = RecycleCache(
@@ -162,9 +172,13 @@ class OTFKMC(ExplorationBase):
 
     def _get_apply_payload(self, rxn_key: str) -> ApplyPayload:
         payload = self._payload_cache.get(rxn_key)
-        if payload is None:
-            _, payload = self.network.read_event_for_apply(rxn_key)
-            self._payload_cache[rxn_key] = payload
+        if payload is not None:
+            self._payload_cache.move_to_end(rxn_key)
+            return payload
+        _, payload = self.network.read_event_for_apply(rxn_key)
+        self._payload_cache[rxn_key] = payload
+        while len(self._payload_cache) > _PAYLOAD_CACHE_MAX:
+            self._payload_cache.popitem(last=False)
         return payload
 
     def _execute_recycle_misses_pool(
@@ -291,6 +305,85 @@ class OTFKMC(ExplorationBase):
                 results.extend(batch_res)
         return results
 
+    def _expand_rmsd_coset_candidates(
+        self,
+        rec_cfg: RecyclingConfig,
+        system: System,
+        candidates: list[tuple[str, bool, np.ndarray]],
+        matching_dct: dict[tuple[str, bool], np.ndarray],
+    ) -> tuple[
+        list[tuple[str, bool, np.ndarray, str]],
+        dict[tuple[str, bool], list[str]],
+    ]:
+        """Expand ``rmsd_triggered`` candidates to per-coset distorted sites."""
+        from rxnetgen.runner.common._recycling import _per_site_rmsd_cosets
+
+        thresh = float(getattr(rec_cfg, "rmsd_threshold", 0.15))
+        expanded: list[tuple[str, bool, np.ndarray, str]] = []
+        cand_meta: dict[tuple[str, bool], list[str]] = {}
+        for rxn_key, is_forward, _ in candidates:
+            mm = matching_dct.get((rxn_key, is_forward))
+            if mm is None:
+                continue
+            payload = self._get_apply_payload(rxn_key)
+            eff = payload if is_forward else payload.reversed
+            _, gens = _get_network_aut_gens(self.network, rxn_key, is_forward)
+            site_cosets = _per_site_rmsd_cosets(system, eff, mm, aut_gens=gens)
+            all_sigs = [sig for _, _, sig in site_cosets]
+            triggered = [
+                (row, sig) for row, r_val, sig in site_cosets if r_val > thresh
+            ]
+            for row, sig in triggered:
+                expanded.append((rxn_key, is_forward, row, sig))
+            if triggered:
+                cand_meta[(rxn_key, is_forward)] = all_sigs
+        return expanded, cand_meta
+
+    def _aggregate_recycling_overrides(
+        self,
+        raw_results: dict[tuple[str, bool], list[tuple[str, RecycleResult]]],
+        cand_meta: dict[tuple[str, bool], list[str]],
+        ch_by_key: dict[tuple[str, bool], ChannelRate],
+    ) -> tuple[
+        dict[tuple[str, bool], float],
+        dict[tuple[str, bool, str], float],
+        set[tuple[str, bool]],
+    ]:
+        """Build channel-averaged and per-coset recycled rate maps."""
+        overrides: dict[tuple[str, bool], float] = {}
+        site_overrides: dict[tuple[str, bool, str], float] = {}
+        recycled_keys: set[tuple[str, bool]] = set()
+        for key, res_list in raw_results.items():
+            if key in cand_meta and key in ch_by_key:
+                trig_map = {
+                    sig: float(r.rate_corrected)
+                    for sig, r in res_list
+                    if r.rate_corrected is not None
+                }
+                if not trig_map:
+                    continue
+                all_sigs = cand_meta[key]
+                n_total = max(1, len(all_sigs))
+                k_cat = ch_by_key[key].effective_rate(self.gas_pressure_dct)
+                site_vals: list[float] = []
+                for s_sig in all_sigs:
+                    s_rate = trig_map.get(s_sig, k_cat)
+                    site_overrides[(key[0], key[1], s_sig)] = s_rate
+                    site_vals.append(s_rate)
+                overrides[key] = float(sum(site_vals)) / float(n_total)
+            else:
+                rates_corr = [
+                    float(r.rate_corrected)
+                    for _, r in res_list
+                    if r.rate_corrected is not None
+                ]
+                if not rates_corr:
+                    continue
+                overrides[key] = float(np.mean(rates_corr))
+            if any(r.success for _, r in res_list):
+                recycled_keys.add(key)
+        return overrides, site_overrides, recycled_keys
+
     def _run_recycling(
         self,
         *,
@@ -300,10 +393,15 @@ class OTFKMC(ExplorationBase):
         matching_dct: dict[tuple[str, bool], np.ndarray],
         eff_workers: int,
         is_serial: bool,
-    ) -> tuple[dict[tuple[str, bool], float] | None, set[tuple[str, bool]]]:
+    ) -> tuple[
+        dict[tuple[str, bool], float] | None,
+        dict[tuple[str, bool, str], float] | None,
+        set[tuple[str, bool]],
+    ]:
         rec_cfg = getattr(self.config, "recycling", None) or RecyclingConfig()
-        if str(getattr(rec_cfg, "mode", "off")).lower() == "off":
-            return None, set()
+        rec_mode = str(getattr(rec_cfg, "mode", "off")).lower()
+        if rec_mode == "off":
+            return None, None, set()
         candidates = select_recycle_candidates(
             rec_cfg,
             system,
@@ -311,41 +409,65 @@ class OTFKMC(ExplorationBase):
             matching_dct,
             self._get_apply_payload,
             self.gas_pressure_dct,
+            aut_gens_lookup=lambda rk, fwd: _get_network_aut_gens(
+                self.network, rk, fwd
+            ),
         )
         if not candidates:
-            return None, set()
+            return None, None, set()
 
-        overrides: dict[tuple[str, bool], float] = {}
-        recycled_keys: set[tuple[str, bool]] = set()
+        ch_by_key = {(ch.rxn_key, ch.is_forward): ch for ch in channels}
+        cand_meta: dict[tuple[str, bool], list[str]] = {}
+        if rec_mode == "rmsd_triggered":
+            cand_with_sig, cand_meta = self._expand_rmsd_coset_candidates(
+                rec_cfg, system, candidates, matching_dct
+            )
+        else:
+            cand_with_sig = [
+                (rk, fwd, row, canonical_site_signature(row))
+                for rk, fwd, row in candidates
+            ]
+
+        raw_results: dict[tuple[str, bool], list[tuple[str, RecycleResult]]] = (
+            defaultdict(list)
+        )
         misses: list[tuple[str, bool, np.ndarray]] = []
-        for rxn_key, is_forward, best_row in candidates:
-            cached = self._recycle_cache.get(sys_key, rxn_key, is_forward)
+        miss_sigs: list[str] = []
+        for rxn_key, is_forward, best_row, sig in cand_with_sig:
+            cached = self._recycle_cache.get(
+                sys_key, rxn_key, is_forward, site_signature=sig
+            )
             if cached is None:
                 misses.append((rxn_key, is_forward, best_row))
-            elif cached.rate_corrected is not None:
-                overrides[(rxn_key, is_forward)] = float(cached.rate_corrected)
-                if cached.success:
-                    recycled_keys.add((rxn_key, is_forward))
+                miss_sigs.append(sig)
+            else:
+                raw_results[(rxn_key, is_forward)].append((sig, cached))
 
         if misses:
-            for res in self._execute_recycle_misses(
+            exec_res = self._execute_recycle_misses(
                 system, misses, eff_workers=eff_workers, is_serial=is_serial
-            ):
+            )
+            for res, sig in zip(exec_res, miss_sigs, strict=True):
                 self._recycle_cache.put(
-                    sys_key, res.rxn_key, res.is_forward, res
+                    sys_key,
+                    res.rxn_key,
+                    res.is_forward,
+                    res,
+                    site_signature=sig,
                 )
-                if res.rate_corrected is not None:
-                    overrides[(res.rxn_key, res.is_forward)] = float(
-                        res.rate_corrected
-                    )
-                    if res.success:
-                        recycled_keys.add((res.rxn_key, res.is_forward))
+                raw_results[(res.rxn_key, res.is_forward)].append((sig, res))
                 self.logger.info(self._reformat_message(res.message))
 
+        overrides, site_overrides, recycled_keys = (
+            self._aggregate_recycling_overrides(
+                raw_results, cand_meta, ch_by_key
+            )
+        )
         if not overrides:
-            return None, recycled_keys
+            return None, None, recycled_keys
         tot_after = sum(
-            ch.total_rate(self.gas_pressure_dct, overrides) for ch in channels
+            ch.total_rate(self.gas_pressure_dct, overrides, site_overrides)
+            for ch in channels
         )
         if tot_after <= 0.0:
             self.logger.warning(
@@ -354,8 +476,8 @@ class OTFKMC(ExplorationBase):
                     "falling back to cataloged rates for this step."
                 )
             )
-            return None, set()
-        return overrides, recycled_keys
+            return None, None, set()
+        return overrides, (site_overrides or None), recycled_keys
 
     @property
     def istep(self) -> int:
@@ -413,10 +535,26 @@ class OTFKMC(ExplorationBase):
         start = perf_counter()
         sub_policy = getattr(self, "_substrate_policy", None)
         rigid_key: str | None = None
+        eff_n_clean: int | None = None
+        if sub_policy is not None and sub_policy.use_rigid_substrate_key:
+            eff_n_clean = sub_policy.n_clean_substrate
+            if eff_n_clean is None:
+                if self._inferred_n_clean_substrate is not None:
+                    eff_n_clean = self._inferred_n_clean_substrate
+                else:
+                    from rxnetgen.runner.common._substrate import (
+                        infer_n_clean_substrate,
+                    )
+
+                    eff_n_clean = infer_n_clean_substrate(
+                        system, policy=sub_policy
+                    )
+                    if eff_n_clean is not None:
+                        self._inferred_n_clean_substrate = int(eff_n_clean)
         if (
             sub_policy is not None
             and sub_policy.use_rigid_substrate_key
-            and sub_policy.n_clean_substrate is not None
+            and eff_n_clean is not None
         ):
             from rxnetgen.runner.common._substrate import (
                 build_substrate_reference,
@@ -426,16 +564,17 @@ class OTFKMC(ExplorationBase):
             if self._substrate_reference is None:
                 self._substrate_reference = build_substrate_reference(
                     system,
-                    n_clean_substrate=sub_policy.n_clean_substrate,
+                    n_clean_substrate=eff_n_clean,
                     parse_bonds=self.config.bonds,
                 )
             rigid_key = canonical_rigid_substrate_key(
                 system,
-                n_clean_substrate=sub_policy.n_clean_substrate,
+                n_clean_substrate=eff_n_clean,
                 reference_substrate=self._substrate_reference,
                 bonds=self.config.bonds,
             )
             if rigid_key in self._explored_rigid_keys:
+                self._explored_rigid_keys.move_to_end(rigid_key)
                 cached_e = self._explored_rigid_keys[rigid_key]
                 otfkmc_info.energy_real = cached_e
                 otfkmc_info.cost_exploration = perf_counter() - start
@@ -461,6 +600,9 @@ class OTFKMC(ExplorationBase):
             expl_success, energy_real = self.explore(system)
         if expl_success and rigid_key is not None:
             self._explored_rigid_keys[rigid_key] = float(energy_real)
+            self._explored_rigid_keys.move_to_end(rigid_key)
+            while len(self._explored_rigid_keys) > _RIGID_KEY_CACHE_MAX:
+                self._explored_rigid_keys.popitem(last=False)
         otfkmc_info.energy_real = energy_real
         elapsed = perf_counter() - start
         otfkmc_info.cost_exploration = elapsed
@@ -716,6 +858,140 @@ class OTFKMC(ExplorationBase):
         self.logger.info(self._reformat_message("-" * self._log_length))
         return matching_dct, reuse_mode, is_serial, eff_workers
 
+    def _build_mcamc_coset_channels(
+        self,
+        matching_dct: dict[tuple[str, bool], np.ndarray],
+        base_channels: list[ChannelRate],
+    ) -> tuple[list[ChannelRate], dict[tuple[Any, ...], np.ndarray]]:
+        """Split ``base_channels`` into per-coset micro-channels for MCAMC."""
+        per_coset: list[ChannelRate] = []
+        coset_mm: dict[tuple[Any, ...], np.ndarray] = {}
+        for ch in base_channels:
+            key = (ch.rxn_key, ch.is_forward)
+            mm = matching_dct.get(key)
+            if mm is None or not isinstance(mm, np.ndarray) or mm.size == 0:
+                per_coset.append(ch)
+                continue
+            n_r, gens = _get_network_aut_gens(
+                self.network, ch.rxn_key, ch.is_forward
+            )
+            rows, _ = normalize_match_rows(mm, n_r=n_r)
+            cosets = partition_rows_by_aut_gens(rows, gens)
+            coset_mm[key] = rows
+            if len(cosets) <= 1:
+                sig = canonical_site_signature(rows)
+                per_coset.append(
+                    ChannelRate(
+                        rxn_key=ch.rxn_key,
+                        is_forward=ch.is_forward,
+                        nmatched=1,
+                        base_rate=ch.base_rate,
+                        has_gas=ch.has_gas,
+                        gas_key=ch.gas_key,
+                        site_signature=sig,
+                    )
+                )
+                coset_mm[(ch.rxn_key, ch.is_forward, sig)] = rows
+            else:
+                for comp in cosets:
+                    sub = rows[comp]
+                    sig = canonical_site_signature(sub)
+                    per_coset.append(
+                        ChannelRate(
+                            rxn_key=ch.rxn_key,
+                            is_forward=ch.is_forward,
+                            nmatched=1,
+                            base_rate=ch.base_rate,
+                            has_gas=ch.has_gas,
+                            gas_key=ch.gas_key,
+                            site_signature=sig,
+                        )
+                    )
+                    coset_mm[(ch.rxn_key, ch.is_forward, sig)] = sub
+        return per_coset, coset_mm
+
+    def _coset_signature_for_row(
+        self,
+        rxn_key: str,
+        is_forward: bool,
+        eff_payload: ApplyPayload,
+        full_match_mode: np.ndarray | None,
+        chosen_row: np.ndarray | None,
+    ) -> str:
+        """Return canonical coset signature for ``chosen_row``."""
+        if chosen_row is None:
+            return ""
+        row_1d = np.asarray(chosen_row, dtype=int).ravel()
+        if row_1d.size == 0:
+            return ""
+        if (
+            full_match_mode is None
+            or np.asarray(full_match_mode).ndim < 2
+            or len(full_match_mode) <= 1
+        ):
+            return canonical_site_signature(row_1d)
+        _, gens = _get_network_aut_gens(self.network, rxn_key, is_forward)
+        rows, _ = normalize_match_rows(full_match_mode, n_r=len(eff_payload.R))
+        cosets = partition_rows_by_aut_gens(rows, gens)
+        target_tup = tuple(int(x) for x in row_1d.tolist())
+        for comp in cosets:
+            sub = rows[comp]
+            if any(
+                tuple(int(x) for x in r.tolist()) == target_tup for r in sub
+            ):
+                return canonical_site_signature(sub)
+        return canonical_site_signature(row_1d)
+
+    def _rematch_mcamc_exit_coset(
+        self,
+        apply_base: System,
+        eff_payload: ApplyPayload,
+        rxn_key: str,
+        is_forward: bool,
+        sel_tol: float,
+        jump_site_sig: str,
+    ) -> np.ndarray | None:
+        """Re-match MCAMC exit state and narrow to ``jump_site_sig`` coset."""
+        rematched = _match_pattern(
+            self.config, apply_base, eff_payload.R, tolerance=sel_tol
+        )
+        if rematched is None or not jump_site_sig:
+            return rematched
+        _, gens = _get_network_aut_gens(self.network, rxn_key, is_forward)
+        r_rows, _ = normalize_match_rows(rematched, n_r=len(eff_payload.R))
+        for comp in partition_rows_by_aut_gens(r_rows, gens):
+            sub_rows = r_rows[comp]
+            if canonical_site_signature(sub_rows) == jump_site_sig:
+                return sub_rows
+        return rematched
+
+    def _resolve_bkl_site_weights(
+        self,
+        rxn_key: str,
+        is_forward: bool,
+        was_mcamc_jump: bool,
+        sb_decision: SuperbasinDecision,
+        channels: list[ChannelRate],
+    ) -> tuple[dict[str, float] | None, float]:
+        """Extract per-coset sampling weights for ``(rxn_key, is_forward)``."""
+        if was_mcamc_jump or not sb_decision.site_rate_overrides:
+            return None, 1.0
+        weights = {
+            s_sig: r_val
+            for (rk, fwd, s_sig), r_val in (
+                sb_decision.site_rate_overrides.items()
+            )
+            if rk == rxn_key and fwd == is_forward
+        }
+        if not weights:
+            return None, 1.0
+        default_w = 1.0
+        for ch in channels:
+            if ch.rxn_key == rxn_key and ch.is_forward == is_forward:
+                default_w = ch.effective_rate(self.gas_pressure_dct)
+                break
+        return weights, default_w
+
     def _select_and_apply_kmc_transition(
         self,
         system: System,
@@ -739,10 +1015,16 @@ class OTFKMC(ExplorationBase):
         IncrementalTransition,
         bool,
         str,
+        str,
     ]:
         """Select channel via MCAMC/BKL, apply it, and verify product graph."""
         from rxnetgen.runner.common._engine import (
             compute_product_must_intersect,
+        )
+        from rxnetgen.runner.common._substrate import (
+            apply_substrate_policy_to_atoms,
+            apply_substrate_policy_to_graph,
+            strip_all_fixed_for_graphatoms,
         )
 
         verify_prod = bool(getattr(rec_cfg, "verify_product_graph", False))
@@ -753,20 +1035,28 @@ class OTFKMC(ExplorationBase):
         )
         blocked_channels: set[tuple[str, bool]] = set()
         for attempt_idx in range(max_retries + 1):
+            jump_site_sig = ""
             if sb_decision.mcamc_jump is not None and attempt_idx == 0:
                 jump = sb_decision.mcamc_jump
                 selected_rxn_key = jump.rxn_key
                 rxn_is_forward = jump.is_forward
                 dt, rate_tot = jump.dt, jump.rate_tot
                 match_mode = jump.match_mode
+                jump_site_sig = str(jump.site_signature or "")
+                exit_at = apply_substrate_policy_to_atoms(
+                    self.config, jump.exit_atoms
+                )
                 apply_base: System | Atoms = (
-                    System.from_ase(
-                        atoms=jump.exit_atoms,
-                        parse_bonds=self.config.bonds,  # type: ignore[arg-type]
-                        parse_atoms_is_outer_or_not=True,
+                    apply_substrate_policy_to_graph(
+                        self.config,
+                        System.from_ase(
+                            atoms=strip_all_fixed_for_graphatoms(exit_at),
+                            parse_bonds=self.config.bonds,  # type: ignore[arg-type]
+                            parse_atoms_is_outer_or_not=True,
+                        ),
                     )
                     if match_mode is None
-                    else jump.exit_atoms
+                    else exit_at
                 )
                 prev_state_for_sb = jump.exit_state_key
                 was_mcamc_jump = True
@@ -798,6 +1088,26 @@ class OTFKMC(ExplorationBase):
             )
             if not rxn_is_forward:
                 selected_info = selected_info.reversed
+
+            sel_tol = _tolerance_for_cluster(
+                self.config, self.network, selected_info.for_cluster
+            )
+            # Re-match on >500-atom MCAMC jumps where store_mm was omitted,
+            # filtering to the exact exit coset when site_signature is known.
+            if (
+                was_mcamc_jump
+                and match_mode is None
+                and isinstance(apply_base, System)
+            ):
+                match_mode = self._rematch_mcamc_exit_coset(
+                    apply_base,
+                    eff_payload,
+                    selected_rxn_key,
+                    rxn_is_forward,
+                    sel_tol,
+                    jump_site_sig,
+                )
+
             if match_mode is not None and not isinstance(
                 match_mode, np.ndarray
             ):
@@ -805,8 +1115,15 @@ class OTFKMC(ExplorationBase):
                 self.logger.error(self._reformat_message(msg))
                 raise AssertionError(msg)
 
-            sel_tol = _tolerance_for_cluster(
-                self.config, self.network, selected_info.for_cluster
+            _, sel_gens = _get_network_aut_gens(
+                self.network, selected_rxn_key, rxn_is_forward
+            )
+            ch_weights, ch_def_w = self._resolve_bkl_site_weights(
+                selected_rxn_key,
+                rxn_is_forward,
+                was_mcamc_jump,
+                sb_decision,
+                channels,
             )
             chosen_row = (
                 select_match_row_for_apply(
@@ -816,6 +1133,10 @@ class OTFKMC(ExplorationBase):
                     select_mode="random",
                     p_graph=eff_payload.P,
                     g_graph=eff_payload.G,
+                    aut_gens=sel_gens,
+                    tolerance=sel_tol,
+                    site_weights=ch_weights,
+                    default_site_weight=ch_def_w,
                 )
                 if match_mode is not None
                 else None
@@ -840,6 +1161,9 @@ class OTFKMC(ExplorationBase):
                 )
                 self.logger.error(self._reformat_message(msg))
                 raise AssertionError(msg)
+            apply_result = apply_substrate_policy_to_atoms(
+                self.config, apply_result
+            )
             cand_transition = advance_system_incrementally(
                 self.config,
                 system,
@@ -890,13 +1214,24 @@ class OTFKMC(ExplorationBase):
                     self.logger.error(self._reformat_message(msg))
                     raise RuntimeError(msg)
 
+            site_sig = (
+                jump_site_sig
+                if jump_site_sig
+                else self._coset_signature_for_row(
+                    selected_rxn_key,
+                    rxn_is_forward,
+                    eff_payload,
+                    match_mode,
+                    chosen_row,
+                )
+            )
             return (
                 df,
                 selected_rxn_key,
                 rxn_is_forward,
                 dt,
                 rate_tot,
-                match_mode,
+                chosen_row if chosen_row is not None else match_mode,
                 selected_info,
                 eff_payload,
                 apply_result,
@@ -904,6 +1239,7 @@ class OTFKMC(ExplorationBase):
                 cand_transition,
                 was_mcamc_jump,
                 prev_state_for_sb,
+                site_sig,
             )
 
         msg = (
@@ -933,6 +1269,7 @@ class OTFKMC(ExplorationBase):
         cand_transition: IncrementalTransition,
         was_mcamc_jump: bool,
         prev_state_for_sb: str,
+        site_sig: str = "",
     ) -> None:
         """Log, update gas/reconstruction/superbasin state, and record step."""
         df_data = self.__df_data
@@ -985,11 +1322,9 @@ class OTFKMC(ExplorationBase):
             )
         next_sys = self._inc_state.record_step_transition(cand_transition)
         if self._superbasin.enabled:
-            site_sig = ""
-            if match_mode is not None:
-                mm_arr = np.asarray(match_mode, dtype=int)
-                if mm_arr.ndim == 1 and mm_arr.size > 0:
-                    site_sig = ",".join(str(i) for i in sorted(mm_arr.tolist()))
+            eff_site_sig = site_sig
+            if not eff_site_sig and match_mode is not None:
+                eff_site_sig = canonical_site_signature(match_mode)
             sb_next_key = state_key_for_superbasin(
                 next_sys,
                 tolerance=float(
@@ -1009,7 +1344,7 @@ class OTFKMC(ExplorationBase):
                 prev_channels=channels,
                 env_pressure=self.gas_pressure_dct,
                 was_mcamc_jump=was_mcamc_jump,
-                site_signature=site_sig,
+                site_signature=eff_site_sig,
             )
             sb_every = max(
                 1,
@@ -1081,23 +1416,23 @@ class OTFKMC(ExplorationBase):
                 rec_cfg = (
                     getattr(self.config, "recycling", None) or RecyclingConfig()
                 )
+                rec_enabled = (
+                    str(getattr(rec_cfg, "mode", "off")).lower() != "off"
+                )
                 sys_key = (
                     state_key_for_superbasin(
                         system,
                         tolerance=float(
                             getattr(self.config.geometry, "tolerance", 0.0)
                         ),
-                        include_geometry=(
-                            str(getattr(rec_cfg, "mode", "off")).lower()
-                            != "off"
-                        ),
+                        include_geometry=rec_enabled,
                     )
-                    if self._superbasin.enabled
+                    if (self._superbasin.enabled or rec_enabled)
                     else fast_state_key(system)
                 )
                 need_channels = (
                     self._superbasin.enabled
-                    or str(getattr(rec_cfg, "mode", "off")).lower() != "off"
+                    or rec_enabled
                     or bool(getattr(rec_cfg, "verify_product_graph", False))
                 )
                 channels = (
@@ -1107,7 +1442,11 @@ class OTFKMC(ExplorationBase):
                     if need_channels
                     else []
                 )
-                recycle_overrides, recycled_keys = self._run_recycling(
+                (
+                    recycle_overrides,
+                    recycle_site_overrides,
+                    recycled_keys,
+                ) = self._run_recycling(
                     system=system,
                     sys_key=sys_key,
                     channels=channels,
@@ -1115,16 +1454,25 @@ class OTFKMC(ExplorationBase):
                     eff_workers=eff_workers,
                     is_serial=is_serial,
                 )
+                sb_channels = channels
+                sb_matching: dict[tuple[Any, ...], np.ndarray] = dict(
+                    matching_dct
+                )
+                if self._superbasin.scheme == "mcamc" and channels:
+                    sb_channels, sb_matching = self._build_mcamc_coset_channels(
+                        matching_dct, channels
+                    )
                 sb_decision = prepare_superbasin_decision(
                     self._superbasin,
                     rec_cfg,
                     system,
                     sys_key,
                     energy_real,
-                    channels,
-                    matching_dct,
+                    sb_channels,
+                    sb_matching,
                     self.gas_pressure_dct,
                     recycle_overrides,
+                    recycle_site_overrides,
                 )
                 (
                     df,
@@ -1140,12 +1488,13 @@ class OTFKMC(ExplorationBase):
                     cand_transition,
                     was_mcamc_jump,
                     prev_state_for_sb,
+                    site_sig,
                 ) = self._select_and_apply_kmc_transition(
                     system,
                     sys_key,
                     rec_cfg,
                     sb_decision,
-                    channels,
+                    sb_channels,
                     matching_dct,
                     nmatched_override,
                 )
@@ -1155,7 +1504,7 @@ class OTFKMC(ExplorationBase):
                     df=df,
                     sb_decision=sb_decision,
                     recycled_keys=recycled_keys,
-                    channels=channels,
+                    channels=sb_channels,
                     selected_rxn_key=selected_rxn_key,
                     rxn_is_forward=rxn_is_forward,
                     dt=dt,
@@ -1167,6 +1516,7 @@ class OTFKMC(ExplorationBase):
                     cand_transition=cand_transition,
                     was_mcamc_jump=was_mcamc_jump,
                     prev_state_for_sb=prev_state_for_sb,
+                    site_sig=site_sig,
                 )
         finally:
             if self._superbasin.enabled:

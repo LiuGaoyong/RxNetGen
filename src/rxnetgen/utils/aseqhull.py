@@ -72,6 +72,87 @@ def _collect_2d_voronoi_edges(
     return edges
 
 
+def _periodic_local_cloud(
+    pos_all: np.ndarray,
+    nums_all: np.ndarray,
+    index: int,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    local_cutoff: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Collect all periodic images within ``local_cutoff`` (min 3x3x3 tile)."""
+    center_pos = pos_all[int(index)]
+    # Determine per-axis tile radius covering local_cutoff (at least 1 on PBC).
+    cell_arr = np.asarray(cell, dtype=float)
+    vol = abs(float(np.linalg.det(cell_arr)))
+    ranges: list[range] = []
+    for ax in range(3):
+        if not bool(pbc[ax]):
+            ranges.append(range(0, 1))
+            continue
+        other = [j for j in range(3) if j != ax]
+        area = float(
+            np.linalg.norm(np.cross(cell_arr[other[0]], cell_arr[other[1]]))
+        )
+        height = vol / area if area > 1e-12 else 0.0
+        n_rep = (
+            max(1, min(3, int(np.ceil(float(local_cutoff) / height))))
+            if height > 1e-6
+            else 1
+        )
+        ranges.append(range(-n_rep, n_rep + 1))
+
+    # First bring all atoms to the MIC nearest image around center_pos so the
+    # 3x3x3 periodic shell is centered symmetrically around center_pos.
+    rel_mic, _ = find_mic(
+        pos_all - center_pos,
+        cell_arr,
+        pbc=pbc,  # type: ignore[arg-type]
+    )
+    base_pos = center_pos + np.asarray(rel_mic, dtype=float)
+
+    pts_parts: list[np.ndarray] = []
+    nums_parts: list[np.ndarray] = []
+    dists_parts: list[np.ndarray] = []
+    local_center = -1
+    n_seen = 0
+    for sx in ranges[0]:
+        for sy in ranges[1]:
+            for sz in ranges[2]:
+                shift = sx * cell_arr[0] + sy * cell_arr[1] + sz * cell_arr[2]
+                img = base_pos + shift
+                d_img = np.linalg.norm(img - center_pos, axis=1)
+                mask = d_img <= float(local_cutoff)
+                is_zero_shift = sx == 0 and sy == 0 and sz == 0
+                if is_zero_shift:
+                    mask[int(index)] = True
+                kept = np.flatnonzero(mask)
+                if kept.size == 0:
+                    continue
+                if is_zero_shift:
+                    local_center = n_seen + int(
+                        np.searchsorted(kept, int(index))
+                    )
+                pts_parts.append(img[kept])
+                nums_parts.append(nums_all[kept])
+                dists_parts.append(d_img[kept])
+                n_seen += int(kept.size)
+
+    if not pts_parts or local_center < 0:
+        return (
+            np.empty((0, 3), dtype=float),
+            np.empty(0, dtype=int),
+            np.empty(0, dtype=float),
+            -1,
+        )
+    return (
+        np.vstack(pts_parts),
+        np.concatenate(nums_parts),
+        np.concatenate(dists_parts),
+        local_center,
+    )
+
+
 def get_voronoi_edge_positions(
     atoms: Atoms,
     index: int,
@@ -90,31 +171,32 @@ def get_voronoi_edge_positions(
     use_pbc = bool(np.any(pbc))
 
     if use_pbc:
-        rel_all, dists_all = find_mic(
-            pos_all - center_pos,
-            atoms.get_cell(),
-            pbc=pbc,  # type: ignore[arg-type]
+        pts_3d, local_nums, local_dists, local_center = _periodic_local_cloud(
+            pos_all,
+            nums_all,
+            int(index),
+            np.asarray(atoms.get_cell().array, dtype=float),
+            pbc,
+            float(local_cutoff),
         )
-        unwrapped_all = center_pos + rel_all
-    else:
-        unwrapped_all = pos_all
+        if len(pts_3d) < 4 or local_center < 0:
+            return []
+    elif n_total > 64:
         dists_all = np.linalg.norm(pos_all - center_pos, axis=1)
-
-    if use_pbc or n_total > 64:
         keep_mask = dists_all <= float(local_cutoff)
         keep_mask[int(index)] = True
         local_sys_idxs = np.flatnonzero(keep_mask)
         if len(local_sys_idxs) < 4:
             return []
         local_center = int(np.searchsorted(local_sys_idxs, int(index)))
-        pts_3d = unwrapped_all[local_sys_idxs]
+        pts_3d = pos_all[local_sys_idxs]
         local_nums = nums_all[local_sys_idxs]
         local_dists = dists_all[local_sys_idxs]
     else:
         local_center = int(index)
-        pts_3d = unwrapped_all.copy()
+        pts_3d = pos_all.copy()
         local_nums = nums_all
-        local_dists = dists_all
+        local_dists = np.linalg.norm(pos_all - center_pos, axis=1)
 
     sel_arr = np.asarray(select, dtype=bool)
     pts_proj = pts_3d[:, sel_arr]
@@ -154,16 +236,18 @@ def get_voronoi_edge_positions(
         else _collect_2d_voronoi_edges(vor, first_set, center_proj)
     )
     specs: list[tuple[str, np.ndarray, np.ndarray]] = []
-    for k, (first, second) in enumerate(sorted(set(lst))):
+    seen_keys: set[str] = set()
+    for first, second in sorted(set(lst)):
         inter_3d = center_pos.copy()
         final_3d = center_pos.copy()
         inter_3d[sel_arr] = vor.vertices[first]
         final_3d[sel_arr] = vor.vertices[second]
-        key = (
-            f"{index}-{k}-{_format_pos_key(inter_3d)}>"
-            f"{_format_pos_key(final_3d)}"
-        )
+        key = f"{index}-{_format_pos_key(inter_3d)}>{_format_pos_key(final_3d)}"
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         specs.append((key, inter_3d, final_3d))
+    specs.sort(key=lambda item: item[0])
     return specs
 
 

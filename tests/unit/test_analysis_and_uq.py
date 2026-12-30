@@ -217,6 +217,193 @@ def test_mkm_campbell_drc_dsc_and_hierarchical_bayesian_cancellation() -> None:
     assert uq.cancellation_ratio < 0.25
 
 
+def test_stiff_mkm_convergence_and_parallel_bayesian_uq_parity() -> None:
+    """Verify stiff multi-step MKM convergence and multi-worker UQ parity."""
+    from ase.units import kB
+
+    temp = 440.0
+    kbt = kB * temp
+    nu = 1.0e13
+
+    def _k(ea: float, p_fac: float = 1.0) -> float:
+        return p_fac * nu * math.exp(-ea / kbt)
+
+    species = [
+        "*",
+        "CO2*",
+        "H*",
+        "COOH*",
+        "CO*",
+        "CHO*",
+        "CH2O*",
+        "CH3O*",
+        "CH2*",
+        "CH2CO*",
+        "CH3CH2O*",
+    ]
+    steps = [
+        ElementaryStep(
+            "CO2_ads",
+            {"*": 1},
+            {"CO2*": 1},
+            _k(0.15, 1e-3),
+            _k(0.55),
+            reaction_class="adsorption",
+        ),
+        ElementaryStep(
+            "H2_ads",
+            {"*": 2},
+            {"H*": 2},
+            _k(0.10, 3e-3),
+            _k(0.75),
+            reaction_class="adsorption",
+        ),
+        ElementaryStep(
+            "CO2_to_COOH",
+            {"CO2*": 1, "H*": 1},
+            {"COOH*": 1, "*": 1},
+            _k(0.72),
+            _k(0.58),
+            reaction_class="hydrogenation",
+        ),
+        ElementaryStep(
+            "COOH_to_CO",
+            {"COOH*": 1},
+            {"CO*": 1},
+            _k(0.68),
+            _k(1.05),
+            gas_products={"H2O": 1},
+            reaction_class="CO_cleavage",
+        ),
+        ElementaryStep(
+            "CO_des",
+            {"CO*": 1},
+            {"*": 1},
+            _k(1.18),
+            _k(0.35, 1e-6),
+            gas_products={"CO": 1},
+            reaction_class="desorption",
+        ),
+        ElementaryStep(
+            "CO_to_CHO",
+            {"CO*": 1, "H*": 1},
+            {"CHO*": 1, "*": 1},
+            _k(0.86),
+            _k(0.52),
+            reaction_class="hydrogenation",
+        ),
+        ElementaryStep(
+            "CHO_to_CH2O",
+            {"CHO*": 1, "H*": 1},
+            {"CH2O*": 1, "*": 1},
+            _k(0.66),
+            _k(0.62),
+            reaction_class="hydrogenation",
+        ),
+        ElementaryStep(
+            "CH2O_to_CH3O",
+            {"CH2O*": 1, "H*": 1},
+            {"CH3O*": 1, "*": 1},
+            _k(0.62),
+            _k(0.70),
+            reaction_class="hydrogenation",
+        ),
+        ElementaryStep(
+            "CH3O_to_CH3OH",
+            {"CH3O*": 1, "H*": 1},
+            {"*": 2},
+            _k(0.98),
+            _k(1.15, 1e-6),
+            gas_products={"CH3OH": 1},
+            reaction_class="C1_product",
+        ),
+        ElementaryStep(
+            "CH2O_to_CH2",
+            {"CH2O*": 1, "H*": 1},
+            {"CH2*": 1, "*": 1},
+            _k(0.78),
+            _k(0.95),
+            gas_products={"H2O": 1},
+            reaction_class="CO_cleavage",
+        ),
+        ElementaryStep(
+            "CH2_to_CH4",
+            {"CH2*": 1, "H*": 2},
+            {"*": 3},
+            _k(0.94),
+            _k(1.30, 1e-6),
+            gas_products={"CH4": 1},
+            reaction_class="C1_product",
+        ),
+        ElementaryStep(
+            "CC_coupling",
+            {"CH2*": 1, "CO*": 1},
+            {"CH2CO*": 1, "*": 1},
+            _k(0.74),
+            _k(0.92),
+            reaction_class="CC_coupling",
+        ),
+        ElementaryStep(
+            "CH2CO_to_EtO",
+            {"CH2CO*": 1, "H*": 2},
+            {"CH3CH2O*": 1, "*": 2},
+            _k(0.64),
+            _k(0.85),
+            reaction_class="hydrogenation",
+        ),
+        ElementaryStep(
+            "EtO_to_EtOH",
+            {"CH3CH2O*": 1, "H*": 1},
+            {"*": 2},
+            _k(0.76),
+            _k(1.10, 1e-6),
+            gas_products={"EtOH": 1},
+            reaction_class="C2_product",
+        ),
+    ]
+    res = solve_steady_state_mkm(species, steps)
+    assert res.converged is True
+    assert res.max_residual < 1e-8
+    assert res.product_tofs["EtOH"] == pytest.approx(4.681544e-2, rel=1e-5)
+    assert res.product_tofs["CH3OH"] == pytest.approx(3.574020e-1, rel=1e-5)
+
+    uq_serial = hierarchical_bayesian_variance_decomposition(
+        species,
+        steps,
+        product_a="EtOH",
+        product_b="CH3OH",
+        temperature=temp,
+        sigma_class_ev=0.20,
+        sigma_event_ev=0.08,
+        n_class_draws=6,
+        n_event_draws=4,
+        seed=2026,
+        workers=1,
+    )
+    uq_parallel = hierarchical_bayesian_variance_decomposition(
+        species,
+        steps,
+        product_a="EtOH",
+        product_b="CH3OH",
+        temperature=temp,
+        sigma_class_ev=0.20,
+        sigma_event_ev=0.08,
+        n_class_draws=6,
+        n_event_draws=4,
+        seed=2026,
+        workers=2,
+    )
+    assert uq_parallel.mean_log_tof == pytest.approx(
+        uq_serial.mean_log_tof, rel=1e-12
+    )
+    assert uq_parallel.var_log_tof_total == pytest.approx(
+        uq_serial.var_log_tof_total, rel=1e-12
+    )
+    assert uq_parallel.cancellation_ratio == pytest.approx(
+        uq_serial.cancellation_ratio, rel=1e-12
+    )
+
+
 def test_dynamic_observables_psd_ablation_and_ood_quarantine(
     tmp_path: Path,
 ) -> None:

@@ -22,9 +22,9 @@ bonds:
 # Swap to EMT (`calculator._target_=ase.calculators.emt.EMT`) for fast dry runs
 calculator:
   _target_: arrayff.interfaces.ase.ArrayFFCalculator
-  potential:
-    _target_: arrayff.models.external.NequIP
-    model_path: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
+  _args_:
+    - _target_: arrayff.models.external.NequIP
+      model: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
 
 outputs: ./rxngen_out
 run_type: rxngen
@@ -71,7 +71,7 @@ event:
   check_frequency: false
   prefactor_mode: fixed
   default_prefactor: 1.0e13
-  simplified_threshold: 6.5
+  simplified_threshold: 3.1
   gas_sticking:
     "O=C=O": 1.0   # CO2
     "[H][H]": 1.0  # H2

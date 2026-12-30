@@ -8,7 +8,6 @@ import numpy as np
 from ase import Atoms
 from ase.data import covalent_radii as COV_RADII
 from ase.geometry import find_mic
-from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import SysGraph, System
 
 from rxnetgen.config import Config
@@ -16,9 +15,12 @@ from rxnetgen.reaction import ApplyPayload, EventBase
 from rxnetgen.reaction._event import (
     _pattern_spanning_edges,
     _unwrap_coords_along_tree,
+    _unwrap_coords_batch_along_tree,
     normalize_match_row,
     normalize_match_rows,
 )
+from rxnetgen.reaction._geometry_apply import _unwrap_adsorbate_positions_from_p
+from rxnetgen.reaction._graph_ops import _orthogonal_rmsd_batch
 
 __all__ = [
     "_match_row_to_sys_indices",
@@ -66,22 +68,15 @@ def best_match_rmsd(
         sys_pbc = system.pbc
     n_r = len(payload.R)
     rows = arr.reshape(1, -1) if arr.ndim == 1 else arr
-    best_row = rows[0]
-    best_val = float("inf")
-    for row in rows:
-        sys_idx = _match_row_to_sys_indices(row, n_r)
-        pos_sys = (
-            _unwrap_coords_along_tree(
-                pos_sys_all[sys_idx], tree, sys_cell, sys_pbc
-            )
-            if use_sys_pbc
-            else pos_sys_all[sys_idx]
+    compact_rows, _ = normalize_match_rows(rows, n_r=n_r)
+    pos_batch = pos_sys_all[compact_rows]
+    if use_sys_pbc:
+        pos_batch = _unwrap_coords_batch_along_tree(
+            pos_batch, tree, sys_cell, sys_pbc
         )
-        _, _, rmsd = kabsch(A=pos_r, B=pos_sys)
-        if float(rmsd) < best_val:
-            best_val = float(rmsd)
-            best_row = row
-    return best_row, best_val
+    _, rmsds = _orthogonal_rmsd_batch(pos_r, pos_batch, allow_reflection=True)
+    best_idx = int(np.argmin(rmsds))
+    return rows[best_idx], float(rmsds[best_idx])
 
 
 def _pairwise_clash(
@@ -153,15 +148,10 @@ def _prepare_clash_template(
     ads_pos_p: np.ndarray | None = None
     ads_nums: np.ndarray | None = None
     if is_ads:
-        ads_pos_p = np.array(p_graph.positions[n_r:], dtype=float, copy=True)
         ads_nums = np.asarray(p_graph.numbers[n_r:], dtype=int)
-        if p_graph.is_periodic:
-            ads_delta, _ = find_mic(
-                ads_pos_p - np.asarray(p_graph.positions[0], dtype=float),
-                p_graph.ase_cell,
-                pbc=p_graph.ase_pbc,  # type: ignore[arg-type]
-            )
-            ads_pos_p = (pos_r[0] + raw_diff[0]) + ads_delta
+        ads_pos_p = _unwrap_adsorbate_positions_from_p(
+            p_graph, n_r, pos_r, raw_diff
+        )
     centroid_r = np.mean(pos_r, axis=0)
     return (
         tree,
@@ -227,18 +217,19 @@ def filter_steric_clashes(
     clash_cutoff = max(4.5, 2.2 * float(scale) * max_cov + 0.5)
     spatial_index = system.get_spatial_index(cutoff=clash_cutoff)
 
-    valid_rows: list[np.ndarray] = []
-    for row in rows_compact:
-        pos_sys = (
-            _unwrap_coords_along_tree(sys_pos_all[row], tree, sys_cell, sys_pbc)
-            if use_sys_pbc
-            else sys_pos_all[row]
+    pos_batch = sys_pos_all[rows_compact]
+    if use_sys_pbc:
+        pos_batch = _unwrap_coords_batch_along_tree(
+            pos_batch, tree, sys_cell, sys_pbc
         )
-        try:
-            rot, _, _ = kabsch(A=pos_r, B=pos_sys)
-        except Exception:
-            continue
-        rot_inv = rot.inv()
+    rot_batch, _ = _orthogonal_rmsd_batch(
+        pos_r, pos_batch, allow_reflection=True
+    )
+
+    valid_rows: list[np.ndarray] = []
+    for row_idx, row in enumerate(rows_compact):
+        pos_sys = pos_batch[row_idx]
+        rot_mat = rot_batch[row_idx]
 
         query_pos_parts: list[np.ndarray] = []
         query_num_parts: list[np.ndarray] = []
@@ -246,8 +237,8 @@ def filter_steric_clashes(
 
         if moved_pat_idxs.size > 0:
             moved_sys = row[moved_pat_idxs]
-            moved_new_pos = sys_pos_all[moved_sys] + rot_inv.apply(
-                raw_diff[moved_pat_idxs]
+            moved_new_pos = sys_pos_all[moved_sys] + (
+                raw_diff[moved_pat_idxs] @ rot_mat
             )
             query_pos_parts.append(moved_new_pos)
             query_num_parts.append(sys_nums_all[moved_sys])
@@ -257,7 +248,7 @@ def filter_steric_clashes(
             excl_parts.append(row[n_p:n_r])
         elif is_ads and ads_pos_p is not None and ads_nums is not None:
             centroid_sys = np.mean(pos_sys, axis=0)
-            new_ads_pos = rot_inv.apply(ads_pos_p - centroid_r) + centroid_sys
+            new_ads_pos = ((ads_pos_p - centroid_r) @ rot_mat) + centroid_sys
             query_pos_parts.append(new_ads_pos)
             query_num_parts.append(ads_nums)
 
@@ -299,17 +290,25 @@ def verify_applied_product(
 ) -> bool:
     """Return True if ``candidate_atoms`` matches ``expected_product``."""
     from . import _helper
+    from ._substrate import (
+        apply_substrate_policy_to_graph,
+        strip_all_fixed_for_graphatoms,
+    )
 
     try:
         cand_sys = (
             candidate_atoms
             if isinstance(candidate_atoms, System)
-            else System.from_ase(
-                atoms=candidate_atoms,
-                parse_bonds=config.bonds,  # type: ignore[arg-type]
-                parse_atoms_is_outer_or_not=True,
+            else apply_substrate_policy_to_graph(
+                config,
+                System.from_ase(
+                    atoms=strip_all_fixed_for_graphatoms(candidate_atoms),
+                    parse_bonds=config.bonds,  # type: ignore[arg-type]
+                    parse_atoms_is_outer_or_not=True,
+                ),
             )
         )
+        assert isinstance(cand_sys, System)
         matched = _helper._match_pattern(
             config,
             cand_sys,

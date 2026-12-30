@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import Any
 
 import numpy as np
@@ -20,10 +21,85 @@ from ._graph_ops import (
 
 __all__ = [
     "_align_pattern_to_atoms",
+    "_unwrap_adsorbate_positions_from_p",
     "apply_adsorption_once",
     "apply_desorption_once",
     "apply_reaction_once",
 ]
+
+
+def _unwrap_adsorbate_positions_from_p(
+    p_graph: SysGraph,
+    n_r: int,
+    pos_r: np.ndarray,
+    raw_diff: np.ndarray,
+) -> np.ndarray:
+    """BFS-unwrap adsorbate atoms ``[n_r : len(p_graph)]`` from host frame."""
+    n_p = len(p_graph)
+    ads_pos = np.array(p_graph.positions[n_r:], dtype=float, copy=True)
+    if not p_graph.is_periodic or n_r <= 0 or n_p <= n_r:
+        return ads_pos
+    p_raw = np.asarray(p_graph.positions, dtype=float)
+    cell = p_graph.ase_cell
+    pbc = p_graph.ase_pbc
+
+    unwrapped = np.empty((n_p, 3), dtype=float)
+    unwrapped[:n_r] = pos_r[:n_r] + raw_diff[:n_r]
+    visited = np.zeros(n_p, dtype=bool)
+    visited[:n_r] = True
+
+    ig = p_graph.get_igraph()
+    queue: deque[int] = deque(range(n_r))
+    while queue:
+        u = queue.popleft()
+        for nbr in ig.neighbors(u):
+            v = int(nbr)
+            if not visited[v]:
+                d_uv, _ = find_mic(
+                    p_raw[v] - p_raw[u],
+                    cell,
+                    pbc=pbc,  # type: ignore[arg-type]
+                )
+                unwrapped[v] = unwrapped[u] + np.asarray(d_uv, dtype=float)
+                visited[v] = True
+                queue.append(v)
+
+    # Handle physisorbed/disconnected adsorbate components via nearest host.
+    while not bool(np.all(visited[n_r:])):
+        rem = np.flatnonzero(~visited)
+        best_d = float("inf")
+        best_h = 0
+        best_v = int(rem[0])
+        best_vec = np.zeros(3, dtype=float)
+        for v in rem.tolist():
+            vecs, dists = find_mic(
+                p_raw[v] - p_raw[:n_r],
+                cell,
+                pbc=pbc,  # type: ignore[arg-type]
+            )
+            h_i = int(np.argmin(dists))
+            if float(dists[h_i]) < best_d:
+                best_d = float(dists[h_i])
+                best_h = h_i
+                best_v = v
+                best_vec = np.asarray(vecs[h_i], dtype=float)
+        unwrapped[best_v] = unwrapped[best_h] + best_vec
+        visited[best_v] = True
+        queue.append(best_v)
+        while queue:
+            u = queue.popleft()
+            for nbr in ig.neighbors(u):
+                v = int(nbr)
+                if not visited[v]:
+                    d_uv, _ = find_mic(
+                        p_raw[v] - p_raw[u],
+                        cell,
+                        pbc=pbc,  # type: ignore[arg-type]
+                    )
+                    unwrapped[v] = unwrapped[u] + np.asarray(d_uv, dtype=float)
+                    visited[v] = True
+                    queue.append(v)
+    return unwrapped[n_r:]
 
 
 def _align_pattern_to_atoms(
@@ -160,19 +236,15 @@ def apply_adsorption_once(
     raw_diff = np.asarray(p_graph.positions[:n_r], dtype=float) - np.asarray(
         r_graph.positions[:n_r], dtype=float
     )
-    ads_pos_p = np.array(p_graph.positions[n_r:], dtype=float, copy=True)
     if p_graph.is_periodic:
         raw_diff, _ = find_mic(
             raw_diff,
             p_graph.ase_cell,
             pbc=p_graph.ase_pbc,  # type: ignore[arg-type]
         )
-        ads_delta, _ = find_mic(
-            ads_pos_p - np.asarray(p_graph.positions[0], dtype=float),
-            p_graph.ase_cell,
-            pbc=p_graph.ase_pbc,  # type: ignore[arg-type]
-        )
-        ads_pos_p = (pos_r[0] + raw_diff[0]) + ads_delta
+    ads_pos_p = _unwrap_adsorbate_positions_from_p(
+        p_graph, n_r, pos_r, raw_diff
+    )
 
     geom_host = atoms.positions.copy()
     geom_host[sys_idx, :] += raw_diff @ rot_mat

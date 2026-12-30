@@ -34,6 +34,7 @@ __all__ = [
     "bond_change_violates_fixed_policy",
     "build_substrate_reference",
     "canonical_rigid_substrate_key",
+    "infer_n_clean_substrate",
     "is_fully_fixed_clean_substrate",
     "resolve_substrate_policy",
     "strip_all_fixed_for_graphatoms",
@@ -88,11 +89,13 @@ class SubstratePolicy:
             if len(arr) == n:
                 return arr
         ads_mask = np.zeros(n, dtype=bool)
-        if (
-            self.n_clean_substrate is not None
-            and 0 < self.n_clean_substrate < n
-        ):
-            ads_mask[self.n_clean_substrate :] = True
+        n_clean = self.n_clean_substrate
+        if n_clean is None and "n_clean_substrate" in atoms.info:
+            raw_nc = atoms.info.get("n_clean_substrate")
+            if raw_nc is not None:
+                n_clean = int(raw_nc)
+        if n_clean is not None and 0 < n_clean < n:
+            ads_mask[n_clean:] = True
         return ads_mask
 
     @staticmethod
@@ -123,8 +126,13 @@ class SubstratePolicy:
         ads_mask = self._resolve_adsorbate_mask(atoms, is_adsorbate)
         mode = self.fix_mode
         if mode == "all":
-            if self.n_clean_substrate is not None:
-                n_sub = min(n, max(0, int(self.n_clean_substrate)))
+            n_clean = self.n_clean_substrate
+            if n_clean is None and "n_clean_substrate" in atoms.info:
+                raw_nc = atoms.info.get("n_clean_substrate")
+                if raw_nc is not None:
+                    n_clean = int(raw_nc)
+            if n_clean is not None:
+                n_sub = min(n, max(0, int(n_clean)))
                 mask = np.zeros(n, dtype=bool)
                 mask[:n_sub] = True
                 mask[ads_mask] = False
@@ -170,7 +178,7 @@ class SubstratePolicy:
         out.info["is_fix"] = mask.copy()
         return out
 
-    def apply_to_graph(self, graph: SysGraph) -> SysGraph:
+    def apply_to_graph[GraphT: SysGraph](self, graph: GraphT) -> GraphT:
         """Apply substrate fixed mask onto ``graph.is_fix`` when valid.
 
         Preserves ``graphatoms 4.2`` ``AtomTag`` invariants: when EVERY atom in
@@ -231,6 +239,34 @@ def strip_all_fixed_for_graphatoms(atoms: Atoms) -> Atoms:
     return cleaned
 
 
+def infer_n_clean_substrate(
+    obj: Atoms | SysGraph,
+    *,
+    policy: SubstratePolicy | None = None,
+) -> int | None:
+    """Infer clean substrate atom count from policy, ``info``, or tags."""
+    if policy is not None and policy.n_clean_substrate is not None:
+        return int(policy.n_clean_substrate)
+    if isinstance(obj, Atoms):
+        raw_nc = obj.info.get("n_clean_substrate")
+        if raw_nc is not None and int(raw_nc) > 0:
+            return int(raw_nc)
+        raw_ads = obj.info.get("is_adsorbate")
+        if raw_ads is not None and len(raw_ads) == len(obj):
+            n_sub = int(np.count_nonzero(~np.asarray(raw_ads, dtype=bool)))
+            return n_sub if n_sub > 0 else None
+        if policy is not None and policy.fix_mode == "all" and len(obj) > 0:
+            return len(obj)
+        return None
+    is_ads = getattr(obj, "is_adsorbate", None)
+    if is_ads is not None and len(is_ads) == len(obj):
+        n_sub = int(np.count_nonzero(~np.asarray(is_ads, dtype=bool)))
+        return n_sub if n_sub > 0 else None
+    if policy is not None and policy.fix_mode == "all" and len(obj) > 0:
+        return len(obj)
+    return None
+
+
 def resolve_substrate_policy(config: Config | None) -> SubstratePolicy:
     """Shortcut returning :meth:`SubstratePolicy.from_config`."""
     return SubstratePolicy.from_config(config)
@@ -248,10 +284,10 @@ def apply_substrate_policy_to_atoms(
     )
 
 
-def apply_substrate_policy_to_graph(
+def apply_substrate_policy_to_graph[GraphT: SysGraph](
     config: Config | None,
-    graph: SysGraph,
-) -> SysGraph:
+    graph: GraphT,
+) -> GraphT:
     """Apply ``config.substrate`` fixed flags onto ``graph``."""
     return SubstratePolicy.from_config(config).apply_to_graph(graph)
 

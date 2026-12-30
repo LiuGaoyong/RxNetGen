@@ -9,7 +9,6 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
-from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import SysGraph, System
 
 from rxnetgen.config import Config
@@ -17,15 +16,20 @@ from rxnetgen.network import ReactionNetwork
 from rxnetgen.reaction import (
     ApplyPayload,
     EventBase,
-    count_distinct_reaction_pathways,
     graph_isomorphism_match,
 )
 from rxnetgen.reaction._graph_ops import (
+    _orthogonal_rmsd_batch,
     _pattern_spanning_edges,
     _unwrap_coords_along_tree,
+    _unwrap_coords_batch_along_tree,
+    count_distinct_reaction_pathways_from_gens,
+    reaction_automorphism_generators,
 )
 
 from ._calc_cache import resolve_worker_config
+
+_BKL_AUT_CACHE_MAX = 4096
 
 __all__ = [
     "SystemMatchSignature",
@@ -33,10 +37,12 @@ __all__ = [
     "_PatternMatchSignature",
     "_fast_int_counts",
     "_geometry_settings",
+    "_get_network_aut_gens",
     "_get_pattern_signature",
     "_match_graph_isomorphism",
     "_match_pattern",
     "_reuse_mode_from_config",
+    "_supports_itlee_equiv",
     "_tolerance_for_cluster",
     "compute_apply",
     "compute_apply_chunk",
@@ -130,6 +136,8 @@ class SystemMatchSignature:
     color_counts: dict[int, int] | None
     nbonds: int
     graph_hash: str | None = None
+    is_periodic: bool = False
+    allow_periodic_itlee: bool = False
 
 
 @dc.dataclass(frozen=True)
@@ -141,9 +149,11 @@ class _PatternMatchSignature:
     elem_counts: tuple[tuple[int, int], ...]
     color_counts: tuple[tuple[int, int], ...] | None
     graph_hash: str | None
+    is_periodic: bool = False
+    allow_periodic_itlee: bool = False
 
 
-_PatternSigKey = tuple[str, int, int]
+_PatternSigKey = tuple[str, int, int, bool, bool]
 _PATTERN_SIG_CACHE: OrderedDict[_PatternSigKey, _PatternMatchSignature] = (
     OrderedDict()
 )
@@ -155,6 +165,22 @@ def _fast_int_counts(arr: np.ndarray) -> dict[int, int]:
     return dict(zip(uniq.tolist(), cnts.tolist(), strict=True))
 
 
+def _supports_itlee_equiv(system: SysGraph, pattern: SysGraph) -> bool:
+    """Return True iff ``pattern.get_itlee_equiv(system, ...)`` is valid.
+
+    Enforces ``GraphAtoms``'s geometric contract explicitly: finite point
+    clouds (``not is_periodic``) are supported, whereas periodic graphs
+    require both objects to opt in via ``_allow_periodic_itlee = True``.
+    """
+    sys_per = bool(getattr(system, "is_periodic", False))
+    pat_per = bool(getattr(pattern, "is_periodic", False))
+    if not sys_per and not pat_per:
+        return True
+    return bool(getattr(system, "_allow_periodic_itlee", False)) and bool(
+        getattr(pattern, "_allow_periodic_itlee", False)
+    )
+
+
 def _get_pattern_signature(pattern: SysGraph) -> _PatternMatchSignature | None:
     pat_numbers = getattr(pattern, "numbers", None)
     if pat_numbers is None:
@@ -164,7 +190,15 @@ def _get_pattern_signature(pattern: SysGraph) -> _PatternMatchSignature | None:
     nbonds = int(len(pat_pair)) if pat_pair is not None else 0
     pat_hash = getattr(pattern, "hash", None)
     hash_str = str(pat_hash) if pat_hash is not None else None
-    cache_key = (hash_str, natoms, nbonds) if hash_str is not None else None
+    is_periodic = bool(getattr(pattern, "is_periodic", False))
+    allow_periodic_itlee = bool(
+        getattr(pattern, "_allow_periodic_itlee", False)
+    )
+    cache_key = (
+        (hash_str, natoms, nbonds, is_periodic, allow_periodic_itlee)
+        if hash_str is not None
+        else None
+    )
     if cache_key is not None:
         cached = _PATTERN_SIG_CACHE.get(cache_key)
         if cached is not None:
@@ -189,6 +223,8 @@ def _get_pattern_signature(pattern: SysGraph) -> _PatternMatchSignature | None:
         elem_counts=elem_tup,
         color_counts=col_tup,
         graph_hash=hash_str,
+        is_periodic=is_periodic,
+        allow_periodic_itlee=allow_periodic_itlee,
     )
     if cache_key is not None:
         _PATTERN_SIG_CACHE[cache_key] = sig
@@ -216,6 +252,10 @@ def system_match_signature(system: System) -> SystemMatchSignature | None:
         color_counts=color_counts,
         nbonds=int(nbonds),
         graph_hash=str(graph_hash) if graph_hash is not None else None,
+        is_periodic=bool(getattr(system, "is_periodic", False)),
+        allow_periodic_itlee=bool(
+            getattr(system, "_allow_periodic_itlee", False)
+        ),
     )
 
 
@@ -232,7 +272,10 @@ def _pattern_can_match_full_graph(
     for z, cnt in pat_sig.elem_counts:
         if sys_sig.elem_counts.get(z, 0) != cnt:
             return False
-    if float(tolerance) > 0.0:
+    supports_itlee = (not sys_sig.is_periodic and not pat_sig.is_periodic) or (
+        sys_sig.allow_periodic_itlee and pat_sig.allow_periodic_itlee
+    )
+    if float(tolerance) > 0.0 and supports_itlee:
         return True
     if pat_sig.nbonds != sys_sig.nbonds:
         return False
@@ -321,21 +364,20 @@ def _match_graph_isomorphism(
             else np.asarray(pattern.positions, dtype=float)
         )
         pos_sys = np.asarray(system.positions, dtype=float)
-        use_sys_pbc = bool(system.is_periodic)
-        valid_rows: list[np.ndarray] = []
-        for row in exact:
-            b_pos = (
-                _unwrap_coords_along_tree(
-                    pos_sys[row], tree, system.ase_cell, system.ase_pbc
-                )
-                if use_sys_pbc
-                else pos_sys[row]
+        pos_batch = pos_sys[exact]
+        if system.is_periodic:
+            pos_batch = _unwrap_coords_batch_along_tree(
+                pos_batch, tree, system.ase_cell, system.ase_pbc
             )
-            if float(kabsch(A=pos_pat, B=b_pos)[2]) <= float(tolerance) + 1e-12:
-                valid_rows.append(row)
-        if valid_rows:
-            return np.asarray(valid_rows, dtype=np.int32)
+        _, rmsds = _orthogonal_rmsd_batch(
+            pos_pat, pos_batch, allow_reflection=allow_reflection
+        )
+        keep = rmsds <= float(tolerance) + 1e-12
+        if bool(np.any(keep)):
+            return np.asarray(exact[keep], dtype=np.int32)
 
+    if not _supports_itlee_equiv(system, pattern):
+        return None
     itlee_res = pattern.get_itlee_equiv(
         system,
         tolerance=float(tolerance),
@@ -411,6 +453,7 @@ def _match_pattern(
 
     algo = _select_subgraph_algorithm(system, pattern, must_intersect)
     _, allow_reflection, max_branches = _geometry_settings(config)
+    relax_cn = bool(getattr(config.geometry, "relax_coordination", False))
     if float(tolerance) > 0.0:
         result = system.get_match_mode(  # type: ignore[call-overload]
             pattern=pattern,
@@ -421,6 +464,7 @@ def _match_pattern(
             use_itlee=True,
             tolerance=float(tolerance),
             other_tolerance=float(tolerance),
+            relax_coordination=relax_cn,
             allow_reflection=allow_reflection,
             max_branches=max_branches,
             must_intersect=must_intersect,
@@ -441,6 +485,38 @@ def _match_pattern(
     return np.asarray(result, dtype=np.int32)
 
 
+def _get_network_aut_gens(
+    network: ReactionNetwork,
+    rxn_key: str,
+    is_forward: bool,
+) -> tuple[int, tuple[np.ndarray, ...]]:
+    """Return cached ``(n_r, aut_gens)`` without re-reading ``db_ts``."""
+    cache: (
+        OrderedDict[tuple[str, bool], tuple[int, tuple[np.ndarray, ...]]] | None
+    ) = getattr(network, "_bkl_aut_gens_cache", None)
+    if cache is None:
+        cache = OrderedDict()
+        network._bkl_aut_gens_cache = cache  # type: ignore[attr-defined]
+    key = (str(rxn_key), bool(is_forward))
+    cached = cache.get(key)
+    if cached is not None:
+        cache.move_to_end(key)
+        return cached
+    info, payload = network.read_event_for_apply(rxn_key)
+    eff = payload if is_forward else payload.reversed
+    t_graph: SysGraph | None = None
+    if info.key_t is not None and network.contain_sysgraph(info.key_t, "ts"):
+        t_graph = network.read_sysgraph(info.key_t, "ts", True)
+    gens = tuple(
+        reaction_automorphism_generators(eff.R, eff.P, t=t_graph, g=eff.G)
+    )
+    entry = (len(eff.R), gens)
+    cache[key] = entry
+    while len(cache) > _BKL_AUT_CACHE_MAX:
+        cache.popitem(last=False)
+    return entry
+
+
 def compute_bkl_nmatched_override(
     network: ReactionNetwork,
     matching_dct: Mapping[tuple[str, bool], np.ndarray],
@@ -451,6 +527,8 @@ def compute_bkl_nmatched_override(
     Uses right-coset partitioning of ``Aut_R(R -> T -> P)`` for both
     ``"subgraph"`` and ``"graph"`` reuse modes so pathway degeneracies (such as
     fcc(111) top <-> bridge 6x vs 2x) obey exact microscopic reversibility.
+    Caches per-event ``Aut_R`` generators on ``network`` so repeated KMC steps
+    never re-read ``db_ts``.
     """
     del reuse_mode
     out: dict[tuple[str, bool], int] = {}
@@ -458,19 +536,9 @@ def compute_bkl_nmatched_override(
         if isinstance(mm, int | np.integer):
             out[(rxn_key, is_forward)] = int(mm)
             continue
-        info, payload = network.read_event_for_apply(rxn_key)
-        eff = payload if is_forward else payload.reversed
-        t_graph: SysGraph | None = None
-        if info.key_t is not None and network.contain_sysgraph(
-            info.key_t, "ts"
-        ):
-            t_graph = network.read_sysgraph(info.key_t, "ts", True)
-        out[(rxn_key, is_forward)] = count_distinct_reaction_pathways(
-            mm,
-            r=eff.R,
-            p=eff.P,
-            t=t_graph,
-            g=eff.G,
+        n_r, gens = _get_network_aut_gens(network, rxn_key, is_forward)
+        out[(rxn_key, is_forward)] = count_distinct_reaction_pathways_from_gens(
+            mm, n_r=n_r, gens=gens
         )
     return out
 
@@ -614,6 +682,100 @@ def compute_apply(
         return rxn_key, forward, str(exc), np.inf
 
 
+def _prefill_catalog_match_cache(
+    sys_resolved: System,
+    chunk_specs: Sequence[tuple[str, bool, np.ndarray | None]],
+    event_store: Mapping[str, EventBase | ApplyPayload],
+    tolerance_store: Mapping[str, float],
+    sys_sig: SystemMatchSignature | None,
+    local_match_cache: dict[tuple[str, float], np.ndarray | None],
+) -> None:
+    """Batch-match exact (tol == 0) subgraph patterns via CatalogMatcher."""
+    exact_pats: dict[str, SysGraph] = {}
+    for rxn_key, forward, match_mode in chunk_specs:
+        if (
+            match_mode is not None
+            or float(tolerance_store.get(rxn_key, 0.0)) > 0.0
+        ):
+            continue
+        ev = event_store[rxn_key]
+        pat = ev.R if forward else ev.P
+        check_ind = getattr(pat, "check_induced_graph", None)
+        if callable(check_ind) and not check_ind():
+            continue
+        pk = pat.get_key_for_metadata(use_positions_uuid=True)
+        if pk in exact_pats or (pk, 0.0) in local_match_cache:
+            continue
+        if sys_sig is not None and not pattern_can_match_system(
+            sys_sig, pat, tolerance=0.0, reuse_mode="subgraph"
+        ):
+            local_match_cache[(pk, 0.0)] = None
+        else:
+            exact_pats[pk] = pat
+    if len(exact_pats) < 4:
+        return
+    import graphatoms.system as _ga_sys
+
+    catalog_cls: Any = getattr(_ga_sys, "CatalogMatcher", None)
+    if catalog_cls is None:
+        return
+    matcher = catalog_cls()
+    for pk, pat in exact_pats.items():
+        matcher.add(pk, pat)
+    cat_out = matcher.match_target(sys_resolved, only_number_color=False)
+    for pk in exact_pats:
+        mm_cat = cat_out.get(pk)
+        local_match_cache[(pk, 0.0)] = (
+            None if mm_cat is None else np.asarray(mm_cat, dtype=np.int32)
+        )
+
+
+def _parse_applied_system(
+    cfg: Config,
+    sys_resolved: Any,
+    apply_res: Atoms,
+    *,
+    is_sys: bool,
+    ev: EventBase | ApplyPayload,
+    forward: bool,
+    eff_match: np.ndarray | None,
+) -> System:
+    """Convert applied ``Atoms`` to ``System``, incrementally when possible."""
+    if is_sys:
+        from ._incremental import advance_system_incrementally
+
+        eff_ev = ev if forward else ev.reversed
+        sel_row: np.ndarray | None = None
+        if eff_match is not None:
+            mm_arr = np.asarray(eff_match)
+            if mm_arr.ndim == 1:
+                sel_row = mm_arr
+            elif mm_arr.ndim == 2 and len(mm_arr) == 1:
+                sel_row = mm_arr[0]
+        return advance_system_incrementally(
+            cfg,
+            sys_resolved,
+            apply_res,
+            payload=eff_ev,
+            selected_row=sel_row,
+        ).next_system
+    from rxnetgen.runner.common import _helper
+
+    from ._substrate import (
+        apply_substrate_policy_to_graph,
+        strip_all_fixed_for_graphatoms,
+    )
+
+    return apply_substrate_policy_to_graph(
+        cfg,
+        _helper.System.from_ase(
+            strip_all_fixed_for_graphatoms(apply_res),
+            parse_bonds=cfg.bonds,  # type: ignore[arg-type]
+            parse_atoms_is_outer_or_not=True,
+        ),
+    )  # type: ignore[return-value]
+
+
 def compute_apply_chunk(
     config: Config | None,
     system: System | Atoms | Any,
@@ -624,7 +786,7 @@ def compute_apply_chunk(
     raise_when_fail: bool = False,
     parse_new_system: bool = False,
 ) -> list[tuple[str, bool, Atoms | System | str, float]]:
-    """Apply a chunk of reactions to ``system`` with local match reuse."""
+    """Apply a chunk of reactions to ``system`` with CatalogMatcher & reuse."""
     from rxnetgen.parallel._shm import resolve_shared_system
     from rxnetgen.runner.common import _helper
 
@@ -634,6 +796,17 @@ def compute_apply_chunk(
     is_sys = isinstance(sys_resolved, _helper.System)
     sys_sig = system_match_signature(sys_resolved) if is_sys else None
     local_match_cache: dict[tuple[str, float], np.ndarray | None] = {}
+
+    if is_sys and reuse_mode == "subgraph":
+        _prefill_catalog_match_cache(
+            sys_resolved,
+            chunk_specs,
+            event_store,
+            tolerance_store,
+            sys_sig,
+            local_match_cache,
+        )
+
     results: list[tuple[str, bool, Atoms | System | str, float]] = []
 
     for rxn_key, forward, match_mode in chunk_specs:
@@ -672,10 +845,14 @@ def compute_apply_chunk(
             sys_sig=sys_sig,
         )
         if parse_new_system and isinstance(apply_res, Atoms):
-            parsed: Atoms | System = _helper.System.from_ase(
+            parsed = _parse_applied_system(
+                cfg,
+                sys_resolved,
                 apply_res,
-                parse_bonds=cfg.bonds,  # type: ignore[arg-type]
-                parse_atoms_is_outer_or_not=True,
+                is_sys=is_sys,
+                ev=ev,
+                forward=forward,
+                eff_match=eff_match,
             )
             results.append((rk, fwd, parsed, rmsd))
         else:

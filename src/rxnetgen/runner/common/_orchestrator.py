@@ -165,6 +165,7 @@ class ClusterPrefixState:
         pre_ts_vib_disabled: bool = False,
         start_dir_id: int = 0,
         min_ea_ev: float | None = None,
+        min_dir_id: int = 0,
     ) -> None:
         self.cluster_key = cluster_key
         self.cluster = cluster
@@ -182,6 +183,8 @@ class ClusterPrefixState:
         self.skip_ts_vib_on_known_sp = bool(skip_ts_vib_on_known_sp)
         self.pre_ts_vib_disabled = bool(pre_ts_vib_disabled)
         self.min_ea_ev: float | None = min_ea_ev
+        self.min_dir_id: int = max(0, int(min_dir_id))
+        self._halve_effective_batch_id: int | None = None
 
         self.next_issue_dir_id: int = max(0, int(start_dir_id))
         self.next_commit_dir_id: int = max(0, int(start_dir_id))
@@ -383,12 +386,24 @@ class ClusterPrefixState:
             return True, new_cnt
         return False, 0
 
-    def maybe_halve_thetacutoff(self, *, new_in_batch: int) -> bool:
+    def maybe_halve_thetacutoff(
+        self,
+        *,
+        new_in_batch: int,
+        closed_batch_id: int | None = None,
+    ) -> bool:
         """Apply Hayakawa 2021 self-consistent theta_cut halving if enabled.
 
-        Returns True when ``effective_thetacutoff`` was halved (indicating that
-        stopping should be deferred for at least one more batch).
+        When ``closed_batch_id`` is provided, tracks the first batch id that
+        actually observes the halved ``thetacutoff`` under epoch lag so we
+        never double-halve or stop before the halved threshold is tested.
         """
+        if (
+            closed_batch_id is not None
+            and self._halve_effective_batch_id is not None
+            and int(closed_batch_id) < self._halve_effective_batch_id
+        ):
+            return False
         if (
             new_in_batch == 0
             and self.ip_sps_auto_halve
@@ -398,8 +413,26 @@ class ClusterPrefixState:
             self.effective_thetacutoff = max(
                 2.0, self.effective_thetacutoff * 0.5
             )
+            if closed_batch_id is not None:
+                lag = (
+                    2 if (self.uses_frozen_sps and self.ip_sps_epoch_lag) else 1
+                )
+                self._halve_effective_batch_id = int(closed_batch_id) + lag
             return True
         return False
+
+    def is_awaiting_halved_batch(
+        self, closed_batch_id: int | None = None
+    ) -> bool:
+        """Return True while waiting for an already-halved threshold batch."""
+        if self._halve_effective_batch_id is None:
+            return False
+        ref_bid = (
+            self.latest_closed_batch_id
+            if closed_batch_id is None
+            else int(closed_batch_id)
+        )
+        return ref_bid < self._halve_effective_batch_id
 
     def mark_stopped(
         self,
@@ -570,6 +603,116 @@ def build_bulk_candidates(
     return candidates
 
 
+def _stratified_cap_cores(
+    cores: list[np.ndarray],
+    max_sites: int,
+    rng: np.random.Generator,
+) -> list[np.ndarray]:
+    """Deterministically cap ``cores`` to ``max_sites``, stratified by k."""
+    if len(cores) <= max_sites:
+        return cores
+    by_k: dict[int, list[np.ndarray]] = {}
+    for c in cores:
+        by_k.setdefault(int(len(c)), []).append(c)
+    ks = sorted(by_k.keys())
+    selected: list[np.ndarray] = []
+    remaining = int(max_sites)
+    for idx_k, k in enumerate(ks):
+        group = by_k[k]
+        slots_left = len(ks) - idx_k
+        quota = max(1, math.ceil(remaining / max(1, slots_left)))
+        take = min(len(group), quota, remaining)
+        if take >= len(group):
+            chosen = group
+        else:
+            pick = rng.choice(len(group), size=take, replace=False)
+            chosen = [group[int(i)] for i in sorted(pick.tolist())]
+        selected.extend(chosen)
+        remaining -= len(chosen)
+        if remaining <= 0:
+            break
+    return selected
+
+
+def _resolve_system_adsorption_cores(
+    config: Config,
+    system: System,
+    *,
+    ads_cfg: Any,
+    rng: np.random.Generator,
+    max_sites: int,
+) -> list[np.ndarray]:
+    """Find BLISS-unique substrate adsorption cores, excluding adsorbates."""
+    from adsorption.geometry import GraphAtomsSites
+    from rxnetgen.runner.common._substrate import strip_all_fixed_for_graphatoms
+
+    max_ncore = max(1, int(config.exploration.max_ncore_for_surface))
+    exclude_ads = (
+        bool(getattr(ads_cfg, "exclude_adsorbate_atoms", True))
+        if ads_cfg is not None
+        else True
+    )
+    reduce_method = (
+        str(getattr(ads_cfg, "reduce_method", "bliss"))
+        if ads_cfg is not None
+        else "bliss"
+    )
+    is_ads_raw = getattr(system, "is_adsorbate", None)
+    is_ads_arr = (
+        np.asarray(is_ads_raw, dtype=bool) if is_ads_raw is not None else None
+    )
+
+    unique_cores: list[np.ndarray] = []
+    try:
+        host_clean = strip_all_fixed_for_graphatoms(
+            system.to_ase(
+                exclude_bond_attributes=True,
+                exclude_energetics=True,
+            )
+        )
+        host_clean.calc = None
+        site_src = GraphAtomsSites(
+            max_ncore=max_ncore,
+            unique=True,
+            reduce_method=reduce_method,  # type: ignore[arg-type]
+            exclude_adsorbate_atoms=exclude_ads,
+            is_adsorbate=(
+                tuple(bool(x) for x in is_ads_arr.tolist())
+                if is_ads_arr is not None
+                else None
+            ),
+        )
+        resolved = site_src.resolve(host_clean)
+        unique_cores = [
+            np.asarray(spec.geometry.core_indices, dtype=int)
+            for spec in resolved.specs
+        ]
+    except Exception:
+        unique_cores = []
+
+    if not unique_cores:
+        active_mask = (
+            np.logical_not(is_ads_arr)
+            if exclude_ads and is_ads_arr is not None
+            else None
+        )
+        cores_by_k = system.get_site_cores(
+            max_ncore=max_ncore,
+            surface_only=True,
+            active=active_mask,
+        )
+        raw_cores = [
+            np.asarray(row, dtype=int)
+            for k in range(1, max_ncore + 1)
+            for row in cores_by_k.get(k, np.empty((0, k), dtype=int))
+        ]
+        if not raw_cores:
+            return []
+        unique_cores = _unique_system_cores(config, system, raw_cores)
+
+    return _stratified_cap_cores(unique_cores, max_sites=max_sites, rng=rng)
+
+
 def build_adsorption_items(
     config: Config,
     cluster: Cluster | System,
@@ -595,20 +738,18 @@ def build_adsorption_items(
         if rng_seed is not None
         else np.random.default_rng()
     )
+    ads_cfg = getattr(config, "adsorption", None)
+    sub_cfg = getattr(config, "substrate", None)
 
     if isinstance(cluster, System):
-        max_ncore = int(config.exploration.max_ncore_for_surface)
-        cores_by_k = cluster.get_site_cores(
-            max_ncore=max_ncore, surface_only=True
+        max_sites = max(12, min(20, maxtry))
+        unique_cores = _resolve_system_adsorption_cores(
+            config,
+            cluster,
+            ads_cfg=ads_cfg,
+            rng=rng,
+            max_sites=max_sites,
         )
-        raw_cores = [
-            np.asarray(row, dtype=int)
-            for k in range(1, max_ncore + 1)
-            for row in cores_by_k.get(k, np.empty((0, k), dtype=int))
-        ]
-        if not raw_cores:
-            return []
-        unique_cores = _unique_system_cores(config, cluster, raw_cores)
     elif core_overrides:
         unique_cores = [np.asarray(c, dtype=int) for c in core_overrides]
     else:
@@ -618,10 +759,19 @@ def build_adsorption_items(
     if not unique_cores:
         return []
 
-    per_core = max(2, math.ceil((maxtry * 1.5) / len(unique_cores)))
+    cfg_mpc = (
+        max(1, int(getattr(ads_cfg, "max_per_core", 8)))
+        if ads_cfg is not None
+        else 8
+    )
+    if len(unique_cores) * cfg_mpc >= maxtry:
+        per_core = cfg_mpc
+    else:
+        per_core = min(
+            max(cfg_mpc * 2, 12),
+            max(2, math.ceil((maxtry * 1.25) / len(unique_cores))),
+        )
     gas_nums = np.asarray(gas.numbers, dtype=int)
-    ads_cfg = getattr(config, "adsorption", None)
-    sub_cfg = getattr(config, "substrate", None)
     pose_list = generate_adsorption_candidates(
         cluster,
         unique_cores,
@@ -931,6 +1081,7 @@ class GlobalExplorationScheduler:
         ip_sps_disabled: bool = False,
         pre_ts_vib_disabled: bool = False,
         min_ea_ev: float | None = None,
+        min_dir_id: int = 0,
     ) -> bool:
         """Register a surface cluster for dimer exploration (deduplicated)."""
         ck = cluster.get_key_for_metadata(False)
@@ -973,6 +1124,7 @@ class GlobalExplorationScheduler:
             pre_ts_vib_disabled=pre_ts_vib_disabled,
             start_dir_id=start_dir_id,
             min_ea_ev=min_ea_ev,
+            min_dir_id=min_dir_id,
         )
         self.dimer_states[ck] = state
         if not state.stopped:

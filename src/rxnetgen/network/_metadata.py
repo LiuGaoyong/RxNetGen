@@ -38,6 +38,16 @@ def _missing_to_none(value: Any) -> Any:
     return value
 
 
+def _canonical_gas_key(name: str) -> str:
+    """Resolve a gas identifier or legacy SMILES alias to its metadata key."""
+    from graphatoms.system import Gas
+
+    try:
+        return Gas.from_name(name_or_smiles=name).get_key_for_metadata()
+    except Exception:
+        return name
+
+
 class _MetaDataBasic(OurBaseModel, EventConfig):
     gas_sticking: dict[str, NonNegativeFloat] = {}
 
@@ -75,10 +85,26 @@ class _MetaDataBasic(OurBaseModel, EventConfig):
                     same = v1 == v2 or bool(np.isclose(v1, v2))
                 assert same, msg.format(k, v1, v2)
             else:
+                v2_by_canon = (
+                    {_canonical_gas_key(k2): v2[k2] for k2 in v2}
+                    if k == "gas_sticking"
+                    else {}
+                )
                 for kk, vv1 in v1.items():
-                    assert kk in v2, msg.format(k + "." + kk, vv1, None)
-                    assert vv1 == v2[kk] or np.isclose(vv1, v2[kk]), msg.format(
-                        k + "." + kk, vv1, v2[kk]
+                    if kk in v2:
+                        vv2 = v2[kk]
+                    elif k == "gas_sticking":
+                        ck = _canonical_gas_key(kk)
+                        assert ck in v2_by_canon, msg.format(
+                            k + "." + kk, vv1, None
+                        )
+                        vv2 = v2_by_canon[ck]
+                    else:
+                        raise AssertionError(
+                            msg.format(k + "." + kk, vv1, None)
+                        )
+                    assert vv1 == vv2 or np.isclose(vv1, vv2), msg.format(
+                        k + "." + kk, vv1, vv2
                     )
 
     @override
@@ -341,6 +367,7 @@ class MetaData(BaseModel):
         nmatched_override: Mapping[tuple[str, bool], int] | None = None,
         nmatched_dct: Mapping[tuple[str, bool], int] | None = None,
         rate_overrides: Mapping[tuple[str, bool], float] | None = None,
+        rng: np.random.Generator | None = None,
         **kwargs,
     ) -> tuple[pd.DataFrame, str, bool, float, float]:
         """Solve the BKL equation to select the reaction.
@@ -355,6 +382,7 @@ class MetaData(BaseModel):
             rate_overrides: Optional per-``(rxn_key, is_forward)`` effective
                 rate overrides (1/s, already including pressure if applicable),
                 used by local recycling and superbasin scaling.
+            rng: Optional numpy ``Generator`` for reproducible sampling.
 
         Returns:
             1. The dataframe of the matching results.
@@ -383,35 +411,50 @@ class MetaData(BaseModel):
                 rate_overrides is not None
                 and (rxn_key, is_forward) in rate_overrides
             ):
-                rate = max(0.0, float(rate_overrides[(rxn_key, is_forward)]))
+                rate = float(rate_overrides[(rxn_key, is_forward)])
             elif is_forward:
-                rate = self.table.rate_forword[i]
+                rate = float(self.table.rate_forword[i])
                 key_g = self.table.key_g[i]
                 if key_g is not None:
-                    rate *= env_pressure.get(key_g, 0.0)
+                    rate *= float(env_pressure.get(key_g, 0.0))
             else:
-                rate = self.table.rate_reversed[i]
+                rate = float(self.table.rate_reversed[i])
             lst.append((rxn_key, is_forward, nmatched, rate))
         df = pd.DataFrame(lst, columns=names)
 
-        rates = df["rate"].to_numpy() * df["nmatched"].to_numpy()
-        k_tot = rates.sum()
-        if k_tot <= 0:
+        rates = df["rate"].to_numpy(dtype=float) * df["nmatched"].to_numpy(
+            dtype=float
+        )
+        if not bool(np.all(np.isfinite(rates))):
+            raise ValueError("All BKL channel rates must be finite.")
+        if bool(np.any(rates < 0.0)):
+            raise ValueError("All BKL channel rates must be non-negative.")
+        pos_idx = np.flatnonzero(rates > 0.0)
+        if pos_idx.size == 0:
+            raise ValueError("The sum of rates must be positive.")
+        pos_rates = rates[pos_idx]
+        k_tot = float(np.sum(pos_rates))
+        if not np.isfinite(k_tot) or k_tot <= 0.0:
             raise ValueError("The sum of rates must be positive.")
 
-        # two independent uniform random numbers in [0, 1)
-        rho1, rho2 = np.random.random(2)
+        # Two independent uniform random numbers in [0, 1).
+        rho1, rho2 = np.random.random(2) if rng is None else rng.random(2)
 
-        # cumulative rate table, binary search the selected event
-        index = int(
+        # Restrict selection strictly to positive-rate channels with
+        # side="right" so rho1 == 0.0 never picks a zero-rate channel.
+        pick_pos = int(
             min(
-                np.searchsorted(np.cumsum(rates), rho1 * k_tot),
-                len(rates) - 1,
+                np.searchsorted(
+                    np.cumsum(pos_rates), float(rho1) * k_tot, side="right"
+                ),
+                len(pos_rates) - 1,
             )
         )
+        index = int(pos_idx[pick_pos])
 
-        # time increment: -ln(u) / k_tot with u = 1 - rho2 in (0, 1]
-        dt = float(-np.log(1.0 - rho2) / k_tot)
+        # Time increment: -ln(u) / k_tot with u = 1 - rho2 in (0, 1].
+        u_time = max(1.0 - float(rho2), float(np.finfo(float).tiny))
+        dt = float(-np.log(u_time) / k_tot)
 
         rxn_key = str(df["rxn_key"].iloc[index])
         is_forward = bool(df["is_forward"].iloc[index])

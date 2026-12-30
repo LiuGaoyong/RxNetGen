@@ -207,9 +207,11 @@ Key scaling and tuning takeaways:
 | `event.check_frequency` | `true` | Compute/validate vibrational frequencies (`false` uses force + curvature checks). |
 | `event.prefactor_mode` | `harmonic_tst` | `harmonic_tst`, `fixed`, `lazy_harmonic`, or `vineyard`. |
 | `event.default_prefactor` | `1e13` | Constant prefactor ($\text{s}^{-1}$) for `fixed` (and unvibrated fallback). |
+| `event.simplified_threshold` | `7.0` | Local environment cutoff ($\text{\AA}$) for subgraph simplification; preflight-validated against $[r_{\text{1-hop}}, h_{\min}/2)$. |
 | `saddle.method` | `ase_dimer` | Saddle search backend: `ase_dimer`, `lanczos`, `gpr_dimer`, or `artn`. |
-| `saddle.lanczos_translator` | `lbfgs` | Translation optimizer for Lanczos/GPR-Dimer: `lbfgs` or `fire`. |
+| `saddle.lanczos_translator` | `lbfgs` | Translation optimizer for Lanczos/GPR-Dimer: `lbfgs`, `fire`, or `rfo`. |
 | `saddle.gpr_max_dof` | `45` | Max free DOFs (`3 * n_free`) for GP surrogate before auto-falling back to Lanczos. |
+| `geometry.relax_coordination` | `false` | Allow element-only fallback when host coordination mismatches during tolerant subgraph matching. |
 | `geometry.steric_clash_check` | `false` | Filter Kabsch-applied match rows that produce short atomic contacts. |
 | `geometry.steric_clash_scale` | `0.6` | Minimum allowed interatomic distance as fraction of covalent radii sum. |
 | `recycling.mode` | `off` | On-demand local saddle recycling: `off`, `rmsd_triggered`, `top_k`, or `all`. |
@@ -225,36 +227,38 @@ Key scaling and tuning takeaways:
 
 ```text
 src/rxnetgen/
-├── config/       # Hydra/OmegaConf dataclasses & YAML groups (atoms, bonds, calculator, saddle, recycling, superbasin)
-├── network/      # ReactionNetwork: databases, metadata/BKL, recorder, scheduler, stopping, ITLEE registry, SuperbasinManager, CLI
-├── parallel/     # Executors: serial, multiprocessing, joblib, ray
-├── reaction/     # EventBase, Reaction, Adsorption, Desorption, ApplyPayload, rate/prefactor models
+├── analysis/     # Post-processing: multi-(T,P) pathways, pykmclib export, MKM/DRC/UQ, dynamics
+├── config/       # Hydra/OmegaConf config dataclasses, preflight cell validation & YAML groups
+├── network/      # ReactionNetwork: databases, metadata/BKL, recorder, scheduler, ITLEE registry, superbasin, CLI
+├── parallel/     # Unified `arrayff.parallel` adapter & `parallel="auto"` resolver
+├── reaction/     # EventBase, Reaction, ReactionER, Adsorption, ActivatedAdsorption, Desorption
 ├── runner/
-│   ├── common/   # RunnerABC, orchestrator, task helpers (_helper.py, _helper_tasks.py), _recycling.py
-│   ├── base/     # Base exploration / OTF-KMC / RxnGen classes
-│   ├── exploration.py, otfkmc.py, rxngen.py   # Local runners used by `rxnetgen-run`
-│   └── ray/      # Ray-native runners (single-writer RayNetworkActor + RayComputeWorkerPool)
-└── utils/        # asetools (opt/dimer/NEB/vib), saddle_search (Lanczos & GPR-Dimer), adsorption, aseqhull
+│   ├── common/   # RunnerABC, unified `_RxNetComputeWorker`, `_substrate`, `_orchestrator`, `_recycling`
+│   ├── base/     # Unified OTF-KMC (`otfkmc.py`) & RxnGen (`rxngen.py`) runners
+│   └── exploration.py  # Exploration engine (surface/bulk/adsorption + parallel vib)
+└── utils/        # asetools (opt/NEB/vib), saddle_search, adsorption (Adsorption 0.4), aseqhull
 tests/
 ├── unit/         # pytest unit & integration suite (`testpaths`)
 ├── benchmark/    # Manual performance & scaling benchmarks
 └── data/         # Reference datasets
-examples/         # Slurm and runnable workflow scripts
+examples/         # Catalytic workflows (Pd-Cluster, PdZn-MSR, Pd2Cu-CO2-Ethanol)
 ```
 
 ## Development & Testing
 
 ```bash
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run pytest
+uv run ruff check src tests examples
+uv run ruff format --check src tests examples
+uv run pyright
+uv run pytest -k "not ray_daemon"
 ```
 
 If running multiple Ray tests in a single pytest session hangs on worker registration on some machines, run Ray integration tests one per process with `uv run ray stop --force` between runs:
 
 ```bash
-uv run pytest tests/unit/test_runner_ray_actor.py
-uv run pytest tests/unit/test_runner_ray_integration.py
+RAY_USAGE_STATS_ENABLED=0 uv run pytest tests/unit/test_parallel.py::test_ray_daemon_executor_map
+uv run ray stop --force
+RAY_USAGE_STATS_ENABLED=0 uv run pytest tests/unit/test_system_mode_and_graph_iso.py::test_system_mode_ray_daemon_otfkmc_integration
 uv run ray stop --force
 ```
 
@@ -264,8 +268,9 @@ uv run ray stop --force
 
 | [`rxnetgen`](https://pypi.org/project/rxnetgen/#history) | Python | [`adsorption`](https://pypi.org/project/adsorption/#history) | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `>0.0.2` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>0.3.3` (`HEAD`) | `>4.1.0` (`HEAD`) | `>=0.4.0` | Direct parallel dependency on `arrayff>=0.4.0` (parallel/opt/`calculator=arrayff`) and standalone `graphatoms`; adsorption poses delegated to `adsorption` |
-| `0.0.2` (Latest PyPI) | `3.12 - 3.13` | `0.3.3` | `4.1.0` | `0.2.0 - 0.3.0` | First release depending on `adsorption>=0.3.3` and `graphatoms>=4.1.0` (`arrayff` pulled transitively) |
+| `0.1.1` | `3.12 - 3.13` | `>=0.4.0` | `>=4.2.0` | `>=0.4.1` | Preflight cell-cutoff guardrails, strict host-CN matching, log-space tunneling, per-coset superbasin/recycling, conservation-invariant stiff MKM & random-effects ANOVA UQ |
+| `0.1.0` | `3.12 - 3.13` | `>=0.3.3` (`0.4` pipeline) | `>=4.2.0` | `>=0.4.1` | Unified 6-backend `arrayff.parallel`, direct `Adsorption 0.4` reuse, fixed-substrate catalysis, `parallel=auto`, `rxnetgen.analysis` |
+| `0.0.2` | `3.12 - 3.13` | `0.3.3` | `4.1.0` | `0.2.0 - 0.3.0` | First release integrating `adsorption>=0.3.3` and `graphatoms>=4.1.0` |
 | `0.0.1` | `3.12 - 3.13` | — | `3.0.0 - 3.1.1` | `0.0.1 - 0.1.0` (`graphatoms>=3.1`) | Initial release (no `adsorption` dependency); incompatible with `graphatoms>=4.0` |
 
 ## License

@@ -514,15 +514,25 @@ class ReactionNetworkGenerator(ExplorationBase):
                         sys_key_hint, set()
                     ).add((rxn_key, forward))
                 if isinstance(apply_result, System | Atoms):
-                    new_system = (
-                        apply_result
-                        if isinstance(apply_result, System)
-                        else System.from_ase(
-                            apply_result,
-                            parse_bonds=self.config.bonds,  # type: ignore[arg-type]
-                            parse_atoms_is_outer_or_not=True,
-                        )
+                    from rxnetgen.runner.common._substrate import (
+                        apply_substrate_policy_to_graph,
+                        strip_all_fixed_for_graphatoms,
                     )
+
+                    new_system: System = (
+                        apply_substrate_policy_to_graph(
+                            self.config, apply_result
+                        )
+                        if isinstance(apply_result, System)
+                        else apply_substrate_policy_to_graph(
+                            self.config,
+                            System.from_ase(
+                                strip_all_fixed_for_graphatoms(apply_result),
+                                parse_bonds=self.config.bonds,  # type: ignore[arg-type]
+                                parse_atoms_is_outer_or_not=True,
+                            ),
+                        )
+                    )  # type: ignore[assignment]
                     new_sys_key = new_system.get_key_for_metadata(False)
                     if new_sys_key not in dct:
                         energies = [

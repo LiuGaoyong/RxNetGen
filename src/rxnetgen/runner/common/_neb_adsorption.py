@@ -11,7 +11,6 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from graphatoms.system import Cluster, Gas, SysGraph, System
-from graphatoms.utils.parser import hydra_parse
 
 from rxnetgen.config import (
     Config,
@@ -22,6 +21,8 @@ from rxnetgen.config import (
 from rxnetgen.network._attempt import KnownEventFingerprint, compute_vib_indices
 from rxnetgen.reaction import Adsorption, Reaction
 from rxnetgen.runner.common._substrate import (
+    apply_substrate_policy_to_atoms,
+    apply_substrate_policy_to_graph,
     bond_change_violates_fixed_policy,
     resolve_substrate_policy,
 )
@@ -81,6 +82,16 @@ def _extract_validated_neb_band(
     if not np.all(np.isfinite(energies)):
         raise ValueError("NEB failed, energies contain inf/nan.")
     idx_ts = int(np.argmax(energies[1:-1])) + 1
+    max_end = max(float(energies[0]), float(energies[-1]))
+    if float(energies[idx_ts]) <= max_end + 1e-6:
+        raise HelperException(
+            msg=(
+                "NEB interior maximum is not above endpoints: "
+                f"E(TS)={float(energies[idx_ts]):.4f} <= "
+                f"max(E(R), E(P))={max_end:.4f} eV"
+            ),
+            label=graph_label,
+        )
     return band, idx_ts
 
 
@@ -90,6 +101,7 @@ def _validate_neb_product(
     *,
     allow_fixed_bonds_change: bool,
     graph_label: Any,
+    allow_adsorbate_substrate_bond_changes: bool = True,
 ) -> None:
     """Check NEB product differs from reactant and preserves fixed bonds."""
     if reactant.hash == product.hash:
@@ -100,15 +112,19 @@ def _validate_neb_product(
                 msg="product uuid is same as reactant",
                 label=graph_label,
             )
-    if not allow_fixed_bonds_change:
-        break_bonds, make_bonds = reactant.bond_difference(product)
-        diff_bonds = np.asarray(break_bonds + make_bonds)
-        if np.any(np.isin(diff_bonds, reactant.idx_fix)):
-            kp = product.get_key_for_metadata()
-            raise HelperException(
-                msg="fixed bonds modified for product",
-                label=f"{graph_label}, P={kp}",
-            )
+    if bond_change_violates_fixed_policy(
+        reactant,
+        product,
+        allow_fixed_bonds_change=allow_fixed_bonds_change,
+        allow_adsorbate_substrate_bond_changes=(
+            allow_adsorbate_substrate_bond_changes
+        ),
+    ):
+        kp = product.get_key_for_metadata()
+        raise HelperException(
+            msg="fixed bonds modified for product",
+            label=f"{graph_label}, P={kp}",
+        )
 
 
 def _evaluate_neb_energetics(
@@ -185,10 +201,21 @@ def helper_neb(
     if graph_label is None:
         graph_label = graph.get_key_for_metadata()
     calc: Calculator = _helper.get_calculator(config)
-    initial_atoms: Atoms = graph.to_ase(
-        exclude_bond_attributes=True,
-        exclude_energetics=True,
-    ).copy()
+    ads_mask = getattr(graph, "is_adsorbate", None)
+    initial_atoms: Atoms = apply_substrate_policy_to_atoms(
+        config,
+        graph.to_ase(
+            exclude_bond_attributes=True,
+            exclude_energetics=True,
+        ).copy(),
+        is_adsorbate=ads_mask,
+    )
+    inter_atoms_pol = apply_substrate_policy_to_atoms(
+        config, intermediate_atoms.copy(), is_adsorbate=ads_mask
+    )
+    final_atoms_pol = apply_substrate_policy_to_atoms(
+        config, final_atoms.copy(), is_adsorbate=ads_mask
+    )
     neb_lst: list[Atoms] = []
 
     def _fail(
@@ -213,19 +240,21 @@ def helper_neb(
         and float(graph.fmax) <= float(config.event.max_force)
     )
     try:
+        # Share one underlying model across NEB images via lightweight proxies
+        # to avoid duplicating GPU MLIP weights N times (OOM prevention).
+        proxy_calcs = [
+            asetools._SharedCalculatorProxy(calc) for _ in range(int(nimages))
+        ]
         neb_lst, converged = asetools.call_neb(
             atoms=initial_atoms,
             calc=calc,
-            final_atoms=final_atoms.copy(),
-            intermediate_atoms=intermediate_atoms.copy(),
+            final_atoms=final_atoms_pol,
+            intermediate_atoms=inter_atoms_pol,
             nimages=int(nimages),
             max_steps=int(config.optimizer.steps),
             fmax=float(config.event.max_force),
-            calc_factory=lambda: hydra_parse(
-                config.calculator,  # type: ignore[arg-type]
-                Calculator,
-            ),
-            calculators=_helper.get_neb_calculators(config, int(nimages)),
+            calc_factory=lambda: asetools._SharedCalculatorProxy(calc),
+            calculators=proxy_calcs,
             initial_optimized=initial_opt,
             record_trajectory=keep_traj,
             **kwargs,
@@ -248,11 +277,15 @@ def helper_neb(
             parse_bonds=config.bonds,  # type: ignore[arg-type]
             deep=deep_copy,
         )
+        sub_policy = resolve_substrate_policy(config)
         _validate_neb_product(
             reactant,
             product,
             allow_fixed_bonds_change=allow_fixed_bonds_change,
             graph_label=graph_label,
+            allow_adsorbate_substrate_bond_changes=(
+                sub_policy.allow_adsorbate_substrate_bond_changes
+            ),
         )
         neb_need_vib = event_requires_vibration(
             config.event
@@ -416,6 +449,7 @@ def helper_adsorption_detailed(
         parse_bonds=config.bonds,  # type: ignore[arg-type]
         **kwargs,
     )
+    init_graph = apply_substrate_policy_to_graph(config, init_graph)
 
     base_ads_vib = compute_vib_indices(
         graph,

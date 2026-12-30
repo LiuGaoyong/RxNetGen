@@ -53,51 +53,49 @@ def _make_cu100_patterns(
     config: Config,
 ) -> tuple[Gas, ApplyPayload, ApplyPayload, ApplyPayload]:
     """Build genuine simplified adsorption, desorption and hop payloads."""
-    slab = fcc100("Cu", size=(4, 4, 3), a=3.615, vacuum=10.0)
+    slab = fcc100("Cu", size=(5, 5, 3), a=3.615, vacuum=10.0)
     pos = slab.get_positions()
     z_top = float(pos[:, 2].max())
     top_idx = np.flatnonzero(np.abs(pos[:, 2] - z_top) < 0.2)
-    # Pick central top atoms away from cell boundaries so cluster has pbc=False
+    ptop = pos[top_idx]
+    # Locate two adjacent 4-fold hollow centers on the periodic Cu(100) slab.
+    # Use a 5x5x3 slab so the 1-hop neighborhood never wraps across PBC.
     cell_xy = np.diag(np.asarray(slab.cell)[:2, :2])
     center_xy = 0.5 * cell_xy
-    d_center = np.linalg.norm(pos[top_idx, :2] - center_xy, axis=1)
-    seed_top = top_idx[np.argsort(d_center)[:6]]
-    sub_mask = np.linalg.norm(pos[:, :2] - center_xy, axis=1) < 4.2
-    patch = slab[sub_mask].copy()
-    patch.pbc = False
-    patch.cell = None
-
-    p_pos = patch.get_positions()
-    pz_top = float(p_pos[:, 2].max())
-    ptop = p_pos[np.abs(p_pos[:, 2] - pz_top) < 0.2]
-    # Locate two adjacent 4-fold hollow centers inside the patch
-    xs = np.unique(np.round(ptop[:, 0], 3))
-    ys = np.unique(np.round(ptop[:, 1], 3))
-    assert len(xs) >= 2 and len(ys) >= 2
-    # In fcc100 from ASE, rows alternate in x; find 4 nearest top Cu triangles
-    del seed_top
     hollows: list[np.ndarray] = []
     for i in range(len(ptop)):
         for j in range(i + 1, len(ptop)):
             dij = float(np.linalg.norm(ptop[i, :2] - ptop[j, :2]))
             if abs(dij - 3.615) < 0.15:
                 mid = 0.5 * (ptop[i, :2] + ptop[j, :2])
+                if float(np.linalg.norm(mid - center_xy)) > 3.2:
+                    continue
                 near4 = np.linalg.norm(ptop[:, :2] - mid, axis=1) < 2.0
                 if int(np.count_nonzero(near4)) == 4 and not any(
                     np.linalg.norm(mid - h[:2]) < 0.3 for h in hollows
                 ):
-                    hollows.append(np.array([mid[0], mid[1], pz_top + 1.15]))
+                    hollows.append(np.array([mid[0], mid[1], z_top + 1.15]))
     assert len(hollows) >= 2
-    h1, h2 = hollows[0], hollows[1]
+    hollows.sort(key=lambda h: float(np.linalg.norm(h[:2] - center_xy)))
+    h1 = hollows[0]
+    h2 = min(
+        hollows[1:],
+        key=lambda h: abs(
+            float(np.linalg.norm(h[:2] - h1[:2])) - 3.615 / np.sqrt(2.0)
+        ),
+    )
 
     gas_o = Gas.from_ase(
         Atoms("O", positions=[[0.0, 0.0, 0.0]]),
         parse_bonds={"method": "raw"},
     )
-    r_bare = SysGraph.from_ase(patch, parse_bonds=config.bonds)
-    p_one = SysGraph.from_ase(
-        patch + Atoms("O", positions=[h1]),
+    r_bare = System.from_ase(
+        slab, parse_bonds=config.bonds, parse_atoms_is_outer_or_not=True
+    )
+    p_one = System.from_ase(
+        slab + Atoms("O", positions=[h1]),
         parse_bonds=config.bonds,
+        parse_atoms_is_outer_or_not=True,
     )
     r_ads, _, g_ads, p_ads = simplify_rtgp_graphs(
         r=r_bare, p=p_one, g=gas_o, env_hop=1, env_radius=-1.0
@@ -106,9 +104,10 @@ def _make_cu100_patterns(
     payload_ads = ApplyPayload(R=r_ads, P=p_ads, G=g_ads)
     payload_des = payload_ads.reversed
 
-    p_two = SysGraph.from_ase(
-        patch + Atoms("O", positions=[h2]),
+    p_two = System.from_ase(
+        slab + Atoms("O", positions=[h2]),
         parse_bonds=config.bonds,
+        parse_atoms_is_outer_or_not=True,
     )
     r_hop, _, _, p_hop = simplify_rtgp_graphs(
         r=p_one, p=p_two, env_hop=1, env_radius=-1.0

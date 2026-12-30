@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 import dataclasses as dc
@@ -9,7 +9,7 @@ from typing import IO, Any
 import ase.optimize
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, all_properties
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.constraints import FixAtoms
 from ase.geometry import find_mic
@@ -28,6 +28,32 @@ _BASE_NEB: Any = getattr(_ase_neb, "BaseNEB", None)
 _NEB_TYPES: tuple[type[Any], ...] = (
     (NEB, DyNEB, _BASE_NEB) if isinstance(_BASE_NEB, type) else (NEB, DyNEB)
 )
+_SPC_ALLOWED_PROPS: frozenset[str] = frozenset(all_properties)
+
+
+def _is_neb_like(obj: Any) -> bool:
+    """Return True for ASE NEB objects and duck-typed ``BatchedNEB``."""
+    return isinstance(obj, _NEB_TYPES) or (
+        not isinstance(obj, Atoms)
+        and hasattr(obj, "images")
+        and callable(getattr(obj, "get_forces", None))
+    )
+
+
+def _attach_spc_preserving_uq(
+    target: Atoms,
+    results: Mapping[str, Any],
+) -> None:
+    """Attach valid ASE ``SPC`` properties while storing committee UQ."""
+    spc_kw = {k: v for k, v in results.items() if k in _SPC_ALLOWED_PROPS}
+    target.calc = SPC(target, **spc_kw)
+    if "energy_std" in results and results["energy_std"] is not None:
+        target.info["energy_std"] = float(results["energy_std"])
+    if "forces_std" in results and results["forces_std"] is not None:
+        target.info["forces_std"] = np.array(
+            results["forces_std"], dtype=float, copy=True
+        )
+
 
 _ERR_MSG = "Optimization failed because of infinite position."
 OPTIMIZE_METHODS: dict[str, type[Optimizer]] = {}
@@ -267,7 +293,7 @@ def call_optimization(
 
     res = _arrayff_call_optimization(
         atoms,
-        None if isinstance(atoms, _NEB_TYPES) else calc,
+        None if _is_neb_like(atoms) else calc,
         method=method,
         max_steps=int(max_steps),
         fmax=float(fmax),
@@ -358,7 +384,7 @@ def _init_dimer_trajectory_frame(
     if record_trajectory or trajectory is not None:
         atoms.get_potential_energy()
         target = atoms.copy()
-        target.calc = SPC(target, **atoms.calc.results)  # type: ignore[union-attr]
+        _attach_spc_preserving_uq(target, atoms.calc.results)  # type: ignore[union-attr]
         target.info["dimer_curvature"] = np.inf
         data: list[Atoms] = [target]
         if trajectory is not None:
@@ -1166,21 +1192,21 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
         assert isinstance(atoms0.calc, Calculator)
         d_atoms.get_potential_energy()
         target = atoms0.copy()
-        target.calc = SPC(target, **atoms0.calc.results)
+        _attach_spc_preserving_uq(target, atoms0.calc.results)
         target.info["dimer_curvature"] = d_atoms.get_curvature()
         container.append(target)
     elif isinstance(object, Dynamics):
-        if isinstance(object.atoms, _NEB_TYPES):
+        if _is_neb_like(object.atoms):
             neb_obj: Any = object.atoms
             for atoms in neb_obj.images:
                 target = atoms.copy()
                 assert isinstance(atoms.calc, Calculator)
-                target.calc = SPC(target, **atoms.calc.results)
+                _attach_spc_preserving_uq(target, atoms.calc.results)
                 container.append(target)
         else:
             target = object.atoms.copy()
             assert isinstance(object.atoms.calc, Calculator)
-            target.calc = SPC(target, **object.atoms.calc.results)
+            _attach_spc_preserving_uq(target, object.atoms.calc.results)
             container.append(target)
     else:
         raise ValueError(f"Unknown type {type(object)}.")

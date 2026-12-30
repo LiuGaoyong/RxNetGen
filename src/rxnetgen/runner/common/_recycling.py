@@ -28,7 +28,6 @@ from ase.constraints import FixAtoms
 from ase.geometry import find_mic
 from ase.thermochemistry import HarmonicThermo
 from ase.units import _e, _hplanck, invcm, kB
-from graphatoms.geometry.rotation import kabsch
 from graphatoms.system import System
 
 from rxnetgen.config import Config, RecyclingConfig, SaddleConfig
@@ -39,8 +38,10 @@ from rxnetgen.reaction import (
     Desorption,
     EventBase,
     EventInfo,
+    compute_tunneling_kappa,
     moved_reactant_atoms,
 )
+from rxnetgen.reaction._graph_ops import _orthogonal_rmsd
 from rxnetgen.utils import asetools
 from rxnetgen.utils.asetools import DimerRunResult
 from rxnetgen.utils.saddle_search import call_saddle_search
@@ -96,11 +97,11 @@ class RecycleResult:
 
 
 class RecycleCache:
-    """Bounded LRU cache for recycled rates keyed by ``(sys_key, rxn, fwd)``."""
+    """Bounded LRU cache keyed by ``(sys_key, rxn_key, is_forward, site)``."""
 
     def __init__(self, max_entries: int = 2048) -> None:
         self._max = max(16, int(max_entries))
-        self._store: OrderedDict[tuple[str, str, bool], RecycleResult] = (
+        self._store: OrderedDict[tuple[str, str, bool, str], RecycleResult] = (
             OrderedDict()
         )
 
@@ -109,8 +110,10 @@ class RecycleCache:
         system_key: str,
         rxn_key: str,
         is_forward: bool,
+        *,
+        site_signature: str = "",
     ) -> RecycleResult | None:
-        key = (system_key, rxn_key, bool(is_forward))
+        key = (system_key, rxn_key, bool(is_forward), str(site_signature))
         val = self._store.get(key)
         if val is not None:
             self._store.move_to_end(key)
@@ -122,8 +125,10 @@ class RecycleCache:
         rxn_key: str,
         is_forward: bool,
         result: RecycleResult,
+        *,
+        site_signature: str = "",
     ) -> None:
-        key = (system_key, rxn_key, bool(is_forward))
+        key = (system_key, rxn_key, bool(is_forward), str(site_signature))
         self._store[key] = result
         self._store.move_to_end(key)
         while len(self._store) > self._max:
@@ -275,8 +280,10 @@ def _local_harmonic_barrier(
     *,
     temperature: float,
     fqmin: float,
-) -> float:
-    """Compute local harmonic free-energy barrier over ``free_indices``."""
+    tunneling_mode: str = "none",
+    ea_rev_ev: float | None = None,
+) -> tuple[float, float]:
+    """Compute Truhlar-clamped local harmonic barrier and tunneling kappa."""
     e_r, _ = _helper._extract_cached_energy_and_fmax(r_atoms, calc)
     e_ts, _ = _helper._extract_cached_energy_and_fmax(ts_atoms, calc)
     f_r, _ = asetools.call_vib(
@@ -285,8 +292,12 @@ def _local_harmonic_barrier(
     f_ts, _ = asetools.call_vib(
         ts_atoms, calc, ignore_fqmin=fqmin, indices=free_indices
     )
-    evib_r = f_r[f_r >= float(fqmin)] * invcm
-    evib_ts = f_ts[f_ts >= float(fqmin)] * invcm
+    floor = abs(float(fqmin))
+    zero_cut = min(1.0, 0.5 * floor) if floor > 0.0 else 0.0
+    pos_r = f_r[f_r > zero_cut]
+    pos_ts = f_ts[f_ts > zero_cut]
+    evib_r = np.maximum(pos_r, floor) * float(invcm)
+    evib_ts = np.maximum(pos_ts, floor) * float(invcm)
     th_r = HarmonicThermo(
         vib_energies=evib_r,  # type: ignore[arg-type]
         potentialenergy=e_r,
@@ -297,10 +308,23 @@ def _local_harmonic_barrier(
         potentialenergy=e_ts,
         ignore_imag_modes=True,
     )
-    return float(
+    ea_free = float(
         th_ts.get_helmholtz_energy(temperature=temperature, verbose=False)
         - th_r.get_helmholtz_energy(temperature=temperature, verbose=False)
     )
+    kappa = 1.0
+    if str(tunneling_mode).lower() != "none":
+        neg_ts = f_ts[f_ts < 0.0]
+        if neg_ts.size > 0:
+            nu_imag = float(abs(np.min(neg_ts)))
+            kappa = compute_tunneling_kappa(
+                nu_imag,
+                float(temperature),
+                mode=tunneling_mode,
+                ea_fwd_ev=float(e_ts - e_r),
+                ea_rev_ev=ea_rev_ev,
+            )
+    return ea_free, float(kappa)
 
 
 def _resolve_reaction_core_sys(
@@ -478,7 +502,7 @@ def _build_recycled_ts_guess(
     work_matched: np.ndarray,
     r_anchor: int,
 ) -> tuple[Atoms, np.ndarray | None]:
-    """Map cataloged ``(T - R, P - R)`` onto ``domain.atoms`` via Kabsch."""
+    """Map cataloged ``(T - R, P - R)`` onto ``domain.atoms`` via O(3)."""
     if eff_event.T is None:
         raise ValueError("Saddle recycling requires a transition state T.")
     pos_r_ev = np.asarray(eff_event.R.positions, dtype=float)
@@ -488,9 +512,18 @@ def _build_recycled_ts_guess(
         domain.atoms.positions[work_matched], dtype=float
     )
 
+    n_r = len(pos_r_ev)
+    n_t_common = min(n_r, len(pos_t_ev))
+    n_p_common = min(n_r, len(pos_p_ev))
     rel_a = pos_r_ev - pos_r_ev[r_anchor]
-    disp_tr = pos_t_ev - pos_r_ev
-    disp_pr = pos_p_ev - pos_r_ev
+    disp_tr = np.zeros_like(pos_r_ev)
+    disp_tr[:n_t_common] = pos_t_ev[:n_t_common] - pos_r_ev[:n_t_common]
+    disp_pr = np.zeros_like(pos_r_ev)
+    disp_pr[:n_p_common] = pos_p_ev[:n_p_common] - pos_r_ev[:n_p_common]
+    if n_p_common < n_r:
+        # ReactionER gas-desorption: P omits desorbing gas atoms; seed their
+        # initial mode along T - R rather than broadcasting mismatched shapes.
+        disp_pr[n_p_common:] = disp_tr[n_p_common:]
     if bool(eff_event.R.is_periodic):
         r_cell = eff_event.R.ase_cell
         r_pbc = eff_event.R.ase_pbc
@@ -503,17 +536,16 @@ def _build_recycled_ts_guess(
     if bool(np.any(dom_pbc)):
         rel_b, _ = find_mic(rel_b, domain.atoms.get_cell(), pbc=dom_pbc)  # type: ignore[arg-type]
 
-    rot, _, _ = kabsch(A=rel_a, B=rel_b)
-    rot_inv = rot.inv()
+    rot_mat, _ = _orthogonal_rmsd(rel_a, rel_b, allow_reflection=True)
 
     ts_guess = domain.atoms.copy()
     delta_ts = np.zeros_like(ts_guess.positions)
-    delta_ts[work_matched] = rot_inv.apply(disp_tr)
+    delta_ts[work_matched] = disp_tr @ rot_mat
     delta_ts[~domain.free_mask] = 0.0
     ts_guess.positions += delta_ts
 
     init_mode: np.ndarray | None = np.zeros((len(ts_guess), 3), dtype=float)
-    init_mode[work_matched] = rot_inv.apply(disp_pr)
+    init_mode[work_matched] = disp_pr @ rot_mat
     init_mode[~domain.free_mask] = 0.0
     m_norm = float(np.linalg.norm(init_mode))
     if m_norm > 1e-12:
@@ -791,18 +823,32 @@ def recycle_event_on_system(
 
     if bool(rec_cfg.recompute_vib):
         free_idx = np.flatnonzero(domain.free_mask)
+        tmode = str(getattr(config.event, "tunneling_mode", "none"))
+        ea_rev_est: float | None = None
+        if eff_event.P.energy is not None and eff_event.T.energy is not None:
+            ea_rev_est = float(eff_event.T.energy) - float(eff_event.P.energy)
+            if (
+                eff_event.G is not None
+                and eff_event.G.energy is not None
+                and len(eff_event.R) > len(eff_event.P)
+            ):
+                ea_rev_est -= float(eff_event.G.energy)
         with asetools._count_calculator_calls(calc) as c_v:
-            ea_local_free = _local_harmonic_barrier(
+            ea_local_free, kappa_local = _local_harmonic_barrier(
                 domain.atoms.copy(),
                 saddle_res.final_atoms.copy(),
                 calc,
                 free_idx,
                 temperature=temperature,
                 fqmin=float(config.event.min_frequency),
+                tunneling_mode=tmode,
+                ea_rev_ev=ea_rev_est,
             )
         total_calls += c_v[0]
-        rate_corr = (kbt / _H_EV_S) * float(
-            np.exp(np.clip(-ea_local_free / kbt, -np.inf, 80.0))
+        rate_corr = (
+            kappa_local
+            * (kbt / _H_EV_S)
+            * float(np.exp(np.clip(-ea_local_free / kbt, -np.inf, 80.0)))
         )
     else:
         shift = ea_local_pes - ea_stored_pes
@@ -851,15 +897,19 @@ def compute_recycle_event(
     )
 
 
-def _per_site_rmsds(
+def _per_site_rmsd_cosets(
     system: System,
     eff_payload: ApplyPayload | EventBase,
     match_mode: np.ndarray,
-) -> list[tuple[np.ndarray, float]]:
-    """Compute ``(row, rmsd)`` per distinct site/coset in ``match_mode``."""
+    *,
+    aut_gens: Sequence[np.ndarray] | None = None,
+) -> list[tuple[np.ndarray, float, str]]:
+    """Compute ``(best_row, rmsd, coset_sig)`` per distinct site/coset."""
+    from rxnetgen.network._superbasin import canonical_site_signature
     from rxnetgen.reaction._graph_ops import (
         normalize_match_rows,
         partition_reaction_pathway_cosets,
+        partition_rows_by_aut_gens,
     )
 
     rows, _ = normalize_match_rows(
@@ -867,15 +917,35 @@ def _per_site_rmsds(
     )
     if len(rows) == 0:
         return []
-    cosets = partition_reaction_pathway_cosets(
-        rows, r=eff_payload.R, p=eff_payload.P, g=eff_payload.G
+    cosets = (
+        partition_rows_by_aut_gens(rows, aut_gens)
+        if aut_gens is not None
+        else partition_reaction_pathway_cosets(
+            rows, r=eff_payload.R, p=eff_payload.P, g=eff_payload.G
+        )
     )
-    out: list[tuple[np.ndarray, float]] = []
+    out: list[tuple[np.ndarray, float, str]] = []
     for comp in cosets:
         sub = rows[comp]
         b_row, b_rmsd = best_match_rmsd(system, eff_payload, sub)
-        out.append((b_row, float(b_rmsd)))
+        out.append((b_row, float(b_rmsd), canonical_site_signature(sub)))
     return out
+
+
+def _per_site_rmsds(
+    system: System,
+    eff_payload: ApplyPayload | EventBase,
+    match_mode: np.ndarray,
+    *,
+    aut_gens: Sequence[np.ndarray] | None = None,
+) -> list[tuple[np.ndarray, float]]:
+    """Compute ``(row, rmsd)`` per distinct site/coset in ``match_mode``."""
+    return [
+        (b_row, b_rmsd)
+        for b_row, b_rmsd, _ in _per_site_rmsd_cosets(
+            system, eff_payload, match_mode, aut_gens=aut_gens
+        )
+    ]
 
 
 def select_recycle_candidates(
@@ -885,6 +955,10 @@ def select_recycle_candidates(
     matching_dct: Mapping[tuple[str, bool], np.ndarray],
     payload_lookup: Callable[[str], ApplyPayload | EventBase],
     env_pressure: dict[str, float],
+    *,
+    aut_gens_lookup: (
+        Callable[[str, bool], tuple[int, tuple[np.ndarray, ...]]] | None
+    ) = None,
 ) -> list[tuple[str, bool, np.ndarray]]:
     """Select ``(rxn_key, is_forward, row)`` candidates to recycle.
 
@@ -909,7 +983,12 @@ def select_recycle_candidates(
                 continue
             payload = payload_lookup(ch.rxn_key)
             eff = payload if ch.is_forward else payload.reversed
-            site_rmsds = _per_site_rmsds(system, eff, mm)
+            gens = (
+                aut_gens_lookup(ch.rxn_key, ch.is_forward)[1]
+                if aut_gens_lookup is not None
+                else None
+            )
+            site_rmsds = _per_site_rmsds(system, eff, mm, aut_gens=gens)
             if not site_rmsds:
                 continue
             # Trigger whenever ANY distinct site exceeds ``thresh`` and pick

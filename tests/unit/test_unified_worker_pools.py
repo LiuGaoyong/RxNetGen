@@ -120,7 +120,7 @@ def test_mocked_mpi_worker_pool_session_spmd_driver_and_worker(
     """Verify SPMD _run_with_mpi_session for worker and root ranks."""
     import arrayff.parallel as apar
 
-    slab = fcc100("Pt", size=(2, 2, 1), vacuum=10.0)
+    slab = fcc100("Pt", size=(3, 3, 1), vacuum=10.0)
     add_adsorbate(slab, "Pt", 1.611, "hollow")
     slab.set_constraint(FixAtoms(mask=[a.tag > 0 for a in slab]))
     slab_p = tmp_path / "slab.traj"
@@ -141,7 +141,11 @@ def test_mocked_mpi_worker_pool_session_spmd_driver_and_worker(
             parallel="serial",
             restart=False,
             logfile="-",
-            event=EventConfig(check_frequency=False, prefactor_mode="fixed"),
+            event=EventConfig(
+                check_frequency=False,
+                prefactor_mode="fixed",
+                simplified_threshold=3.3,
+            ),
             exploration=ExplConfig(maxtry=1, batch_size=1),
             optimizer=OptConfig(fmax=0.2, steps=5),
         )
@@ -191,7 +195,7 @@ def test_parallel_single_state_fd_vibration_matches_serial(
     tmp_path: Path,
 ) -> None:
     """Verify run_parallel_vib_on_pool matches serial call_vib."""
-    slab = fcc100("Pt", size=(2, 2, 1), vacuum=10.0)
+    slab = fcc100("Pt", size=(3, 3, 1), vacuum=10.0)
     add_adsorbate(slab, "Pt", 1.611, "hollow")
     slab.set_constraint(FixAtoms(mask=[a.tag > 0 for a in slab]))
     slab_p = tmp_path / "slab.traj"
@@ -213,7 +217,11 @@ def test_parallel_single_state_fd_vibration_matches_serial(
             parallel_workers=2,
             restart=False,
             logfile="-",
-            event=EventConfig(check_frequency=False, prefactor_mode="fixed"),
+            event=EventConfig(
+                check_frequency=False,
+                prefactor_mode="fixed",
+                simplified_threshold=3.3,
+            ),
         )
     )
     f_serial, _ = asetools.call_vib(slab.copy(), EMT(), delta=0.01)

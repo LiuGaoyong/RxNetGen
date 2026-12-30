@@ -134,3 +134,93 @@ def test_zero_upstream_deprecation_warnings_in_core_paths() -> None:
         )
     ]
     assert upstream_deps == []
+
+
+def test_covered_slab_adsorption_excludes_adsorbates_and_is_fast() -> None:
+    """Covered rigid slab finds substrate-only BLISS sites and finishes fast."""
+    import time
+
+    from rxnetgen.config import ExplConfig
+    from rxnetgen.runner.common._orchestrator import (
+        _resolve_system_adsorption_cores,
+    )
+    from rxnetgen.runner.common._substrate import (
+        apply_substrate_policy_to_graph,
+    )
+
+    slab = fcc111("Cu", size=(4, 4, 3), vacuum=12.0)
+    n_clean = len(slab)
+    top_idx = int(np.argmax(slab.positions[:, 2]))
+    meoh = molecule("CH3OH")
+    o_idx = next(
+        i for i, sym in enumerate(meoh.get_chemical_symbols()) if sym == "O"
+    )
+    meoh.translate(-meoh.positions[o_idx])
+    meoh.translate(slab.positions[top_idx] + np.array([0.0, 0.0, 2.0]))
+    covered = slab + meoh
+    is_ads = np.array([i >= n_clean for i in range(len(covered))], dtype=bool)
+    covered.info["is_adsorbate"] = is_ads
+
+    bonds = OmegaConf.structured(RawBondsConfig())
+    cfg = Config(
+        atoms=None,
+        bonds=bonds,
+        system=None,
+        calculator=None,
+        adsorption=AdsorptionSearchConfig(
+            ladder="L2",
+            use_rotamers=True,
+            max_rotamers=8,
+            dedup_method="local_bliss",
+            exclude_adsorbate_atoms=True,
+            max_per_core=3,
+        ),
+        substrate=SubstrateConfig(fix_mode="all", n_clean_substrate=n_clean),
+        exploration=ExplConfig(maxtry=32, max_ncore_for_surface=3),
+    )
+    sys_cov = apply_substrate_policy_to_graph(
+        cfg,
+        System.from_ase(
+            covered,
+            parse_bonds=bonds,
+            parse_atoms_is_outer_or_not=True,
+            is_adsorbate=is_ads,
+        ),
+    )
+    cores = _resolve_system_adsorption_cores(
+        cfg,
+        sys_cov,
+        ads_cfg=cfg.adsorption,
+        rng=np.random.default_rng(42),
+        max_sites=24,
+    )
+    # Must discover multiple true substrate sites and NEVER include adsorbate
+    # indices (>= n_clean).
+    assert 4 <= len(cores) <= 24
+    assert all(int(np.max(c)) < n_clean for c in cores)
+
+    gas_h2o = Gas.from_name("H2O", parse_bonds=bonds)
+    gas_meoh = Gas.from_name("CH3OH", parse_bonds=bonds)
+    t0 = time.perf_counter()
+    items_h2o = build_adsorption_items(cfg, sys_cov, gas_h2o, for_system="s1")
+    items_meoh = build_adsorption_items(cfg, sys_cov, gas_meoh, for_system="s1")
+    elapsed = time.perf_counter() - t0
+    assert 1 <= len(items_h2o) <= 32
+    assert 1 <= len(items_meoh) <= 32
+    assert elapsed < 10.0, (
+        f"Covered L2 adsorption took too long: {elapsed:.2f}s"
+    )
+
+
+def test_utils_adsorption_imports_standalone_without_cycle():
+    """Importing ``rxnetgen.utils.adsorption`` first must not cycle."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import rxnetgen.utils.adsorption"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

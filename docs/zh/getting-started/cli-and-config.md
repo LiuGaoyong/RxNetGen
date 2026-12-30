@@ -15,9 +15,9 @@
 | 配置分组 | 对应数据类 | 负责范围 |
 | --- | --- | --- |
 | `site` | `SiteConfig` | 局域反应团簇提取（`method=distance|hop`、`env_threshold`、`max_moved_threshold`） |
-| `geometry` | `GeometryConfig` | ITLEE 几何等价容差（`tolerance`、`allow_reflection`、`delta_halving`、`steric_clash_check`） |
+| `geometry` | `GeometryConfig` | ITLEE 几何等价容差（`tolerance`、`allow_reflection`、`relax_coordination`、`delta_halving`、`steric_clash_check`） |
 | `exploration` | `ExplConfig` | 搜索粒度（`cluster`/`system`）、停止准则、`batch_size`、IP-SPS、TAW（`taw_kbt`、`taw_buffer_kbt`） |
-| `event` | `EventConfig` | 数据库格式、`reuse_mode`（`subgraph`/`graph`）、`check_frequency`、`prefactor_mode`、`tunneling_mode` |
+| `event` | `EventConfig` | 数据库格式、`reuse_mode`（`subgraph`/`graph`）、`simplified_threshold`（启动前晶胞面间距预检）、`check_frequency`、`prefactor_mode`、`tunneling_mode` |
 | `saddle` | `SaddleConfig` | 鞍点后端（`ase_dimer`、`lanczos`、`gpr_dimer`、`artn`）、平移器（`lbfgs`、`fire`、`rfo`）、`gpr_max_dof` |
 | `recycling` | `RecyclingConfig` | 按需局域鞍点回收（`mode`、`active_radius`、`cluster_cutoff_radius`、`recompute_vib`、连通性校验） |
 | `superbasin` | `SuperbasinConfig` | 快慢事件超势阱加速（`scheme=none|askmc|reaction_scaling|mcamc`、`mcamc_grouping`、状态持久化） |

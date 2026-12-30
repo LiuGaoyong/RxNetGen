@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "adsorption"
-version = "0.3.3"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "arrayff" },
@@ -27,9 +27,9 @@ dependencies = [
     { name = "scipy" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/6b/01c01e83de42c3754a9fe21bebfcbb00085c71b65e852f63ead5371b126d/adsorption-0.3.3.tar.gz", hash = "sha256:9f4993cb7be11955442a08c171297b2cce919726a3e8e8ea69b089da6d1ea3f8", size = 182177, upload-time = "2026-12-20T09:15:07.744Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/76/28/2806fbfab103311ebbb95717417afb891e716016e64af4564a7dac4cf320/adsorption-0.4.0.tar.gz", hash = "sha256:598d2f1ffa3390195f5d11a66abc40d37ad0e55ec81cc3a3d2432a20a18098b3", size = 226397, upload-time = "2026-12-26T13:08:46.427Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/56/378c560c3bf5644b300a70962f40bfed35366fa4c9f2f161b2f487854de9/adsorption-0.3.3-py3-none-any.whl", hash = "sha256:5c6117f8b6c115d02cc80267cf6774755fe8d267cd2def36ebd3ae0835ed68af", size = 205831, upload-time = "2026-12-20T09:15:06.042Z" },
+    { url = "https://files.pythonhosted.org/packages/50/e9/70cdc38e51fb456e78873699f7cacb7c78969b14038efa53662ad64df040/adsorption-0.4.0-py3-none-any.whl", hash = "sha256:cd6acbd6cfc1a0e16c012e0364b64efe4eea9218196019ea67a7e3154dea4b34", size = 250351, upload-time = "2026-12-26T13:08:45.172Z" },
 ]
 
 [[package]]
@@ -3260,7 +3260,7 @@ wheels = [
 
 [[package]]
 name = "rxnetgen"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "adsorption" },
@@ -3320,7 +3320,7 @@ notebook = [
 
 [package.metadata]
 requires-dist = [
-    { name = "adsorption", specifier = ">=0.3.3" },
+    { name = "adsorption", specifier = ">=0.4.0" },
     { name = "arrayff", specifier = ">=0.4.1" },
     { name = "ase", specifier = ">=3.28" },
     { name = "dask", marker = "extra == 'dask'", specifier = ">=2024.1" },

@@ -40,7 +40,7 @@ def _make_config(
     workers: int = 2,
     max_steps: int = 1,
 ) -> Config:
-    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0)
+    slab = fcc111("Cu", size=(3, 3, 2), vacuum=8.0)
     slab.info.clear()
     slab_path = tmp_path / "slab.xyz"
     ase_write(str(slab_path), slab)
@@ -82,6 +82,7 @@ def _make_config(
                 check_frequency=False,
                 prefactor_mode="fixed",
                 max_force=0.2,
+                simplified_threshold=3.0,
                 gas_sticking={},
             ),
             optimizer=OptConfig(fmax=0.2, steps=10),

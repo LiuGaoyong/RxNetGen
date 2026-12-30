@@ -47,6 +47,49 @@ def _infer_gas_geometry(atoms: Atoms) -> str:
     return "nonlinear"
 
 
+def _unwrapped_gas_atoms(gas: Gas) -> Atoms:
+    """Return non-periodic ``Atoms`` with MIC-unwrapped coordinates for gas."""
+    atoms = gas.to_ase(exclude_bond_attributes=True, exclude_energetics=True)
+    if len(atoms) <= 1 or not bool(getattr(gas, "is_periodic", False)):
+        return atoms
+    unwrapped = getattr(gas, "_unwrapped_positions", None)
+    if unwrapped is not None and len(unwrapped) == len(atoms):
+        pos = np.asarray(unwrapped, dtype=float)
+    else:
+        from ase.geometry import find_mic
+
+        raw = np.asarray(atoms.get_positions(), dtype=float)
+        cell = atoms.get_cell()
+        pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+        # Prim MST MIC unwrapping so polyatomic periodic gases never tear.
+        n = len(raw)
+        visited = np.zeros(n, dtype=bool)
+        visited[0] = True
+        pos = raw.copy()
+        for _ in range(n - 1):
+            vis_idx = np.flatnonzero(visited)
+            rem_idx = np.flatnonzero(~visited)
+            best_d = float("inf")
+            best_u = int(vis_idx[0])
+            best_v = int(rem_idx[0])
+            best_vec = np.zeros(3, dtype=float)
+            for u in vis_idx.tolist():
+                vecs, dists = find_mic(
+                    raw[rem_idx] - raw[u],
+                    cell,
+                    pbc=pbc,  # type: ignore[arg-type]
+                )
+                j = int(np.argmin(dists))
+                if float(dists[j]) < best_d:
+                    best_d = float(dists[j])
+                    best_u = u
+                    best_v = int(rem_idx[j])
+                    best_vec = np.asarray(vecs[j], dtype=float)
+            pos[best_v] = pos[best_u] + best_vec
+            visited[best_v] = True
+    return Atoms(numbers=atoms.numbers.copy(), positions=pos, pbc=False)
+
+
 def _gas_ideal_free_energy(
     gas: Gas,
     *,
@@ -78,12 +121,20 @@ def _gas_ideal_free_energy(
 
     temp = float(temperature)
     pres = float(pressure)
+    if pres <= 0.0:
+        raise ValueError(f"Gas pressure must be positive, got {pres}.")
     kbt_ev = float(kB) * temp
     kbt_j = kbt_ev * float(electron_charge)
-    atoms = gas.to_ase(exclude_bond_attributes=True, exclude_energetics=True)
+    atoms = _unwrapped_gas_atoms(gas)
     geom = _infer_gas_geometry(atoms)
-    sym = max(1, int(getattr(gas, "symmetry_number", 1) or 1))
-    spin = max(0.0, float(getattr(gas, "spin", 0.0) or 0.0))
+    sym_raw = getattr(gas, "rotational_symmetry_number", None)
+    if sym_raw is None:
+        sym_raw = getattr(gas, "symmetry_number", None)
+    sym = max(1, int(sym_raw or 1))
+    spin_raw = getattr(gas, "total_spin", None)
+    if spin_raw is None:
+        spin_raw = getattr(gas, "spin", 0.0)
+    spin = max(0.0, float(0.0 if spin_raw is None else spin_raw))
 
     # Translational enthalpy (5/2 kBT incl. PV) & Sackur-Tetrode entropy
     mass_kg = float(np.sum(MASS[gas.numbers])) * float(atomic_mass_unit)
@@ -205,8 +256,7 @@ class Adsorption(EventBase):
             raise ValueError("The gas must be not None.")
         pmode = str(prefactor_mode).lower()
         use_fixed = pmode == "fixed" or (
-            pmode == "lazy_harmonic"
-            and (self.P.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         )
         if use_fixed:
             if (
@@ -309,8 +359,7 @@ class Desorption(EventBase):
             raise ValueError("The gas must be not None.")
         pmode = str(prefactor_mode).lower()
         use_fixed = pmode == "fixed" or (
-            pmode == "lazy_harmonic"
-            and (self.P.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         )
         if use_fixed:
             if (
@@ -436,8 +485,7 @@ class ActivatedAdsorption(EventBase):
             raise ValueError("ActivatedAdsorption requires T and G.")
         pmode = str(prefactor_mode).lower()
         use_fixed = pmode == "fixed" or (
-            pmode == "lazy_harmonic"
-            and (self.T.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         )
         if use_fixed:
             if (
@@ -481,8 +529,7 @@ class ActivatedAdsorption(EventBase):
             raise ValueError("ActivatedAdsorption requires G.")
         pmode = str(prefactor_mode).lower()
         use_fixed = pmode == "fixed" or (
-            pmode == "lazy_harmonic"
-            and (self.P.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         )
         if use_fixed:
             if (
@@ -537,10 +584,9 @@ class ActivatedAdsorption(EventBase):
                 f"The activation energy is too large. Ea={dg_ts:.2f}eV"
             )
         pmode = str(prefactor_mode).lower()
-        missing = self.R.frequencies is None or (
-            self.T is not None and self.T.frequencies is None
-        )
-        if pmode == "fixed" or (pmode == "lazy_harmonic" and missing):
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
+        ):
             prefactor = float(default_prefactor)
         else:
             prefactor = self._get_kBT_h(temp)

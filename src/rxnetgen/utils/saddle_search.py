@@ -193,10 +193,22 @@ def _eval_energy_forces(
     atoms: Atoms,
     calc: Calculator,
 ) -> tuple[float, np.ndarray]:
-    """Evaluate potential energy and raw (unconstrained) forces."""
+    """Evaluate potential energy, raw forces, and record committee UQ."""
     atoms.calc = calc
     energy = float(atoms.get_potential_energy())
     forces = np.asarray(atoms.get_forces(apply_constraint=False), dtype=float)
+    results = getattr(calc, "results", None)
+    if isinstance(results, dict):
+        if "energy_std" in results and results["energy_std"] is not None:
+            atoms.info["energy_std"] = float(results["energy_std"])
+        else:
+            atoms.info.pop("energy_std", None)
+        if "forces_std" in results and results["forces_std"] is not None:
+            atoms.info["forces_std"] = np.array(
+                results["forces_std"], dtype=float, copy=True
+            )
+        else:
+            atoms.info.pop("forces_std", None)
     return energy, forces
 
 
@@ -2013,7 +2025,6 @@ def _artn_eval_lanczos_stage(
     f_cur: np.ndarray,
     *,
     in_eigen_phase: bool,
-    eigval_thr: float,
     nnewchance: int,
     inewchance: int,
     lanczos_fd_step: float,
@@ -2053,7 +2064,6 @@ def _artn_eval_lanczos_stage(
             )
         if cur_curv >= 0.0:
             lost_neg_curv = True
-    _ = eigval_thr
     return cur_curv, cur_mode_new, inewchance, lost_neg_curv
 
 
@@ -2310,7 +2320,6 @@ def call_artn_saddle(
                     cur_mode,
                     f_cur,
                     in_eigen_phase=in_eigen_phase,
-                    eigval_thr=eigval_thr,
                     nnewchance=nnewchance,
                     inewchance=inewchance,
                     lanczos_fd_step=lanczos_fd_step,

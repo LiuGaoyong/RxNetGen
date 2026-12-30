@@ -114,7 +114,7 @@ def test_rxngen_pruning_guardrails_and_streaming_frontier(
     tmp_path: Path,
 ) -> None:
     """Verify max_adsorbate_atoms/molecules/elements/systems/energy pruning."""
-    slab = fcc100("Cu", size=(2, 2, 2), vacuum=10.0)
+    slab = fcc100("Cu", size=(3, 3, 2), vacuum=10.0)
     n_sub = len(slab)
     slab_p = tmp_path / "slab.traj"
     ase_write(slab_p.as_posix(), slab)
@@ -134,7 +134,11 @@ def test_rxngen_pruning_guardrails_and_streaming_frontier(
             parallel="serial",
             restart=False,
             logfile="-",
-            event=EventConfig(check_frequency=False, prefactor_mode="fixed"),
+            event=EventConfig(
+                check_frequency=False,
+                prefactor_mode="fixed",
+                simplified_threshold=3.2,
+            ),
             rxngen=RxnGenConfig(
                 frontier_mode="streaming",
                 max_adsorbate_molecules=1,

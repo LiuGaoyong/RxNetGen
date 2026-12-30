@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from rxnetgen.network._attempt import AttemptSpec
 
 __all__ = [
+    "compute_l0_l1_min_dir_id",
+    "estimate_l0_l1_bank_size",
     "extract_soft_modes",
     "generate_local_bank_displacement",
 ]
@@ -448,6 +450,25 @@ def estimate_l0_l1_bank_size(
         rot_rng=np.random.default_rng(_stable_seed(graph.hash, "l1_size")),
     )
     return n_l0 + len(l1_bank)
+
+
+def compute_l0_l1_min_dir_id(
+    graph: SysGraph,
+    *,
+    soft_modes: np.ndarray | None = None,
+    gauss_ratio: float = 0.25,
+) -> int:
+    """Return minimum ``next_dir_id`` needed to exhaust L0+L1 incl. L3 slots."""
+    n_local = estimate_l0_l1_bank_size(graph, soft_modes=soft_modes)
+    if n_local <= 0:
+        return 0
+    ratio = float(np.clip(gauss_ratio, 0.0, 1.0))
+    if ratio >= 1.0:
+        return 0
+    if ratio <= 0.0:
+        return n_local
+    g_stride = max(2, int(round(1.0 / ratio)))
+    return int(n_local + (n_local - 1) // (g_stride - 1))
 
 
 def _try_hint_displacement(

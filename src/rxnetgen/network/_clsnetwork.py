@@ -599,6 +599,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
         self.__metadata.table.count.append(int(entry.get("count", 1)))
         for k, v in info.to_dict().items():
             getattr(self.__metadata.table, k).append(v)
+        self.__metadata.mark_dirty()
         fp = entry.get("fingerprint")
         if isinstance(fp, dict):
             self.__event_fingerprints[str(rxn_key)] = KnownEventFingerprint(
@@ -606,6 +607,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
                 dE_elec=fp.get("dE_elec"),
                 Ea_elec=fp.get("Ea_elec"),
             )
+            self.__fingerprints_dirty = True
         return True
 
     def _replay_journal_recorder_op(
@@ -1310,8 +1312,7 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             buffer_ev=buffer_ev,
         )
         if persist:
-            if written_global:
-                self.persistence()
+            self.persistence()
         else:
             self._journal_written_event_hit(
                 event_hash=event_hash,
@@ -1490,7 +1491,9 @@ class ReactionNetwork(Mapping[str, tuple[EventInfo, EventBase]]):
             )
         elif event is None or isinstance(event, str):
             old_new.found_fail()
-            if not persist:
+            if persist:
+                self.persistence()
+            else:
                 self._append_journal(
                     {"op": "record_fail", "kind": eff_kind, "key": rec_key}
                 )

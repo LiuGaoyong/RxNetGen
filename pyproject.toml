@@ -14,7 +14,7 @@ rxnetgen-network = "rxnetgen.network:main"
 rxnetgen-run = "rxnetgen.runner:run"
 [project]
 name = "rxnetgen"
-version = "0.1.0"
+version = "0.1.1"
 readme = "README.md"
 description = "The Reaction Network for KMC Simulation."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -34,7 +34,7 @@ classifiers = [
     "Intended Audience :: Science/Research",
 ]
 dependencies = [
-    "adsorption>=0.3.3",
+    "adsorption>=0.4.0",
     "arrayff>=0.4.1",
     "ase>=3.28",
     "graphatoms[hdf5,hydra]>=4.2.0",
@@ -151,7 +151,7 @@ test = "pytest -s -vv"
 # Runtime dependencies (keep in sync with [project].dependencies).
 [tool.pixi.dependencies]
 python = ">=3.12, <3.14"
-adsorption = ">=0.3.3"
+adsorption = ">=0.4.0"
 arrayff = ">=0.4.1"
 ase = ">=3.28.0"
 graphatoms = ">=4.2.0"

@@ -19,9 +19,9 @@ bonds:
 
 calculator:
   _target_: arrayff.interfaces.ase.ArrayFFCalculator
-  potential:
-    _target_: arrayff.models.external.NequIP
-    model_path: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
+  _args_:
+    - _target_: arrayff.models.external.NequIP
+      model: ${oc.env:NEQUIP_OAM_MODEL,~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth}
 
 outputs: ./otfkmc_out
 run_type: otfkmc
@@ -31,8 +31,8 @@ max_times: 1.0e4
 restart: false
 
 initial_gas_pressure:
-  CO: 33775.0      # 1/3 atm CH3OH
-  O: 67550.0       # 2/3 atm H2O
+  CH3OH: 33775.0   # 1/3 atm CH3OH
+  H2O: 67550.0     # 2/3 atm H2O
 
 substrate:
   fix_mode: all
@@ -60,10 +60,10 @@ event:
   check_frequency: false
   prefactor_mode: fixed
   default_prefactor: 1.0e13
-  simplified_threshold: 6.5
+  simplified_threshold: 3.8
   gas_sticking:
-    CO: 1.0
-    O: 1.0
+    CH3OH: 1.0
+    H2O: 1.0
 
 saddle:
   method: lanczos

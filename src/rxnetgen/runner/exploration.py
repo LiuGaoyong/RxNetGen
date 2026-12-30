@@ -127,6 +127,7 @@ class _LocalExplorationContext:
     last_persist: float = 0.0
     persist_interval: float = 30.0
     persist_every: int = 16
+    defer_parallel_vib: bool = False
 
 
 class ExplorationBase(RunnerABC):
@@ -406,6 +407,48 @@ class ExplorationBase(RunnerABC):
             dict(ctx.gas_cache) if ctx.window > 1 else ctx.gas_cache
         )
 
+    def _cluster_stopping_rule(
+        self,
+        ctx: _LocalExplorationContext,
+        min_dir_id: int,
+    ) -> StoppingRule:
+        """Return per-cluster stopping rule honoring ``min_dir_id`` floor."""
+        if min_dir_id <= 0 or not bool(
+            getattr(self.config.exploration, "min_l0_l1_complete", False)
+        ):
+            return ctx.stopping_rule
+        return build_stopping_rule(
+            self.config.exploration,
+            temperature=float(self.config.event.temperature),
+            min_dir_id=int(min_dir_id),
+        )
+
+    def _compute_cluster_min_dir_id(
+        self,
+        ctx: _LocalExplorationContext,
+        ck: str,
+        cluster: Cluster | System,
+    ) -> int:
+        """Compute L0+L1 completion floor ``min_dir_id`` (incl. L3 spacing)."""
+        if not bool(
+            getattr(self.config.exploration, "min_l0_l1_complete", False)
+        ):
+            return 0
+        if (
+            str(getattr(self.config.exploration, "seed_strategy", "")).lower()
+            != "local_bank"
+        ):
+            return 0
+        from rxnetgen.network._seed_bank import compute_l0_l1_min_dir_id
+
+        return compute_l0_l1_min_dir_id(
+            cluster,
+            soft_modes=ctx.soft_modes_map.get(ck),
+            gauss_ratio=float(
+                getattr(self.config.exploration, "local_bank_gauss_ratio", 0.25)
+            ),
+        )
+
     def _enqueue_local_cluster(
         self,
         ctx: _LocalExplorationContext,
@@ -451,16 +494,6 @@ class ExplorationBase(RunnerABC):
                     )
         if not need_surface:
             return
-        if self.network.exploration_can_be_finished(
-            confidence=float(self.config.exploration.maxconfidence),
-            cluster_key=ck,
-            stopping_rule=ctx.stopping_rule,
-        ):
-            self.logger.info(
-                self._reformat_message(f"the cluster {ck} has been explored.")
-            )
-            return
-
         if ck not in ctx.known_sps:
             sp_e = self.network.scheduler.get_known_sps(ck)
             if sp_e is not None:
@@ -469,6 +502,18 @@ class ExplorationBase(RunnerABC):
             sm_e = self.network.scheduler.soft_modes.get(ck)
             if sm_e is not None:
                 ctx.soft_modes_map[ck] = sm_e.copy()
+        min_dir_id = self._compute_cluster_min_dir_id(ctx, ck, cluster)
+        eff_stop_rule = self._cluster_stopping_rule(ctx, min_dir_id)
+        if self.network.exploration_can_be_finished(
+            confidence=float(self.config.exploration.maxconfidence),
+            cluster_key=ck,
+            stopping_rule=eff_stop_rule,
+        ):
+            self.logger.info(
+                self._reformat_message(f"the cluster {ck} has been explored.")
+            )
+            return
+
         rec = self.network.recorder.cluster.get(ck)
         ctx.scheduler.register_surface_cluster(
             cluster,
@@ -477,6 +522,7 @@ class ExplorationBase(RunnerABC):
             ip_sps_disabled=rec.ip_sps_disabled if rec else False,
             pre_ts_vib_disabled=rec.pre_ts_vib_disabled if rec else False,
             min_ea_ev=rec.min_ea if rec else None,
+            min_dir_id=min_dir_id,
         )
         reg_st = ctx.scheduler.dimer_states.get(ck)
         if reg_st is not None:
@@ -580,7 +626,7 @@ class ExplorationBase(RunnerABC):
                 meta=item,
                 allow_hash_change=item.allow_hash_change,
                 allow_not_connected=False,
-                run_vibration=ctx.need_opt_vib,
+                run_vibration=(ctx.need_opt_vib and not ctx.defer_parallel_vib),
                 deep_copy=True,
             )
             return
@@ -868,16 +914,17 @@ class ExplorationBase(RunnerABC):
                 ctx.gas_cache_ver += 1
                 if ctx.window > 1:
                     ctx.gas_cache_snap = dict(ctx.gas_cache)
+        stored_hash = audit.event_hash or ev_hash
         if label.startswith("new"):
             ctx.new_since_persist += 1
-        if ev_hash not in ctx.known_events:
-            fp = self.network.get_event_fingerprint(ev_hash)
+        if stored_hash not in ctx.known_events:
+            fp = self.network.get_event_fingerprint(stored_hash)
             if fp is not None:
-                ctx.known_events[ev_hash] = fp
+                ctx.known_events[stored_hash] = fp
                 ctx.known_events_ver += 1
                 if ctx.window > 1:
                     ctx.known_events_snap = dict(ctx.known_events)
-        return label, ev_hash
+        return label, stored_hash
 
     def _audit_local_dimer_predictions(
         self,
@@ -885,9 +932,14 @@ class ExplorationBase(RunnerABC):
         state: ClusterPrefixState,
         item: HelperDimerResult,
         ev_hash: str,
+        label: str = "",
     ) -> None:
         """Evaluate IP-SPS and pre-TS-vib audit strides on ``item``."""
         if not item.audit_no_ip_sps:
+            return
+        # TAW-pruned attempts stop before product quench and carry no event
+        # hash; skip IP-SPS false-positive attribution for them.
+        if item.is_high_barrier or label == "high_barrier":
             return
         if item.audit_candidate_hash:
             is_fp = ev_hash != item.audit_candidate_hash
@@ -934,6 +986,7 @@ class ExplorationBase(RunnerABC):
             is_cluster_new=label.startswith("new")
         )
         halved = False
+        closed_bid: int | None = None
         if batch_done:
             self.network.record_cluster_batch_summary(
                 ck, new_in_batch, persist=False
@@ -942,11 +995,13 @@ class ExplorationBase(RunnerABC):
             sp_snap = self.network.scheduler.get_known_sps(ck)
             if sp_snap is not None:
                 ctx.known_sps[ck] = sp_snap
-            halved = state.maybe_halve_thetacutoff(new_in_batch=new_in_batch)
             closed_bid = (
                 item.dir_id // state.batch_size
                 if item.dir_id is not None
                 else max(0, state.next_commit_dir_id - 1) // state.batch_size
+            )
+            halved = state.maybe_halve_thetacutoff(
+                new_in_batch=new_in_batch, closed_batch_id=closed_bid
             )
             state.record_batch_closed(
                 closed_bid, known_sps=ctx.known_sps.get(ck)
@@ -959,16 +1014,19 @@ class ExplorationBase(RunnerABC):
                     )
                 )
 
+        waiting_halved = state.is_awaiting_halved_batch(closed_bid)
         should_eval_stop = (
             ctx.stopping_rule.name != "batch_plateau" or batch_done
         )
+        eff_stop_rule = self._cluster_stopping_rule(ctx, state.min_dir_id)
         if (
             not halved
+            and not waiting_halved
             and should_eval_stop
             and self.network.exploration_can_be_finished(
                 confidence=float(self.config.exploration.maxconfidence),
                 cluster_key=ck,
-                stopping_rule=ctx.stopping_rule,
+                stopping_rule=eff_stop_rule,
             )
         ):
             late_items.extend(state.mark_stopped(item.dir_id))
@@ -976,7 +1034,7 @@ class ExplorationBase(RunnerABC):
             self.logger.info(
                 self._reformat_message(
                     f"Finish exploration for {ck} "
-                    f"(rule={ctx.stopping_rule.name}, "
+                    f"(rule={eff_stop_rule.name}, "
                     f"stop_dir_id={state.stop_dir_id}): {cov.summary_str()}"
                 )
             )
@@ -995,12 +1053,89 @@ class ExplorationBase(RunnerABC):
                 late_items.append(item)
                 continue
             label, ev_hash = self._record_local_dimer_found(ctx, ck, item)
-            self._audit_local_dimer_predictions(ck, state, item, ev_hash)
+            self._audit_local_dimer_predictions(
+                ck, state, item, ev_hash, label=label
+            )
             self._advance_and_check_local_dimer_stop(
                 ctx, ck, state, item, label, late_items
             )
         for late_res in late_items:
             self.network.record_audit(build_late_dimer_audit(late_res))
+
+    def _complete_parallel_opt_vibration(
+        self,
+        graph: Cluster | System,
+        ck: str,
+    ) -> tuple[Cluster | System | None, np.ndarray | None]:
+        """Finish minima FD vibration in parallel on ``self.worker_pool``."""
+        from rxnetgen.runner.common._opt_vib import (
+            _resolve_vib_fqmin,
+            compute_vib_indices,
+            extract_soft_modes,
+        )
+        from rxnetgen.runner.common._substrate import (
+            is_fully_fixed_clean_substrate,
+            resolve_substrate_policy,
+        )
+
+        work_atoms = graph.to_ase(exclude_bond_attributes=True).copy()
+        fqmin = _resolve_vib_fqmin(
+            self.config, check_ts=False, check_minima=True
+        )
+        e_val = 0.0 if graph.energy is None else float(graph.energy)
+        f_val = 0.0 if graph.fmax is None else float(graph.fmax)
+        if is_fully_fixed_clean_substrate(
+            work_atoms, policy=resolve_substrate_policy(self.config)
+        ):
+            checked = graph.update_energetics(
+                energy=e_val,
+                fmax=0.0,
+                frequencies=np.empty(0, dtype=float),
+                deep=True,
+            )
+            return checked, None
+        vib_indices = compute_vib_indices(
+            graph,
+            vib_mode=str(getattr(self.config.event, "vib_mode", "all")),
+            vib_radius=float(getattr(self.config.event, "vib_radius", -1.0)),
+        )
+        try:
+            freq, modes = self.run_parallel_vib_on_pool(
+                work_atoms, indices=vib_indices
+            )
+        except Exception as exc:
+            self.logger.warning(
+                self._reformat_message(
+                    f"Parallel vibration failed for {ck}: {exc}"
+                )
+            )
+            return None, None
+        checked = graph.update_energetics(
+            energy=e_val,
+            fmax=f_val,
+            frequencies=freq,
+            deep=True,
+        )
+        if not checked.check_minima(
+            fmax=float(self.config.event.max_force), fqmin=fqmin
+        ):
+            self.logger.warning(
+                self._reformat_message(
+                    f"Minima check failed after parallel vibration for {ck}."
+                )
+            )
+            return None, None
+        max_sm = int(
+            getattr(self.config.exploration, "local_bank_soft_modes", 8)
+        )
+        soft_modes = extract_soft_modes(
+            checked,
+            freq,
+            modes,
+            max_modes=max_sm,
+            fqmin=float(self.config.event.min_frequency),
+        )
+        return checked, soft_modes
 
     def _handle_local_opt_result(
         self,
@@ -1011,27 +1146,37 @@ class ExplorationBase(RunnerABC):
         ck = res.graph_label
         meta_list = ctx.pending_opt_meta.pop(ck, [])
         req_keys_for_sys = ctx.sys_req_keys.pop(ck, [])
-        if isinstance(res.result, Cluster | System):
-            is_sys = isinstance(res.result, System)
-            res_key = res.result.get_key_for_metadata(False)
+        opt_obj = res.result
+        soft_modes = res.soft_modes
+        if (
+            ctx.defer_parallel_vib
+            and isinstance(opt_obj, Cluster | System)
+            and opt_obj.frequencies is None
+        ):
+            opt_obj, soft_modes = self._complete_parallel_opt_vibration(
+                opt_obj, ck
+            )
+        if isinstance(opt_obj, Cluster | System):
+            is_sys = isinstance(opt_obj, System)
+            res_key = opt_obj.get_key_for_metadata(False)
             self.network.write_sysgraph(
-                res.result, "system" if is_sys else "cluster"
+                opt_obj, "system" if is_sys else "cluster"
             )
             if is_sys:
                 e_val = (
                     float("nan")
-                    if res.result.energy is None
-                    else float(res.result.energy)
+                    if opt_obj.energy is None
+                    else float(opt_obj.energy)
                 )
                 for rk in req_keys_for_sys:
                     ctx.outcomes[rk] = (True, e_val)
-            if res.soft_modes is not None:
+            if soft_modes is not None:
                 self.network.set_cluster_soft_modes(
-                    res_key, res.soft_modes, persist=False
+                    res_key, soft_modes, persist=False
                 )
-                ctx.soft_modes_map[res_key] = res.soft_modes
+                ctx.soft_modes_map[res_key] = soft_modes
             if meta_list:
-                self._enqueue_local_cluster(ctx, res.result, meta_list)
+                self._enqueue_local_cluster(ctx, opt_obj, meta_list)
                 ctx.scheduler.sort_work_queues_lpt()
         elif req_keys_for_sys:
             for rk in req_keys_for_sys:
@@ -1245,6 +1390,14 @@ class ExplorationBase(RunnerABC):
         scheduler.sort_work_queues_lpt()
 
         pool = getattr(self, "worker_pool", None)
+        if (
+            pool is not None
+            and int(pool.size) > 1
+            and ctx.need_opt_vib
+            and len(ctx.opt_clusters_to_submit) == 1
+            and len(ctx.cached_clusters) == 0
+        ):
+            ctx.defer_parallel_vib = True
         adapter: BackendAdapterProtocol
         if pool is not None:
             adapter = WorkerPoolAdapter(
@@ -1274,6 +1427,7 @@ class ExplorationBase(RunnerABC):
                         self._dispatch_completed_local_result(
                             ctx, fut_res, meta_it, exc_it
                         )
+                _fill_adapter()
                 now = perf_counter()
                 if (
                     ctx.new_since_persist >= ctx.persist_every
@@ -1282,7 +1436,6 @@ class ExplorationBase(RunnerABC):
                     self.network.persistence()
                     ctx.new_since_persist = 0
                     ctx.last_persist = now
-                _fill_adapter()
         finally:
             self._release_pool_handles(ctx)
 

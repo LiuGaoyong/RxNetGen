@@ -76,10 +76,16 @@ def recalculate_rate_table(
             if ev.G is not None and gas_key is not None
             else STANDARD_PRESSURE_PA
         )
+        if p_val < 0.0:
+            raise ValueError(f"Gas pressure must be >= 0, got {p_val}.")
+        # Use standard reference pressure for thermodynamic free energies when
+        # product partial pressure is 0.0 Pa so ideal-gas entropy never divides
+        # by zero; kinetic adsorption flux still scales strictly with p_val.
+        p_thermo = p_val if p_val > 0.0 else STANDARD_PRESSURE_PA
         ea_f = float(
             ev.get_Ea(
                 temp,
-                pressure=p_val,
+                pressure=p_thermo,
                 fqmin=fqmin,
                 prefactor_mode=prefactor_mode,
             )
@@ -88,7 +94,7 @@ def recalculate_rate_table(
         ea_r = float(
             ev_rev.get_Ea(
                 temp,
-                pressure=p_val,
+                pressure=p_thermo,
                 fqmin=fqmin,
                 prefactor_mode=prefactor_mode,
             )
@@ -96,7 +102,7 @@ def recalculate_rate_table(
         dg = float(
             ev.get_dE(
                 temp,
-                pressure=p_val,
+                pressure=p_thermo,
                 fqmin=fqmin,
                 prefactor_mode=prefactor_mode,
             )
@@ -104,7 +110,7 @@ def recalculate_rate_table(
         raw_rf = float(
             ev.get_rate(
                 temp,
-                pressure=p_val,
+                pressure=p_thermo,
                 fqmin=fqmin,
                 prefactor_mode=prefactor_mode,
                 default_prefactor=default_prefactor,
@@ -114,7 +120,7 @@ def recalculate_rate_table(
         raw_rr = float(
             ev_rev.get_rate(
                 temp,
-                pressure=p_val,
+                pressure=p_thermo,
                 fqmin=fqmin,
                 prefactor_mode=prefactor_mode,
                 default_prefactor=default_prefactor,
@@ -125,11 +131,12 @@ def recalculate_rate_table(
         is_ads_rev = ev.G is not None and len(ev.R) > len(ev.P)
         k_f = raw_rf * p_val if is_ads_fwd else raw_rf
         k_r = raw_rr * p_val if is_ads_rev else raw_rr
-        k_eq = (
-            k_f / k_r
-            if k_r > 0.0
-            else math.exp(max(-700.0, min(700.0, -dg / (float(kB) * temp))))
-        )
+        if k_r > 0.0:
+            k_eq = k_f / k_r
+        elif is_ads_fwd and p_val == 0.0:
+            k_eq = 0.0
+        else:
+            k_eq = math.exp(max(-700.0, min(700.0, -dg / (float(kB) * temp))))
         rows.append(
             RateTableRow(
                 rxn_key=str(rxn_key),

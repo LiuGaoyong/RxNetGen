@@ -8,6 +8,12 @@ import hydra
 from hydra.core.config_store import ConfigStore
 from omegaconf import MISSING, OmegaConf
 
+from ._cell_check import (
+    estimate_first_neighbor_radius,  # noqa: F401
+    periodic_cell_heights,  # noqa: F401
+    recommended_simplified_threshold,  # noqa: F401
+    validate_simplified_threshold_for_structures,  # noqa: F401
+)
 from .atoms import AseReadAtomsConfig, AtomsConfig
 from .atoms import OctahedronAtomsConfig as OctAtomsConfig
 from .bonds import BondsConfig, RawBondsConfig
@@ -30,6 +36,7 @@ class GeometryConfig:
 
     tolerance: float = 0.0
     allow_reflection: bool = False
+    relax_coordination: bool = False
     use_hash_bucket: bool = False
     reconstruction_check: bool = True
     delta_halving: bool = True
@@ -303,40 +310,66 @@ class Config:
     uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
 
 
+def _validate_event_config(ev_cfg: Any) -> None:
+    """Validate ``event`` configuration section."""
+    pmode = str(getattr(ev_cfg, "prefactor_mode", "harmonic_tst")).lower()
+    if pmode not in ("harmonic_tst", "fixed", "lazy_harmonic", "vineyard"):
+        raise ValueError(
+            f"Invalid event.prefactor_mode={pmode!r}. "
+            "Choose 'harmonic_tst', 'fixed', 'lazy_harmonic', or 'vineyard'."
+        )
+    tmode = str(getattr(ev_cfg, "tunneling_mode", "none")).lower()
+    if tmode not in ("none", "wigner", "bell", "eckart"):
+        raise ValueError(
+            f"Invalid event.tunneling_mode={tmode!r}. "
+            "Choose 'none', 'wigner', 'bell', or 'eckart'."
+        )
+    if pmode == "vineyard" and not bool(
+        getattr(ev_cfg, "check_frequency", True)
+    ):
+        raise ValueError(
+            "event.prefactor_mode='vineyard' requires "
+            "event.check_frequency=True."
+        )
+    for name, default in (
+        ("default_prefactor", 1e13),
+        ("temperature", 300.0),
+        ("max_force", 0.05),
+    ):
+        if float(getattr(ev_cfg, name, default)) <= 0.0:
+            raise ValueError(f"event.{name} must be positive.")
+    for name, default in (
+        ("min_frequency", 10.0),
+        ("min_frequency_for_ts", 20.0),
+        ("conformer_energy_tol", 0.05),
+        ("simplified_threshold", 7.0),
+    ):
+        if float(getattr(ev_cfg, name, default)) < 0.0:
+            raise ValueError(f"event.{name} must be >= 0.")
+    vmode = str(getattr(ev_cfg, "vib_mode", "all")).lower()
+    if vmode not in ("all", "dimer_mask", "radius"):
+        raise ValueError(
+            f"Invalid event.vib_mode={vmode!r}. "
+            "Choose 'all', 'dimer_mask', or 'radius'."
+        )
+    if vmode == "radius" and float(getattr(ev_cfg, "vib_radius", -1.0)) <= 0.0:
+        raise ValueError(
+            "event.vib_mode='radius' requires event.vib_radius > 0."
+        )
+    stick_map = getattr(ev_cfg, "gas_sticking", None) or {}
+    for g_k, s_val in stick_map.items():
+        if s_val is not None and not (0.0 <= float(s_val) <= 1.0):
+            raise ValueError(
+                f"event.gas_sticking[{g_k!r}] must lie in [0, 1], "
+                f"got {s_val!r}."
+            )
+
+
 def _validate_event_and_geometry_config(config: Config) -> None:
     """Validate ``event`` and ``geometry`` configuration sections."""
     ev_cfg = getattr(config, "event", None)
     if ev_cfg is not None:
-        pmode = str(getattr(ev_cfg, "prefactor_mode", "harmonic_tst")).lower()
-        if pmode not in ("harmonic_tst", "fixed", "lazy_harmonic", "vineyard"):
-            raise ValueError(
-                f"Invalid event.prefactor_mode={pmode!r}. "
-                "Choose 'harmonic_tst', 'fixed', 'lazy_harmonic', or "
-                "'vineyard'."
-            )
-        tmode = str(getattr(ev_cfg, "tunneling_mode", "none")).lower()
-        if tmode not in ("none", "wigner", "bell", "eckart"):
-            raise ValueError(
-                f"Invalid event.tunneling_mode={tmode!r}. "
-                "Choose 'none', 'wigner', 'bell', or 'eckart'."
-            )
-        if pmode == "vineyard" and not bool(
-            getattr(ev_cfg, "check_frequency", True)
-        ):
-            raise ValueError(
-                "event.prefactor_mode='vineyard' requires "
-                "event.check_frequency=True."
-            )
-        if float(getattr(ev_cfg, "default_prefactor", 1e13)) <= 0.0:
-            raise ValueError("event.default_prefactor must be positive.")
-        if float(getattr(ev_cfg, "temperature", 300.0)) <= 0.0:
-            raise ValueError("event.temperature must be positive.")
-        if float(getattr(ev_cfg, "max_force", 0.05)) <= 0.0:
-            raise ValueError("event.max_force must be positive.")
-        if float(getattr(ev_cfg, "min_frequency", 10.0)) < 0.0:
-            raise ValueError("event.min_frequency must be >= 0.")
-        if float(getattr(ev_cfg, "min_frequency_for_ts", 20.0)) < 0.0:
-            raise ValueError("event.min_frequency_for_ts must be >= 0.")
+        _validate_event_config(ev_cfg)
 
     geom_cfg = getattr(config, "geometry", None)
     if geom_cfg is not None:
@@ -348,20 +381,55 @@ def _validate_event_and_geometry_config(config: Config) -> None:
             raise ValueError("geometry.steric_clash_scale must be positive.")
 
 
+def _validate_exploration_config(expl_cfg: Any) -> None:
+    """Validate ``exploration`` configuration section."""
+    if float(getattr(expl_cfg, "taw_buffer_kbt", 0.0)) < 0.0:
+        raise ValueError("exploration.taw_buffer_kbt must be >= 0.")
+    for name, default in (
+        ("maxtry", 1000),
+        ("batch_size", 16),
+        ("max_speculation_window", 32),
+        ("max_ncore_for_surface", 3),
+        ("plateau_batches", 2),
+    ):
+        if int(getattr(expl_cfg, name, default)) < 1:
+            raise ValueError(f"exploration.{name} must be >= 1.")
+    srule = str(getattr(expl_cfg, "stopping_rule", "legacy")).lower()
+    if srule not in (
+        "legacy",
+        "batch_plateau",
+        "fixed_budget",
+        "good_turing",
+        "rate_weighted",
+    ):
+        raise ValueError(
+            f"Invalid exploration.stopping_rule={srule!r}. Choose "
+            "'legacy', 'batch_plateau', 'fixed_budget', 'good_turing', "
+            "or 'rate_weighted'."
+        )
+    gt_delta = float(getattr(expl_cfg, "good_turing_delta", 0.05))
+    if not (0.0 < gt_delta < 1.0):
+        raise ValueError("exploration.good_turing_delta must lie in (0, 1).")
+    if float(getattr(expl_cfg, "downhill_kick_step", 0.15)) <= 0.0:
+        raise ValueError("exploration.downhill_kick_step must be > 0.")
+    seed_strat = str(getattr(expl_cfg, "seed_strategy", "gauss_seeded")).lower()
+    if seed_strat not in ("gauss_seeded", "local_bank"):
+        raise ValueError(
+            f"Invalid exploration.seed_strategy={seed_strat!r}. "
+            "Choose 'gauss_seeded' or 'local_bank'."
+        )
+    g_ratio = float(getattr(expl_cfg, "local_bank_gauss_ratio", 0.25))
+    if not (0.0 <= g_ratio <= 1.0):
+        raise ValueError(
+            "exploration.local_bank_gauss_ratio must lie in [0, 1]."
+        )
+
+
 def _validate_exploration_and_opt_config(config: Config) -> None:
     """Validate ``exploration``, ``optimizer``, and top-level run limits."""
     expl_cfg = getattr(config, "exploration", None)
     if expl_cfg is not None:
-        if float(getattr(expl_cfg, "taw_buffer_kbt", 0.0)) < 0.0:
-            raise ValueError("exploration.taw_buffer_kbt must be >= 0.")
-        if int(getattr(expl_cfg, "maxtry", 1000)) < 1:
-            raise ValueError("exploration.maxtry must be >= 1.")
-        if int(getattr(expl_cfg, "batch_size", 16)) < 1:
-            raise ValueError("exploration.batch_size must be >= 1.")
-        if int(getattr(expl_cfg, "max_speculation_window", 32)) < 1:
-            raise ValueError("exploration.max_speculation_window must be >= 1.")
-        if int(getattr(expl_cfg, "max_ncore_for_surface", 3)) < 1:
-            raise ValueError("exploration.max_ncore_for_surface must be >= 1.")
+        _validate_exploration_config(expl_cfg)
 
     opt_cfg = getattr(config, "optimizer", None)
     if opt_cfg is not None:
@@ -374,6 +442,18 @@ def _validate_exploration_and_opt_config(config: Config) -> None:
         raise ValueError("max_steps must be >= 0.")
     if float(getattr(config, "max_times", 1000.0)) < 0.0:
         raise ValueError("max_times must be >= 0.")
+    if float(getattr(config, "gas_pressure_cache_box_length", 1e4)) <= 0.0:
+        raise ValueError("gas_pressure_cache_box_length must be positive.")
+    if int(getattr(config, "parallel_workers", 0)) < 0:
+        raise ValueError("parallel_workers must be >= 0.")
+    if int(getattr(config, "parallel_ncpus_for_tasks", 1)) < 1:
+        raise ValueError("parallel_ncpus_for_tasks must be >= 1.")
+    p_init = getattr(config, "initial_gas_pressure", None) or {}
+    for g_k, p_val in p_init.items():
+        if float(p_val) < 0.0:
+            raise ValueError(
+                f"initial_gas_pressure[{g_k!r}] must be >= 0, got {p_val!r}."
+            )
 
 
 def _validate_artn_config(saddle_cfg: Any) -> None:
@@ -394,56 +474,97 @@ def _validate_artn_config(saddle_cfg: Any) -> None:
         raise ValueError("saddle.artn_nnewchance must be >= 0.")
 
 
+def _validate_saddle_config(saddle_cfg: Any) -> None:
+    """Validate ``saddle`` configuration section."""
+    smethod = str(getattr(saddle_cfg, "method", "ase_dimer")).lower()
+    if smethod not in ("ase_dimer", "lanczos", "gpr_dimer", "artn"):
+        raise ValueError(
+            f"Invalid saddle.method={smethod!r}. "
+            "Choose 'ase_dimer', 'lanczos', 'gpr_dimer', or 'artn'."
+        )
+    trans = str(getattr(saddle_cfg, "lanczos_translator", "lbfgs")).lower()
+    if trans not in ("lbfgs", "fire", "rfo"):
+        raise ValueError(
+            f"Invalid saddle.lanczos_translator={trans!r}. "
+            "Choose 'lbfgs', 'fire', or 'rfo'."
+        )
+    if int(getattr(saddle_cfg, "lanczos_max_iter", 15)) < 1:
+        raise ValueError("saddle.lanczos_max_iter must be >= 1.")
+    for name, default in (
+        ("lanczos_tol", 1e-2),
+        ("lanczos_fd_step", 1e-2),
+        ("lanczos_max_step", 0.2),
+    ):
+        if float(getattr(saddle_cfg, name, default)) <= 0.0:
+            raise ValueError(f"saddle.{name} must be positive.")
+    if float(getattr(saddle_cfg, "min_ts_curvature", 0.01)) < 0.0:
+        raise ValueError("saddle.min_ts_curvature must be >= 0.")
+    _validate_artn_config(saddle_cfg)
+
+
+def _validate_recycling_config(rec_cfg: Any) -> None:
+    """Validate ``recycling`` configuration section."""
+    rmode = str(getattr(rec_cfg, "mode", "off")).lower()
+    if rmode not in ("off", "rmsd_triggered", "top_k", "all"):
+        raise ValueError(
+            f"Invalid recycling.mode={rmode!r}. "
+            "Choose 'off', 'rmsd_triggered', 'top_k', or 'all'."
+        )
+    if float(getattr(rec_cfg, "active_radius", 6.0)) <= 0.0:
+        raise ValueError("recycling.active_radius must be positive.")
+    if float(getattr(rec_cfg, "rmsd_threshold", 0.15)) < 0.0:
+        raise ValueError("recycling.rmsd_threshold must be >= 0.")
+    for name, default in (
+        ("top_k", 5),
+        ("max_steps", 50),
+        ("cache_max_entries", 2048),
+    ):
+        if int(getattr(rec_cfg, name, default)) < 1:
+            raise ValueError(f"recycling.{name} must be >= 1.")
+
+
+def _validate_superbasin_config(sb_cfg: Any) -> None:
+    """Validate ``superbasin`` configuration section."""
+    scheme = str(getattr(sb_cfg, "scheme", "none")).lower()
+    if scheme not in ("none", "askmc", "reaction_scaling", "mcamc"):
+        raise ValueError(
+            f"Invalid superbasin.scheme={scheme!r}. "
+            "Choose 'none', 'askmc', 'reaction_scaling', or 'mcamc'."
+        )
+    if int(getattr(sb_cfg, "askmc_nf", 10)) < 1:
+        raise ValueError("superbasin.askmc_nf must be >= 1.")
+    alpha = float(getattr(sb_cfg, "askmc_alpha", 0.5))
+    if not (0.0 < alpha < 1.0):
+        raise ValueError("superbasin.askmc_alpha must be in (0, 1).")
+    if float(getattr(sb_cfg, "askmc_gamma", 10.0)) < 1.0:
+        raise ValueError("superbasin.askmc_gamma must be >= 1.0.")
+    if float(getattr(sb_cfg, "qe_flux_tol", 0.1)) <= 0.0:
+        raise ValueError("superbasin.qe_flux_tol must be positive.")
+    if int(getattr(sb_cfg, "mcamc_transition_threshold", 5)) < 1:
+        raise ValueError("superbasin.mcamc_transition_threshold must be >= 1.")
+    if int(getattr(sb_cfg, "mcamc_max_basin_size", 128)) < 2:
+        raise ValueError("superbasin.mcamc_max_basin_size must be >= 2.")
+    if float(getattr(sb_cfg, "mcamc_cond_limit", 1e12)) < 1.0:
+        raise ValueError("superbasin.mcamc_cond_limit must be >= 1.0.")
+    grp = str(getattr(sb_cfg, "mcamc_grouping", "transition_counting")).lower()
+    if grp not in ("transition_counting", "energy_level", "rate"):
+        raise ValueError(
+            f"Invalid superbasin.mcamc_grouping={grp!r}. "
+            "Choose 'transition_counting', 'energy_level', or 'rate'."
+        )
+
+
 def _validate_saddle_recycling_superbasin_config(config: Config) -> None:
     """Validate ``saddle``, ``recycling``, and ``superbasin`` sections."""
     saddle_cfg = getattr(config, "saddle", None)
     if saddle_cfg is not None:
-        smethod = str(getattr(saddle_cfg, "method", "ase_dimer")).lower()
-        if smethod not in ("ase_dimer", "lanczos", "gpr_dimer", "artn"):
-            raise ValueError(
-                f"Invalid saddle.method={smethod!r}. "
-                "Choose 'ase_dimer', 'lanczos', 'gpr_dimer', or 'artn'."
-            )
-        trans = str(getattr(saddle_cfg, "lanczos_translator", "lbfgs")).lower()
-        if trans not in ("lbfgs", "fire", "rfo"):
-            raise ValueError(
-                f"Invalid saddle.lanczos_translator={trans!r}. "
-                "Choose 'lbfgs', 'fire', or 'rfo'."
-            )
-        _validate_artn_config(saddle_cfg)
-
+        _validate_saddle_config(saddle_cfg)
     rec_cfg = getattr(config, "recycling", None)
     if rec_cfg is not None:
-        rmode = str(getattr(rec_cfg, "mode", "off")).lower()
-        if rmode not in ("off", "rmsd_triggered", "top_k", "all"):
-            raise ValueError(
-                f"Invalid recycling.mode={rmode!r}. "
-                "Choose 'off', 'rmsd_triggered', 'top_k', or 'all'."
-            )
-        if float(getattr(rec_cfg, "active_radius", 6.0)) <= 0.0:
-            raise ValueError("recycling.active_radius must be positive.")
-
+        _validate_recycling_config(rec_cfg)
     sb_cfg = getattr(config, "superbasin", None)
     if sb_cfg is not None:
-        scheme = str(getattr(sb_cfg, "scheme", "none")).lower()
-        if scheme not in ("none", "askmc", "reaction_scaling", "mcamc"):
-            raise ValueError(
-                f"Invalid superbasin.scheme={scheme!r}. "
-                "Choose 'none', 'askmc', 'reaction_scaling', or 'mcamc'."
-            )
-        alpha = float(getattr(sb_cfg, "askmc_alpha", 0.5))
-        if not (0.0 < alpha < 1.0):
-            raise ValueError("superbasin.askmc_alpha must be in (0, 1).")
-        if float(getattr(sb_cfg, "askmc_gamma", 10.0)) < 1.0:
-            raise ValueError("superbasin.askmc_gamma must be >= 1.0.")
-        grp = str(
-            getattr(sb_cfg, "mcamc_grouping", "transition_counting")
-        ).lower()
-        if grp not in ("transition_counting", "energy_level", "rate"):
-            raise ValueError(
-                f"Invalid superbasin.mcamc_grouping={grp!r}. "
-                "Choose 'transition_counting', 'energy_level', or 'rate'."
-            )
+        _validate_superbasin_config(sb_cfg)
 
 
 def _validate_modern_sections(config: Config) -> None:

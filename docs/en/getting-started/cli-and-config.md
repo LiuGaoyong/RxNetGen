@@ -17,9 +17,9 @@ groups (`atoms=`, `bonds=`, `calculator=`) or dotted overrides:
 | Group | Dataclass | Key Responsibilities |
 | --- | --- | --- |
 | `site` | `SiteConfig` | Local cluster extraction (`method=distance|hop`, `env_threshold`, `max_moved_threshold`) |
-| `geometry` | `GeometryConfig` | ITLEE geometric tolerance (`tolerance`, `allow_reflection`, `delta_halving`, `steric_clash_check`) |
+| `geometry` | `GeometryConfig` | ITLEE geometric tolerance (`tolerance`, `allow_reflection`, `relax_coordination`, `delta_halving`, `steric_clash_check`) |
 | `exploration` | `ExplConfig` | Search mode (`cluster`/`system`), stopping rule, `batch_size`, IP-SPS, TAW (`taw_kbt`, `taw_buffer_kbt`) |
-| `event` | `EventConfig` | Database format, `reuse_mode` (`subgraph`/`graph`), `check_frequency`, `prefactor_mode`, `tunneling_mode` |
+| `event` | `EventConfig` | Database format, `reuse_mode` (`subgraph`/`graph`), `simplified_threshold` (preflight cell-height check), `check_frequency`, `prefactor_mode`, `tunneling_mode` |
 | `saddle` | `SaddleConfig` | Saddle backend (`ase_dimer`, `lanczos`, `gpr_dimer`, `artn`), translator (`lbfgs`, `fire`, `rfo`), `gpr_max_dof` |
 | `recycling` | `RecyclingConfig` | On-demand saddle recycling (`mode`, `active_radius`, `cluster_cutoff_radius`, `recompute_vib`, verification) |
 | `superbasin` | `SuperbasinConfig` | Fast-slow KMC (`scheme=none|askmc|reaction_scaling|mcamc`, `mcamc_grouping`, persistence) |

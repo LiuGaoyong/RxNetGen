@@ -8,7 +8,7 @@ actor methods).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -364,9 +364,12 @@ def prepare_superbasin_decision(
     sys_key: str,
     energy_real: float,
     channels: list[Any],
-    matching_dct: dict[tuple[str, bool], np.ndarray],
+    matching_dct: Mapping[tuple[Any, ...], np.ndarray],
     gas_pressure_dct: dict[str, float],
     recycle_overrides: dict[tuple[str, bool], float] | None,
+    recycle_site_overrides: (
+        Mapping[tuple[str, bool, str], float] | None
+    ) = None,
 ) -> Any:
     """Register current state and build :class:`SuperbasinDecision`."""
     from rxnetgen.network._superbasin import SuperbasinDecision
@@ -375,12 +378,15 @@ def prepare_superbasin_decision(
         return SuperbasinDecision(
             kmc_mode="bkl",
             rate_overrides=recycle_overrides,
+            site_rate_overrides=(
+                dict(recycle_site_overrides) if recycle_site_overrides else None
+            ),
         )
     auto_thresh = int(getattr(rec_cfg, "auto_local_recycle_natoms", 500))
     store_mm = (
         None
         if (auto_thresh > 0 and len(system) > auto_thresh)
-        else matching_dct
+        else dict(matching_dct)
     )
     superbasin.register_state(
         sys_key,
@@ -392,12 +398,14 @@ def prepare_superbasin_decision(
         channels=channels,
         match_modes=store_mm,
         rate_overrides=recycle_overrides,
+        site_rate_overrides=recycle_site_overrides,
     )
     return superbasin.prepare_step(
         sys_key,
         channels,
         gas_pressure_dct,
         base_rate_overrides=recycle_overrides,
+        base_site_rate_overrides=recycle_site_overrides,
     )
 
 

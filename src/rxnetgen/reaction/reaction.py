@@ -137,13 +137,21 @@ class ReactionER(ReactionBase):
                 prefactor_mode=prefactor_mode,
                 **kwargs,
             )
-        return super().get_Ea(
-            temperature,
-            *args,
-            fqmin=fqmin,
-            prefactor_mode=prefactor_mode,
-            **kwargs,
-        )
+        del args, kwargs
+        if self.T is None:
+            raise ValueError("ReactionER requires transition state T.")
+        pmode = str(prefactor_mode).lower()
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
+        ):
+            return self.get_electronic_Ea()
+        # Both 'harmonic_tst' and 'vineyard' use consistent harmonic Eyring
+        # free energies for gas-surface reactions to preserve detailed balance
+        # with ActivatedAdsorption (where gas translational/rotational entropy
+        # enters via G_gas(T, P)).
+        e_t = free_energy_clamped(self.T, fqmin=fqmin, temp=temperature)
+        e_r = free_energy_clamped(self.R, fqmin=fqmin, temp=temperature)
+        return float(e_t - e_r)
 
     @override
     def get_dE(
@@ -161,8 +169,7 @@ class ReactionER(ReactionBase):
             raise ValueError("ReactionER requires gas G.")
         pmode = str(prefactor_mode).lower()
         use_fixed = pmode == "fixed" or (
-            pmode == "lazy_harmonic"
-            and (self.P.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         )
         g_gas = _gas_ideal_free_energy(
             self.G,
@@ -225,14 +232,13 @@ class ReactionER(ReactionBase):
                 f"The activation energy is too large. Ea={ea:.2f}eV"
             )
         pmode = str(prefactor_mode).lower()
-        missing = self.R.frequencies is None or (
-            self.T is not None and self.T.frequencies is None
-        )
-        if pmode == "fixed" or (pmode == "lazy_harmonic" and missing):
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
+        ):
             prefactor = float(default_prefactor)
-        elif pmode == "vineyard":
-            prefactor = self.get_vineyard_prefactor(fqmin=fqmin)
         else:
+            # Consistent harmonic Eyring k_B*T/h matches ActivatedAdsorption
+            # across both 'harmonic_tst' and 'vineyard' modes.
             prefactor = self._get_kBT_h(temp)
         kappa = self.get_tunneling_kappa(temp, tunneling_mode=tunneling_mode)
         exponent = float(np.clip(-ea / (float(kB) * temp), -700.0, 80.0))

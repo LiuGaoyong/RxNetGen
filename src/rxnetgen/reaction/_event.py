@@ -29,14 +29,17 @@ from ._graph_ops import (
     _pattern_spanning_edges,
     _select_match_row,
     _unwrap_coords_along_tree,
+    _unwrap_coords_batch_along_tree,
     compute_event_hash,
     count_distinct_graph_matches,
     count_distinct_reaction_pathways,
+    count_distinct_reaction_pathways_from_gens,
     graph_isomorphism_match,
     moved_reactant_atoms,
     normalize_match_row,
     normalize_match_rows,
     partition_reaction_pathway_cosets,
+    partition_rows_by_aut_gens,
     reaction_automorphism_generators,
     reaction_automorphism_order,
     select_match_row_for_apply,
@@ -55,6 +58,7 @@ __all__ = [
     "_pattern_spanning_edges",
     "_select_match_row",
     "_unwrap_coords_along_tree",
+    "_unwrap_coords_batch_along_tree",
     "apply_adsorption_once",
     "apply_desorption_once",
     "apply_reaction_once",
@@ -62,12 +66,14 @@ __all__ = [
     "compute_tunneling_kappa",
     "count_distinct_graph_matches",
     "count_distinct_reaction_pathways",
+    "count_distinct_reaction_pathways_from_gens",
     "free_energy_clamped",
     "graph_isomorphism_match",
     "h",
     "kB",
     "moved_reactant_atoms",
     "normalize_match_row",
+    "partition_rows_by_aut_gens",
     "normalize_match_rows",
     "partition_reaction_pathway_cosets",
     "reaction_automorphism_generators",
@@ -163,6 +169,62 @@ def free_energy_clamped(
     return float(thermo.get_helmholtz_energy(temperature=t_val, verbose=False))
 
 
+def _eckart_log_transmission(
+    e1: np.ndarray,
+    e2: np.ndarray,
+    alpha1: float,
+    alpha2: float,
+    hw_ev: float,
+) -> np.ndarray:
+    """Overflow-free log-space 1D asymmetric Eckart transmission ``log T(E)``.
+
+    Uses ``cosh(p + q) - cosh(|p - q|) = 2 sinh(p) sinh(q)`` so deep low-T
+    tunneling never overflows ``cosh`` or cancels catastrophically.
+    """
+    scale = (2.0 * math.sqrt(alpha1 * alpha2)) / (
+        math.sqrt(alpha1) + math.sqrt(alpha2)
+    )
+    pref = 2.0 * math.pi / hw_ev
+    p = scale * np.sqrt(np.maximum(0.0, pref * e1))
+    q = scale * np.sqrt(np.maximum(0.0, pref * e2))
+    z = p + q
+    pos = (p > 0.0) & (q > 0.0)
+    log_t = np.full_like(z, -np.inf, dtype=float)
+    if not bool(np.any(pos)):
+        return log_t
+    pp = p[pos]
+    qq = q[pos]
+    zz = z[pos]
+    log_num = (
+        pp
+        + qq
+        + np.log(np.maximum(-np.expm1(-2.0 * pp), 1e-300))
+        + np.log(np.maximum(-np.expm1(-2.0 * qq), 1e-300))
+    )
+    disc = 4.0 * alpha1 * alpha2 - (math.pi**2)
+    if disc >= 0.0:
+        d2pi = math.sqrt(disc)
+        log_2cz = zz + np.log1p(np.exp(-2.0 * zz))
+        log_2cd = d2pi + math.log1p(math.exp(-2.0 * d2pi))
+        log_2den = np.logaddexp(log_2cz, log_2cd)
+    else:
+        cd = math.cos(math.sqrt(-disc))
+        log_2den = np.where(
+            zz > 20.0,
+            zz
+            + np.log(
+                np.maximum(
+                    1.0 + 2.0 * cd * np.exp(-zz) + np.exp(-2.0 * zz), 1e-300
+                )
+            ),
+            np.log(
+                np.maximum(2.0 * (np.cosh(np.minimum(zz, 20.0)) + cd), 1e-300)
+            ),
+        )
+    log_t[pos] = np.minimum(0.0, log_num - log_2den)
+    return log_t
+
+
 def _eckart_transmission(
     e1: np.ndarray,
     e2: np.ndarray,
@@ -171,26 +233,16 @@ def _eckart_transmission(
     hw_ev: float,
 ) -> np.ndarray:
     """Overflow-free 1D asymmetric Eckart transmission probability ``T(E)``."""
-    scale = (2.0 * math.sqrt(alpha1 * alpha2)) / (
-        math.sqrt(alpha1) + math.sqrt(alpha2)
-    )
-    pref = 2.0 * math.pi / hw_ev
-    p = scale * np.sqrt(np.maximum(0.0, pref * e1))
-    q = scale * np.sqrt(np.maximum(0.0, pref * e2))
-    z = p + q
-    x = np.abs(p - q)
-    disc = 4.0 * alpha1 * alpha2 - (math.pi**2)
-    if disc >= 0.0:
-        d2pi = math.sqrt(disc)
-        m = np.maximum(z, d2pi)
-        ez = np.exp(z - m) * (1.0 + np.exp(-2.0 * z))
-        ex = np.exp(x - m) * (1.0 + np.exp(-2.0 * x))
-        ed = np.exp(d2pi - m) * (1.0 + math.exp(-2.0 * d2pi))
-        return np.clip((ez - ex) / np.maximum(ez + ed, 1e-300), 0.0, 1.0)
-    cd = math.cos(math.sqrt(-disc))
-    cz = np.cosh(np.minimum(z, 700.0))
-    cx = np.cosh(np.minimum(x, 700.0))
-    return np.clip((cz - cx) / np.maximum(cz + cd, 1e-300), 0.0, 1.0)
+    return np.exp(_eckart_log_transmission(e1, e2, alpha1, alpha2, hw_ev))
+
+
+def _logsumexp_1d(log_vals: np.ndarray) -> float:
+    """Return ``log(sum(exp(log_vals)))`` safely for 1D arrays."""
+    finite = log_vals[np.isfinite(log_vals)]
+    if finite.size == 0:
+        return -math.inf
+    m_val = float(np.max(finite))
+    return m_val + float(np.log(np.sum(np.exp(finite - m_val))))
 
 
 def compute_tunneling_kappa(
@@ -240,17 +292,20 @@ def compute_tunneling_kappa(
     w_neg = 0.5 * beta_v0 * _GL_WEIGHTS_64
     t_pos = _LAG_NODES_64
     w_pos = _LAG_WEIGHTS_64
+    log_w_neg = np.log(np.maximum(w_neg, 1e-300))
 
     if m == "bell":
         slope = (2.0 * math.pi) / u
-        # Below barrier: P(t) * exp(-t) = exp(-t) / (1 + exp(-slope * t))
-        arg_neg = np.clip(-slope * t_neg, -700.0, 700.0)
-        # Use log-sum-exp form to avoid overflow at very low T.
-        log_int_neg = -t_neg - np.logaddexp(0.0, arg_neg)
-        int_neg = float(np.sum(w_neg * np.exp(np.clip(log_int_neg, -700, 700))))
-        arg_pos = np.clip(-slope * t_pos, -700.0, 700.0)
-        p_pos = 1.0 / (1.0 + np.exp(arg_pos))
-        int_pos = float(np.sum(w_pos * p_pos))
+        # Below barrier: overflow-free log(w * exp(-t) / (1 + exp(-slope*t)))
+        log_terms_neg = log_w_neg - t_neg - np.logaddexp(0.0, -slope * t_neg)
+        log_int_neg = _logsumexp_1d(log_terms_neg)
+        log_p_pos = -np.logaddexp(0.0, -slope * t_pos)
+        int_pos = float(np.sum(w_pos * np.exp(log_p_pos)))
+        if log_int_neg > 700.0:
+            return float(math.exp(700.0))
+        int_neg = (
+            0.0 if not math.isfinite(log_int_neg) else math.exp(log_int_neg)
+        )
         return float(max(1.0, int_neg + int_pos))
 
     # Asymmetric 1D Eckart transmission (symmetric in v1 <-> v2).
@@ -258,28 +313,15 @@ def compute_tunneling_kappa(
     alpha2 = 2.0 * math.pi * v2 / hw_ev
     e1_neg = v1 + t_neg * kbt
     e2_neg = v2 + t_neg * kbt
-    trans_neg = _eckart_transmission(e1_neg, e2_neg, alpha1, alpha2, hw_ev)
-    # Integrate exp(-t) * T(t) safely in log domain when -t is large.
-    int_neg = float(
-        np.sum(
-            w_neg
-            * np.where(
-                trans_neg > 0.0,
-                np.exp(
-                    np.clip(
-                        -t_neg + np.log(np.maximum(trans_neg, 1e-300)),
-                        -700.0,
-                        700.0,
-                    )
-                ),
-                0.0,
-            )
-        )
-    )
+    log_t_neg = _eckart_log_transmission(e1_neg, e2_neg, alpha1, alpha2, hw_ev)
+    log_int_neg = _logsumexp_1d(log_w_neg - t_neg + log_t_neg)
     e1_pos = v1 + t_pos * kbt
     e2_pos = v2 + t_pos * kbt
     trans_pos = _eckart_transmission(e1_pos, e2_pos, alpha1, alpha2, hw_ev)
     int_pos = float(np.sum(w_pos * trans_pos))
+    if log_int_neg > 700.0:
+        return float(math.exp(700.0))
+    int_neg = 0.0 if not math.isfinite(log_int_neg) else math.exp(log_int_neg)
     return float(max(1.0, int_neg + int_pos))
 
 
@@ -764,6 +806,18 @@ class EventBase(RTGP, MoveABC):
             ea_rev_ev=ea_r,
         )
 
+    def _lazy_vib_missing(self) -> bool:
+        """Return True if any endpoint/TS/polyatomic-gas lacks frequencies."""
+        if self.R.frequencies is None or self.P.frequencies is None:
+            return True
+        if self.T is not None and self.T.frequencies is None:
+            return True
+        return (
+            self.G is not None
+            and self.G.natoms > 1
+            and self.G.frequencies is None
+        )
+
     def get_Ea(
         self,
         temperature: PositiveFloat = 300.0,
@@ -778,8 +832,7 @@ class EventBase(RTGP, MoveABC):
             raise ValueError("The transition state must be not None.")
         pmode = str(prefactor_mode).lower()
         if pmode in ("fixed", "vineyard") or (
-            pmode == "lazy_harmonic"
-            and (self.T.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         ):
             return self.get_electronic_Ea()
         e_t = free_energy_clamped(self.T, fqmin=fqmin, temp=temperature)
@@ -798,8 +851,7 @@ class EventBase(RTGP, MoveABC):
         del args, kwargs
         pmode = str(prefactor_mode).lower()
         if pmode in ("fixed", "vineyard") or (
-            pmode == "lazy_harmonic"
-            and (self.P.frequencies is None or self.R.frequencies is None)
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
         ):
             return self.get_electronic_dE()
         e_p = free_energy_clamped(self.P, fqmin=fqmin, temp=temperature)
@@ -830,12 +882,9 @@ class EventBase(RTGP, MoveABC):
                 f"The activation energy is too large. Ea={ea:.2f}eV"
             )
         z = float(np.clip(-ea / (kB * temperature), -np.inf, 80))
-        missing_freq = self.R.frequencies is None or (
-            self.T.frequencies is None
-            if self.T is not None
-            else self.P.frequencies is None
-        )
-        if pmode == "fixed" or (pmode == "lazy_harmonic" and missing_freq):
+        if pmode == "fixed" or (
+            pmode == "lazy_harmonic" and self._lazy_vib_missing()
+        ):
             prefactor = float(default_prefactor)
         elif pmode == "vineyard":
             prefactor = self.get_vineyard_prefactor(fqmin=fqmin)

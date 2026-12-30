@@ -246,6 +246,57 @@ def compute_steinhardt_q4_q6(
     )
 
 
+def _local_metal_z_top(
+    point: np.ndarray,
+    m_pos: np.ndarray,
+    *,
+    lat_r: float,
+    cutoff_metal: float,
+    use_pbc: bool,
+    cell: Any,
+    pbc: Any,
+) -> float:
+    """Return max z of locally adjacent metal atoms around ``point``."""
+    diff_m = m_pos - point
+    if use_pbc:
+        diff_m, _ = find_mic(diff_m, cell, pbc=pbc)  # type: ignore[arg-type]
+        diff_m = np.asarray(diff_m, dtype=float)
+    d_xy = np.hypot(diff_m[:, 0], diff_m[:, 1])
+    dz = diff_m[:, 2]
+    local = (d_xy <= lat_r) & (np.abs(dz) <= float(cutoff_metal) + 1.5)
+    if bool(np.any(local)):
+        return float(point[2] + np.max(dz[local]))
+    d3 = np.linalg.norm(diff_m, axis=1)
+    k_near = min(4, len(d3))
+    near_i = np.argpartition(d3, k_near - 1)[:k_near]
+    return float(point[2] + np.max(dz[near_i]))
+
+
+def _exposed_surface_metals(
+    m_idx: list[int],
+    m_pos: np.ndarray,
+    *,
+    lat_r: float,
+    use_pbc: bool,
+    cell: Any,
+    pbc: Any,
+) -> list[int]:
+    """Return metal indices with no overhead metal within local cylinder."""
+    surf_metals: list[int] = []
+    for k_m, mi in enumerate(m_idx):
+        diff_m = m_pos - m_pos[k_m]
+        if use_pbc:
+            diff_m, _ = find_mic(diff_m, cell, pbc=pbc)  # type: ignore[arg-type]
+            diff_m = np.asarray(diff_m, dtype=float)
+        d_xy = np.hypot(diff_m[:, 0], diff_m[:, 1])
+        if not bool(np.any((d_xy <= lat_r) & (diff_m[:, 2] > 0.5))):
+            surf_metals.append(mi)
+    if surf_metals:
+        return surf_metals
+    z_max = float(np.max(m_pos[:, 2]))
+    return [mi for k_m, mi in enumerate(m_idx) if z_max - m_pos[k_m, 2] <= 1.5]
+
+
 def compute_oxide_slow_variables(
     atoms: Atoms,
     *,
@@ -266,8 +317,15 @@ def compute_oxide_slow_variables(
     cn, _ = compute_coordination_and_gcn(
         atoms, metal_symbols=m_set, cutoff=cutoff_metal
     )
-    z_metal_max = float(np.max(pos[m_idx, 2]))
-    surf_metals = [i for i in m_idx if z_metal_max - pos[i, 2] <= 1.5]
+    use_pbc = bool(np.any(np.asarray(atoms.get_pbc(), dtype=bool)))
+    cell = atoms.get_cell()
+    pbc = atoms.get_pbc()
+    m_pos = pos[m_idx]
+    lat_r = 0.9 * float(cutoff_metal)
+
+    surf_metals = _exposed_surface_metals(
+        m_idx, m_pos, lat_r=lat_r, use_pbc=use_pbc, cell=cell, pbc=pbc
+    )
     n_surf = max(1, len(surf_metals))
     step_metals = [
         i for i in surf_metals if cn.get(i, 0) <= int(step_cn_threshold)
@@ -280,19 +338,16 @@ def compute_oxide_slow_variables(
     # Exclude O bonded to C (CO*/CO2*) by checking C-O proximity <= 1.45 A.
     c_idx = [i for i, s in enumerate(syms) if s == "C"]
     ox_atoms: list[int] = []
-    use_pbc = bool(np.any(np.asarray(atoms.get_pbc(), dtype=bool)))
     for oi in o_idx:
-        is_co = False
         if c_idx:
             diff = pos[c_idx] - pos[oi]
             if use_pbc:
-                _, d = find_mic(diff, atoms.get_cell(), pbc=atoms.get_pbc())  # type: ignore[arg-type]
+                _, d = find_mic(diff, cell, pbc=pbc)  # type: ignore[arg-type]
             else:
                 d = np.linalg.norm(diff, axis=1)
             if float(np.min(d)) <= 1.45:
-                is_co = True
-        if not is_co:
-            ox_atoms.append(oi)
+                continue
+        ox_atoms.append(oi)
 
     if not ox_atoms:
         return OxideSlowVariables(theta_ox=0.0, s_ox=0.0, rho_step=rho_step)
@@ -300,7 +355,17 @@ def compute_oxide_slow_variables(
     n_sub = sum(
         1
         for oi in ox_atoms
-        if pos[oi, 2] < z_metal_max - float(subsurface_z_margin)
+        if pos[oi, 2]
+        < _local_metal_z_top(
+            pos[oi],
+            m_pos,
+            lat_r=lat_r,
+            cutoff_metal=cutoff_metal,
+            use_pbc=use_pbc,
+            cell=cell,
+            pbc=pbc,
+        )
+        - float(subsurface_z_margin)
     )
     n_surf_o = len(ox_atoms) - n_sub
     return OxideSlowVariables(
@@ -316,7 +381,7 @@ def compute_welch_oscillation_q(
     *,
     n_uniform: int = 1024,
 ) -> OscillationDiagnostics:
-    """Resample KMC series onto a uniform grid and compute Welch PSD/Q."""
+    """Zero-order-hold resample KMC series and compute Welch PSD/Q."""
     t_arr = np.asarray(times_s, dtype=float).ravel()
     y_arr = np.asarray(signal, dtype=float).ravel()
     if t_arr.size < 8 or t_arr[-1] <= t_arr[0]:
@@ -331,7 +396,11 @@ def compute_welch_oscillation_q(
         )
     n_grid = max(64, int(n_uniform))
     t_uni = np.linspace(float(t_arr[0]), float(t_arr[-1]), n_grid)
-    y_uni = np.interp(t_uni, t_arr, y_arr)
+    # Right-continuous zero-order hold matches Markov jump KMC trajectories.
+    zoh_idx = np.clip(
+        np.searchsorted(t_arr, t_uni, side="right") - 1, 0, y_arr.size - 1
+    )
+    y_uni = y_arr[zoh_idx]
     y_uni = y_uni - float(np.mean(y_uni))
     dt = float(t_uni[1] - t_uni[0])
     fs = 1.0 / max(dt, 1e-30)
@@ -351,11 +420,29 @@ def compute_welch_oscillation_q(
     left = pk_idx
     while left > 1 and psd[left] > half:
         left -= 1
+    if left < pk_idx and psd[left] <= half < psd[left + 1]:
+        denom_l = max(float(psd[left + 1] - psd[left]), 1e-300)
+        frac_l = (half - float(psd[left])) / denom_l
+        f_left = float(freqs[left]) + frac_l * float(
+            freqs[left + 1] - freqs[left]
+        )
+    else:
+        f_left = float(freqs[left])
+
     right = pk_idx
     while right < len(psd) - 1 and psd[right] > half:
         right += 1
+    if right > pk_idx and psd[right] <= half < psd[right - 1]:
+        denom_r = max(float(psd[right - 1] - psd[right]), 1e-300)
+        frac_r = (float(psd[right - 1]) - half) / denom_r
+        f_right = float(freqs[right - 1]) + frac_r * float(
+            freqs[right] - freqs[right - 1]
+        )
+    else:
+        f_right = float(freqs[right])
+
     df = float(freqs[1] - freqs[0])
-    fwhm = max(df, float(freqs[right] - freqs[left]))
+    fwhm = max(1e-12 * max(df, 1e-30), float(f_right - f_left))
     q_val = float(f0 / fwhm) if fwhm > 0.0 else 0.0
     period = float(1.0 / f0) if f0 > 0.0 else float("inf")
     return OscillationDiagnostics(

@@ -255,9 +255,12 @@ class BatchPlateauRule:
         *,
         min_found: int | None = None,
     ) -> bool:
+        del min_found
         if recorder.total >= self.max_attempts:
             return True
         if len(recorder.batch_new_counts) < self.min_batches:
+            return False
+        if self.coverage(recorder).n_success <= 0:
             return False
         return recorder.continuous_zero_new_batches >= self.plateau_batches
 

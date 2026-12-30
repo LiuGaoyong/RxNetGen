@@ -57,7 +57,6 @@ _MPI_SIZE_ENV_VARS: tuple[str, ...] = (
     "MV2_COMM_WORLD_SIZE",
     "MPI_LOCALNRANKS",
     "SLURM_STEP_NUM_TASKS",
-    "SLURM_NTASKS",
 )
 
 try:
@@ -99,7 +98,7 @@ def mpi_world_size_hint() -> int:
 
         return int(MPI.COMM_WORLD.Get_size())
     except Exception:
-        return env_size
+        return 1
 
 
 def _resolve_engine_compat(

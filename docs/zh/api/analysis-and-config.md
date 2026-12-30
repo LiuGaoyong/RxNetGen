@@ -65,3 +65,7 @@
         - SubstrateConfig
         - RxnGenConfig
         - UncertaintyConfig
+        - periodic_cell_heights
+        - estimate_first_neighbor_radius
+        - recommended_simplified_threshold
+        - validate_simplified_threshold_for_structures

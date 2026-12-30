@@ -223,15 +223,19 @@ def advance_system_incrementally(
         and prev_sys.pair is not None
         and prev_sys.is_outer is not None
     )
+    from ._substrate import (
+        apply_substrate_policy_to_graph,
+        strip_all_fixed_for_graphatoms,
+    )
+
     if can_fast:
         try:
+            tr: IncrementalTransition | None = None
             if n_new == n_old and np.array_equal(
                 prev_sys.numbers, applied_atoms.numbers
             ):
-                return _try_incremental_reaction(
-                    config, prev_sys, applied_atoms
-                )
-            if (
+                tr = _try_incremental_reaction(config, prev_sys, applied_atoms)
+            elif (
                 n_new > n_old
                 and payload is not None
                 and payload.G is not None
@@ -239,10 +243,10 @@ def advance_system_incrementally(
                     prev_sys.numbers, applied_atoms.numbers[:n_old]
                 )
             ):
-                return _try_incremental_adsorption(
+                tr = _try_incremental_adsorption(
                     config, prev_sys, applied_atoms
                 )
-            if (
+            elif (
                 n_new < n_old
                 and payload is not None
                 and payload.G is not None
@@ -253,16 +257,32 @@ def advance_system_incrementally(
                 row_1d = np.asarray(selected_row, dtype=np.int32).ravel()
                 if len(row_1d) == n_r and (n_old - n_new) == (n_r - n_p):
                     rem_old = row_1d[n_p:n_r]
-                    return _try_incremental_desorption(
+                    tr = _try_incremental_desorption(
                         config, prev_sys, applied_atoms, rem_old
                     )
+            if tr is not None:
+                pol_sys = apply_substrate_policy_to_graph(
+                    config, tr.next_system
+                )
+                if isinstance(pol_sys, System):
+                    return IncrementalTransition(
+                        next_system=pol_sys,
+                        old_to_new=tr.old_to_new,
+                        removed_old_indices=tr.removed_old_indices,
+                        perturbed_centers=tr.perturbed_centers,
+                        is_incremental=tr.is_incremental,
+                    )
+                return tr
         except Exception:
             pass
 
-    fallback_sys = System.from_ase(
-        atoms=applied_atoms,
-        parse_bonds=config.bonds,  # type: ignore[arg-type]
-        parse_atoms_is_outer_or_not=True,
+    fallback_sys = apply_substrate_policy_to_graph(
+        config,
+        System.from_ase(
+            atoms=strip_all_fixed_for_graphatoms(applied_atoms),
+            parse_bonds=config.bonds,  # type: ignore[arg-type]
+            parse_atoms_is_outer_or_not=True,
+        ),
     )
     return IncrementalTransition(
         next_system=fallback_sys,

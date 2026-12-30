@@ -3,7 +3,35 @@
 All notable releases of `rxnetgen` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/rxnetgen/#history).
 
-## [0.1.0] - Unreleased
+## [0.1.1] - Unreleased
+
+### Changed
+
+- Upgraded the minimum `adsorption` dependency to `adsorption>=0.4.0`, updated `ArrayFFCalculator` / `NequIP` Hydra configs and `event.simplified_threshold` values in `examples/PdZn-MSR` and `examples/Pd2Cu-CO2-Ethanol`, and restricted `ci.yml` `test_macos` to manual `workflow_dispatch` runs so hosted macOS runner queue cancellations cannot block tag releases.
+
+### Fixes
+
+- **Thermodynamics, tunneling & periodic unwrapping**:
+  - Switched asymmetric 1D Eckart transmission and quadrature to overflow-free log-domain evaluation (`_eckart_log_transmission`, `_logsumexp_1d`) and guarded low-temperature Bell crossover behavior down to $20\text{ K}$ while preserving exact forward/reverse symmetry.
+  - Aligned `ReactionER` with `ActivatedAdsorption` under `prefactor_mode="vineyard"` for strict thermodynamic detailed balance, checked polyatomic `Gas.frequencies` in `_lazy_vib_missing()`, added Prim-MST MIC unwrapping for periodic gas molecules plus BFS + nearest-host MIC unwrapping for multi-component/bidentate adsorbates and disconnected pattern spanning trees, and constructed symmetric `3x3x3` periodic image clouds with deterministic key ordering in `aseqhull.get_voronoi_edge_positions`.
+- **Superbasin, per-coset recycling & BKL robustness**:
+  - Preserved ordered reaction-pathway coset identity via `canonical_site_signature`, resolved `AS-KMC` destination scaling across per-coset `site_signature` records in `OTFKMC`, routed per-coset `rmsd_triggered` recycled rates directly into rate-weighted BKL site sampling and `MCAMC` micro-channels, and added cyclic fractional periodic quantization (`mod N_axis`) in `state_key_for_superbasin` plus stiffness bounds in `sample_phase_type_escape_time`.
+  - Preserved `FixAtoms` constraints and substrate metadata across `_MCAMCAnchor` / `_AtomsDeltaPatch` reconstruction and JSON restart, persisted `reaction_scaling` sliding windows and directional rates, hardened `MetaData.bkl_solver` against non-finite or zero-rate channels, and prevented `BatchPlateauRule` from stopping on zero-discovery all-fail batches.
+- **Saddle validation, exploration, matching & fixed substrates**:
+  - Added two-sided preflight validation of `event.simplified_threshold` against first-neighbor bond length and periodic half-cell heights (`r_1hop <= simplified_threshold < h_min / 2` in `rxnetgen.config._cell_check`), enforced strict default host-coordination matching (`geometry.relax_coordination = False`) during tolerant subgraph matching, and added explicit periodic-vs-finite ITLEE domain guards (`_supports_itlee_equiv`).
+  - Refined bidirectional quench reactant reconnection (`_endpoint_matches_reactant`) to accept flat-well intramolecular rotations while preserving lattice self-diffusion hops, switched TAW barrier recording to electronic PES barriers $E(\mathrm{TS}) - E(R)$ (skipping IP-SPS false-positive attribution on TAW-pruned attempts), enforced NEB interior energy maxima, and fixed epoch-lagged Hayakawa `thetacutoff` auto-halving and `min_l0_l1_complete` floors.
+  - Propagated `SubstratePolicy` consistently across dimer, NEB, adsorption, incremental KMC, `RxnGen`, and `MCAMC` exit states; preserved user gas names (e.g. `"CH3OH"`, `"H2O"`) instead of SMILES (`"CO"`, `"O"`) across restarts and `examples/PdZn-MSR` with backward-compatible canonical resolution of legacy SMILES `gas_sticking` keys; added comprehensive `Config` section boundary validation and dirty-flag / fail persistence fixes in `ReactionNetwork`; preserved MLIP committee `energy_std` / `forces_std` across ASE `SinglePointCalculator` with `fcntl.flock` OOD quarantine writes; and removed the `SLURM_NTASKS` false-positive MPI world-size hint.
+- **Stiff MKM, hierarchical UQ, dynamics & export**:
+  - Replaced `solve_steady_state_mkm` coverage renormalization with SVD + pivoted-QR exact linear conservation invariants and analytic-Jacobian dimensionless PTC + damped Newton polish + bounded stiff BDF fallback.
+  - Adopted unbiased random-effects one-way ANOVA with non-converged/zero-TOF masking and isolated multi-worker batch evaluation in `hierarchical_bayesian_variance_decomposition`, safe $P = 0\text{ Pa}$ thermodynamic reference handling in `recalculate_rate_table`, strict `allow_nan=False` JSON / `pykmclib` wildcard & self-flip sanitization with `group_by_topology` conformer state grouping in `export.py`, right-continuous Zero-Order Hold (ZOH) Welch PSD + interpolated FWHM, and local-cylinder subsurface oxygen classification on stepped surfaces in `dynamics.py`.
+
+### Performance
+
+- Vectorized periodic spanning-tree coordinate unwrapping (`_unwrap_coords_batch_along_tree`) and batched $O(3)$/`SO(3)` SVD alignment (`_orthogonal_rmsd_batch`), cached per-event `Aut_R(R -> T -> P)` generators on `ReactionNetwork` to avoid repeated `db_ts` reads, added `CatalogMatcher` batch prefill and incremental `System` updates in `compute_apply_chunk`, added component-bounded `AdsorptionConfigurationPipeline.run_screened` early-stop pose scanning, BLISS substrate-only site discovery (`exclude_adsorbate_atoms=True`) with stratified core capping, and precomputed `SubstrateReference` reuse in `rxnetgen.utils.adsorption`, shared a single calculator proxy across NEB images, bounded `OTFKMC` and `SuperbasinManager` LRU caches, and deferred single-cluster minima vibrations onto multi-worker pools.
+
+## [0.1.0] - 2026-12-24
+
+- **PyPI**: <https://pypi.org/project/rxnetgen/0.1.0/>
 
 ### Breaking changes
 
@@ -111,8 +139,10 @@ Initial public release of `rxnetgen` on PyPI:
 
 | Version | Release date (PyPI) |
 | ------- | ------------------- |
+| [0.1.0] | 2026-12-24          |
 | [0.0.2] | 2026-12-21          |
 | [0.0.1] | 2026-10-30          |
 
+[0.1.0]: https://pypi.org/project/rxnetgen/0.1.0/
 [0.0.2]: https://pypi.org/project/rxnetgen/0.0.2/
 [0.0.1]: https://pypi.org/project/rxnetgen/0.0.1/

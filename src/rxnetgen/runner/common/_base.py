@@ -25,6 +25,7 @@ from rxnetgen.config import (
     event_requires_vibration,
     event_uses_lazy_vibration,
     validate_search_reuse_modes,
+    validate_simplified_threshold_for_structures,
 )
 from rxnetgen.config.atoms import AseReadAtomsConfig
 from rxnetgen.network import ReactionNetwork
@@ -35,7 +36,7 @@ from rxnetgen.runner.common._substrate import (
     resolve_substrate_policy,
     strip_all_fixed_for_graphatoms,
 )
-from graphatoms.system import Cluster, Gas, System
+from graphatoms.system import Cluster, Gas, SysGraph, System
 from graphatoms.utils.bytestool import atomic_write_text
 from graphatoms.utils.parser import hydra_parse
 
@@ -195,6 +196,9 @@ def parse_system(
     result = apply_substrate_policy_to_graph(config, result)  # type: ignore[assignment]
     assert result.pair is not None
     assert result.is_outer is not None
+    validate_simplified_threshold_for_structures(
+        config, [result], logger=logger
+    )
     logger.info(f"Read the system: {result}")
     return result
 
@@ -404,6 +408,7 @@ class RunnerABC:
         log.info("=" * self._log_length)
 
         parallel = self._validate_runner_mode(hydracfg)
+        self._validate_initial_simplified_threshold()
         T = self.config.event.temperature
         self.__kBT_in_J = T * _kB_in_JperK
         gas_box_length = self.config.gas_pressure_cache_box_length
@@ -473,6 +478,43 @@ class RunnerABC:
             raise ValueError(msg)
         validate_search_reuse_modes(self.config)
         return parallel
+
+    def _validate_initial_simplified_threshold(self) -> None:
+        """Fail fast before network/pool init if cutoff violates cell bounds."""
+        structures: list[Atoms | SysGraph] = []
+        if self.config.run_type == "rxngen":
+            try:
+                batch = read_configured_batch_atoms(self.config)
+            except Exception:
+                batch = None
+            if batch is not None:
+                structures.extend(batch[1])
+        if not structures and getattr(self.config, "system", None) is not None:
+            try:
+                obj = hydra_parse(self.config.system, object)
+            except Exception:
+                obj = None
+            if isinstance(obj, Atoms | SysGraph):
+                structures.append(obj)
+            elif isinstance(obj, list):
+                structures.extend(
+                    st for st in obj if isinstance(st, Atoms | SysGraph)
+                )
+        if not structures and getattr(self.config, "atoms", None) is not None:
+            try:
+                obj = hydra_parse(self.config.atoms, object)  # type: ignore[arg-type]
+            except Exception:
+                obj = None
+            if isinstance(obj, Atoms | SysGraph):
+                structures.append(obj)
+            elif isinstance(obj, list):
+                structures.extend(
+                    st for st in obj if isinstance(st, Atoms | SysGraph)
+                )
+        if structures:
+            validate_simplified_threshold_for_structures(
+                self.config, structures, logger=self.logger
+            )
 
     def _build_worker_pool(self, parallel: str, pworkers: int | None) -> Any:
         """Create a persistent ``arrayff.parallel`` worker pool."""
@@ -546,27 +588,82 @@ class RunnerABC:
             **pool_kw,
         )
 
-    def _initialize_gases_and_executor(self, parallel: str) -> None:
-        """Parse gases, create worker pool/executor, and relax gases."""
-        gas_name_set = sorted(
-            set(self.network.metadata.basic.gas_sticking.keys())
-            | set(self.config.initial_gas_pressure.keys())
-        )
-        new_gas_sticking_dct: dict[str, float] = {}
-        parsed_gases: list[tuple[str, float, Gas, str]] = []
-        cached_gases: dict[str, Gas] = {}
-        to_opt_gases: list[tuple[str, float, Gas, str]] = []
-        for gas_name in gas_name_set:
-            s = self.config.event.gas_sticking.get(gas_name, 1.0)
-            sticking = float(s) if s is not None else 1.0
-            gas = Gas.from_name(
-                name_or_smiles=gas_name,
-                sticking=sticking,
+    def _resolve_canonical_gas_entries(
+        self,
+    ) -> list[tuple[str, float, Gas, str]]:
+        """Deduplicate gas identifiers by canonical metadata key.
+
+        Prefers caller-supplied names (``initial_gas_pressure``, then
+        ``config.event.gas_sticking``) over legacy SMILES aliases loaded from
+        restarted ``metadata-basic.json`` files.
+        """
+        gas_cache_by_name: dict[str, tuple[Gas, str]] = {}
+
+        def _parse_gas_key(name: str) -> tuple[Gas, str]:
+            cached = gas_cache_by_name.get(name)
+            if cached is not None:
+                return cached
+            gas_obj = Gas.from_name(
+                name_or_smiles=name,
+                sticking=1.0,
                 parse_bonds=self.config.bonds,  # type: ignore
             )
-            gas_k = gas.get_key_for_metadata()
-            parsed_gases.append((gas_name, sticking, gas, gas_k))
-            new_gas_sticking_dct[gas.smiles] = sticking
+            pair = (gas_obj, gas_obj.get_key_for_metadata())
+            gas_cache_by_name[name] = pair
+            return pair
+
+        def _sticking_by_canon(
+            mapping: dict[str, Any],
+        ) -> dict[str, float]:
+            resolved: dict[str, float] = {}
+            for raw_k, raw_v in mapping.items():
+                if raw_v is not None:
+                    _, ck = _parse_gas_key(raw_k)
+                    resolved.setdefault(ck, float(raw_v))
+            return resolved
+
+        cfg_stick = _sticking_by_canon(self.config.event.gas_sticking)
+        meta_stick = _sticking_by_canon(
+            self.network.metadata.basic.gas_sticking
+        )
+
+        chosen_name_by_canon: dict[str, str] = {}
+        for source_keys in (
+            sorted(self.config.initial_gas_pressure.keys()),
+            sorted(self.config.event.gas_sticking.keys()),
+            sorted(self.network.metadata.basic.gas_sticking.keys()),
+        ):
+            for raw_name in source_keys:
+                _, ck_raw = _parse_gas_key(raw_name)
+                chosen_name_by_canon.setdefault(ck_raw, raw_name)
+
+        entries: list[tuple[str, float, Gas, str]] = []
+        for gas_name in sorted(chosen_name_by_canon.values()):
+            base_gas, gas_k = _parse_gas_key(gas_name)
+            s = self.config.event.gas_sticking.get(gas_name)
+            if s is not None:
+                sticking = float(s)
+            else:
+                sticking = cfg_stick.get(gas_k, meta_stick.get(gas_k, 1.0))
+            gas = (
+                base_gas
+                if base_gas.sticking == sticking
+                else base_gas.model_copy(update={"sticking": sticking})
+            )
+            entries.append((gas_name, sticking, gas, gas_k))
+        return entries
+
+    def _initialize_gases_and_executor(self, parallel: str) -> None:
+        """Parse gases, create worker pool/executor, and relax gases."""
+        parsed_gases = self._resolve_canonical_gas_entries()
+        new_gas_sticking_dct: dict[str, float] = {}
+        cached_gases: dict[str, Gas] = {}
+        to_opt_gases: list[tuple[str, float, Gas, str]] = []
+        for gas_name, sticking, gas, gas_k in parsed_gases:
+            # Preserve the user's original gas identifier (e.g. "CH3OH", "H2O")
+            # rather than gas.smiles ("CO", "O") so restarts never misparse
+            # methanol/water as carbon monoxide / atomic oxygen via ASE names.
+            new_gas_sticking_dct[gas_name] = sticking
             if gas_k in self.network.db_gas:
                 loaded_gas = self.network.read_sysgraph(gas_k, "gas")
                 if not isinstance(loaded_gas, Gas):
@@ -594,7 +691,7 @@ class RunnerABC:
             self.gas_number_dct[gas_k] = (
                 p * self.__gas_box_volume / self.__kBT_in_J
             )
-            new_gas_sticking_dct[gas.smiles] = sticking
+            new_gas_sticking_dct[gas_name] = sticking
         self.network.metadata.basic.gas_sticking = new_gas_sticking_dct
         self.config.event.gas_sticking = new_gas_sticking_dct
         log = self.logger
