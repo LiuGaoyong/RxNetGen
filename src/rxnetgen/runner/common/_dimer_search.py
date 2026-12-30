@@ -357,9 +357,12 @@ def _endpoint_matches_reactant(
                 ) / float(np.sum(weights))
                 if float(np.linalg.norm(com_shift)) > tol_heavy:
                     return False
-    elif not bool(np.any(heavy_mask)) and len(mic_vecs) > 0:
-        if float(np.linalg.norm(np.mean(mic_vecs, axis=0))) > tol_heavy:
-            return False
+    elif (
+        not bool(np.any(heavy_mask))
+        and len(mic_vecs) > 0
+        and float(np.linalg.norm(np.mean(mic_vecs, axis=0))) > tol_heavy
+    ):
+        return False
     return True
 
 
